@@ -1,0 +1,71 @@
+# ==============================================================================
+# Super-LIO 先验地图重定位配置：山猫 M20 Pro（Step 1）
+# Super-LIO prior-map relocalization configuration for DeepRobotics Lynx M20 Pro
+#
+# 说明:
+#   - 加载 Step 0 保存的先验地图 (<save_map_dir>/<map_name>)，禁止直接复用上游
+#     硬编码 Livox 的 relocation.py。
+#   - 保持 lio.map.save_map=false、lio.relocation.update_map=false，避免污染先验图。
+#   - 可在原点附近启动，或在 RViz2 使用 "2D Pose Estimate" (/initialpose) 给初值。
+# ==============================================================================
+
+/**:
+  ros__parameters:
+    # 先验地图路径（可由 m20_relocation.launch.py 启动参数动态覆盖）
+    lio.map.save_map: false
+    lio.map.if_filter: true
+    lio.map.save_map_dir: "/ws/data/maps"
+    lio.map.map_name: "building_1f_2f.pcd"
+    lio.map.ds_size: 0.25
+    lio.map.save_interval: 500
+
+    # 山猫 M20 Pro 默认传感器话题（GOS 直连 /LIDAR/POINTS + /IMU）
+    lio.ros.lidar_topic: "/LIDAR/POINTS"
+    lio.ros.imu_topic: "/IMU"
+
+    # 8 = ROBOSENSE（按字段名解析，兼容 XYZIRT 与纯 XYZI）
+    lio.sensor.lidar_type: 8
+    lio.sensor.blind: 0.25
+    lio.sensor.maxrange: 60.0
+    lio.sensor.filter_rate: 2
+    lio.sensor.enable_downsample: true
+    lio.sensor.voxel_fliter_size: 0.3
+    lio.sensor.gravity_norm: 9.81
+    lio.sensor.imu_type: 1
+    lio.sensor.imu_na: 0.1
+    lio.sensor.imu_ng: 0.1
+    lio.sensor.imu_nba: 0.0001
+    lio.sensor.imu_nbg: 0.0001
+
+    # 单位 LiDAR-IMU 外参（点云与 IMU 均已在 base_link；严禁填 ±0.32028！）
+    lio.extrinsic.lidar_imu: [0.0, 0.0, 0.0,
+                              1.0, 0.0, 0.0,
+                              0.0, 1.0, 0.0,
+                              0.0, 0.0, 1.0]
+    lio.extrinsic.odom_robo: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    lio.hash_map.hash_capacity: 20000000
+    lio.hash_map.vox_resolution: 0.3
+
+    lio.kf.kf_type: 0
+    lio.kf.kf_max_iterations: 4
+    lio.kf.kf_align_gravity: true
+    lio.kf.kf_quit_eps: 0.001
+
+    lio.submap.submap_resolution: 0.5
+    lio.submap.submap_capacity: 1000000
+
+    lio.output.robot: false
+    lio.output.plan_env_world: false
+    lio.output.plan_env_body: false
+    lio.output.ml_map: false
+    lio.output.planner: false
+    lio.output.map: true
+    lio.output.dense: false
+    lio.output.pub_step: 5
+
+    # 重定位期默认不篡改先验地图；如在非原点位置启动，可通过 init_pose 或 /initialpose 指定
+    lio.relocation.update_map: false
+    lio.relocation.init_pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    lio.eva.timer: false

@@ -7,10 +7,11 @@
 #   - 路径 A（外接主机通过 rslidar_sdk 接收组播 224.10.10.201:6691 & 224.10.10.202:6692）:
 #       启用本节点，订阅前/后两路独立话题，经 TF 统一至 base_link 并完整保留
 #       PointXYZIRT (ring + 逐点 timestamp) 供 Super-LIO 做运动去畸变与 SCAN-Planner 避障。
-#   - 路径 B（部署在机载 GOS 10.21.33.104，且 NOS 开启 multicast-relay.service）:
+#   - 路径 B（推荐主线：部署在机载 GOS 10.21.31.104，且启用 multicast-relay.service）:
 #       山猫 M20 Pro 出厂默认 send_separately=false 时，原厂 /LIDAR/POINTS 已在驱动层
-#       完成前后雷达拼接并变换至 base_link（严禁随意改 send_separately=true 破坏原厂定位）。
-#       此时可在 step0/step1 中设 enable_dual_lidar_fusion:=false 直接订阅 /LIDAR/POINTS。
+#       完成前后雷达拼接并变换至 base_link（严禁改 send_separately=true，会破坏原厂定位/充电）。
+#       此时应设 enable_dual_lidar_fusion:=false，由 base_link_cloud_filter_node 直接过滤
+#       /LIDAR/POINTS 后喂给规划器。
 # ==============================================================================
 
 dual_lidar_fusion:

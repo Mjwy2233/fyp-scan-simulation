@@ -56,7 +56,7 @@ Visualization Manager:
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /robot_description
-      Enabled: true
+      Enabled: false
       Links:
         All Links Enabled: true
         Expand Joint Details: false
@@ -65,10 +65,10 @@ Visualization Manager:
       Mass Properties:
         Inertia: false
         Mass: false
-      Name: Quadruped Model
+      Name: Quadruped Model (Sim Only)
       TF Prefix: ""
       Update Interval: 0
-      Value: true
+      Value: false
       Visual Enabled: true
     - Alpha: 0.75
       Autocompute Intensity Bounds: true
@@ -121,7 +121,7 @@ Visualization Manager:
       Max Intensity: 255
       Min Color: 0; 0; 0
       Min Intensity: 0
-      Name: Fused Dual-LiDAR Cloud
+      Name: Fused Dual-LiDAR Cloud (Sim/Ext)
       Position Transformer: XYZ
       Selectable: true
       Size (Pixels): 3
@@ -136,6 +136,72 @@ Visualization Manager:
       Use Fixed Frame: true
       Use rainbow: false
       Value: true
+    - Alpha: 1
+      Autocompute Intensity Bounds: true
+      Autocompute Value Bounds:
+        Max Value: 3.0
+        Min Value: -0.5
+        Value: true
+      Axis: Z
+      Channel Name: intensity
+      Class: rviz_default_plugins/PointCloud2
+      Color: 0; 255; 255
+      Color Transformer: FlatColor
+      Decay Time: 0
+      Enabled: true
+      Invert Rainbow: false
+      Max Color: 255; 255; 255
+      Max Intensity: 255
+      Min Color: 0; 0; 0
+      Min Intensity: 0
+      Name: M20 Live Cloud (base_link Filtered)
+      Position Transformer: XYZ
+      Selectable: true
+      Size (Pixels): 3
+      Size (m): 0.02
+      Style: Points
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /m20/lidar/points_filtered
+      Use Fixed Frame: true
+      Use rainbow: false
+      Value: true
+    - Alpha: 0.7
+      Autocompute Intensity Bounds: true
+      Autocompute Value Bounds:
+        Max Value: 3.0
+        Min Value: -0.5
+        Value: true
+      Axis: Z
+      Channel Name: intensity
+      Class: rviz_default_plugins/PointCloud2
+      Color: 255; 255; 127
+      Color Transformer: FlatColor
+      Decay Time: 0
+      Enabled: false
+      Invert Rainbow: false
+      Max Color: 255; 255; 255
+      Max Intensity: 255
+      Min Color: 0; 0; 0
+      Min Intensity: 0
+      Name: M20 Raw Cloud (/LIDAR/POINTS)
+      Position Transformer: XYZ
+      Selectable: true
+      Size (Pixels): 2
+      Size (m): 0.02
+      Style: Points
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Best Effort
+        Value: /LIDAR/POINTS
+      Use Fixed Frame: true
+      Use rainbow: false
+      Value: false
     - Alpha: 1
       Autocompute Intensity Bounds: true
       Autocompute Value Bounds:
@@ -233,7 +299,7 @@ Visualization Manager:
       Enabled: true
       Line Style: Lines
       Line Width: 0.04
-      Name: Robot Odometry Path
+      Name: Robot Odometry Path (Sim)
       Pose Style: None
       Topic:
         Depth: 10
@@ -241,6 +307,22 @@ Visualization Manager:
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /quad_0/path
+      Value: true
+    - Alpha: 1
+      Buffer Length: 1
+      Class: rviz_default_plugins/Path
+      Color: 0; 220; 120
+      Enabled: true
+      Line Style: Lines
+      Line Width: 0.04
+      Name: Super-LIO Trajectory (/lio/path)
+      Pose Style: None
+      Topic:
+        Depth: 10
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /lio/path
       Value: true
     - Alpha: 1
       Buffer Length: 1

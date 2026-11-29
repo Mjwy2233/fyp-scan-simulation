@@ -1,0 +1,73 @@
+# ==============================================================================
+# Super-LIO 建图配置：山猫 M20 Pro（Step 0）
+# Super-LIO mapping configuration for DeepRobotics Lynx M20 Pro
+#
+# base_link 坐标系核心约定 (对应 §3.1 & A0-2):
+#   1. M20 出厂默认 send_separately=false：/LIDAR/POINTS (10 Hz) 已由驱动层完成
+#      前后双 96 线速腾 RSAIRY 拼接并变换到 base_link 坐标系（header.frame_id 仍写
+#      lidar_link，请勿按 header 套外参）。
+#   2. /IMU (200 Hz) 已由 AOS 驱动完成轴变换并对齐 base_link（物理安装位置相对
+#      base_link 为 (63.2, -26.8, -43.5) mm）。
+#   3. 因此 lio.extrinsic.lidar_imu 必须使用单位变换 (t=0, R=I)，严禁填入前后雷达
+#      安装位置 (±0.32028, 0, -0.013)，否则会重复叠加驱动已做过的坐标变换！
+#   4. 存图方式：Super-LIO 无 /save_map 服务；保持 lio.map.save_map=true，走完路线
+#      后按 Ctrl+C (SIGINT) 正常退出，自动合并保存至 <save_map_dir>/<map_name>。
+# ==============================================================================
+
+/**:
+  ros__parameters:
+    # 建图落盘配置（支持绝对路径持久化目录，避免写入只读源码目录或 /tmp）
+    lio.map.save_map: true
+    lio.map.if_filter: true
+    lio.map.save_map_dir: "/ws/data/maps"
+    lio.map.map_name: "building_1f_2f.pcd"
+    lio.map.ds_size: 0.25
+    lio.map.save_interval: 500
+
+    # 山猫 M20 Pro 默认传感器话题（GOS 直连，保持原厂 send_separately=false）
+    lio.ros.lidar_topic: "/LIDAR/POINTS"
+    lio.ros.imu_topic: "/IMU"
+
+    # 8 = ROBOSENSE（按字段名解析，同时兼容 RoboSense XYZIRT 与纯 XYZI，
+    #     并安全处理前后拼接点云的非单调时间戳；如实测确认与 Hesai 完全一致也可试 2）
+    lio.sensor.lidar_type: 8
+    lio.sensor.blind: 0.25
+    lio.sensor.maxrange: 60.0
+    lio.sensor.filter_rate: 2
+    lio.sensor.enable_downsample: true
+    lio.sensor.voxel_fliter_size: 0.3
+    lio.sensor.gravity_norm: 9.81
+    lio.sensor.imu_type: 1
+    lio.sensor.imu_na: 0.1
+    lio.sensor.imu_ng: 0.1
+    lio.sensor.imu_nba: 0.0001
+    lio.sensor.imu_nbg: 0.0001
+
+    # 单位 LiDAR-IMU 外参（/LIDAR/POINTS 与 /IMU 均已对齐 base_link；严禁填 ±0.32028！）
+    lio.extrinsic.lidar_imu: [0.0, 0.0, 0.0,
+                              1.0, 0.0, 0.0,
+                              0.0, 1.0, 0.0,
+                              0.0, 0.0, 1.0]
+    # 与单位 lidar_imu 配套：/lio/odom 直接位于点云所在 base_link 原点。
+    # 若需精确补偿 IMU 杠杆臂 (63.2, -26.8, -43.5) mm，需成对修改：
+    #   lidar_imu 平移 = [-0.0632, 0.0268, 0.0435] 且 odom_robo = [0.0632, -0.0268, -0.0435, 0, 0, 0]
+    #   然后下游改订阅 /lio/robo/odom。
+    lio.extrinsic.odom_robo: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    lio.hash_map.hash_capacity: 20000000
+    lio.hash_map.vox_resolution: 0.3
+
+    lio.kf.kf_type: 0
+    lio.kf.kf_max_iterations: 4
+    lio.kf.kf_align_gravity: true
+    lio.kf.kf_quit_eps: 0.001
+
+    lio.output.robot: false
+    lio.output.plan_env_world: false
+    lio.output.plan_env_body: false
+    lio.output.planner: false
+    lio.output.map: true
+    lio.output.dense: false
+    lio.output.pub_step: 5
+
+    lio.eva.timer: true

@@ -1,0 +1,48 @@
+# ==============================================================================
+# 山猫 M20 Pro Twist -> /NAV_CMD 协议桥接节点参数配置
+# Twist-to-NavCmd chassis bridge configuration for Lynx M20 Pro
+#
+# 官方接口约束 (《运动控制(ROS2)》V1.1.7+):
+#   - 话题: /NAV_CMD (drdds/msg/NavCmd), 仅在导航模式 + RL 控制 (state=17) 下生效
+#   - 发布频率: 建议 10-20 Hz; 超过 500 ms 无指令底盘自动减速停车
+#   - 冲突服务: 发 /NAV_CMD 前在 NOS 临时停止原厂 planner.service，避免在自主充电期间运行
+#   - 步态死区:
+#       敏捷-平地 0x3002: |vx|>=0.15, |vy|>=0.25, |vyaw|>=0.35
+#       敏捷-楼梯 0x3003: |vx|>=0.15, |vy|>=0.30, |vyaw|>=0.40
+# ==============================================================================
+
+twist_to_nav_cmd_bridge:
+  ros__parameters:
+    use_sim_time: false
+    cmd_vel_topic: "/cmd_vel"
+    nav_cmd_topic: "/NAV_CMD"
+    dryrun_topic: "/cmd_vel_dryrun"
+    motion_info_topic: "/MOTION_INFO"
+    motion_state_topic: "/MOTION_STATE"
+    hes_status_topic: "/HES_STATUS"
+
+    # 首次上机默认 dryrun=true（仅输出至 /cmd_vel_dryrun，不驱动底盘）；
+    # 确认 S1b 静态验收通过后由 launch 参数或 deploy.sh 关闭 dryrun
+    dryrun: true
+    publish_rate_hz: 20.0
+    cmd_timeout_sec: 0.40
+
+    # 当尚未收到 /MOTION_INFO 时的默认步态死区 ("flat"=0x3002 或 "stair"=0x3003)
+    default_gait: "stair"
+    # "lift": 将大于 stop_epsilon 且低于步态死区的非零指令抬升至死区，防止慢速纠偏被底盘忽略
+    # "zero": 死区内直接清零
+    deadzone_mode: "lift"
+    stop_epsilon_xy: 0.03
+    stop_epsilon_yaw: 0.05
+    # 收到 /MOTION_INFO 后要求 state==17 (RL 控制) 才允许非零输出
+    require_rl_state: true
+
+    # 首测保守限幅（max_vy=0.35 > 楼梯死区 0.30；max_vyaw=0.65 > 楼梯死区 0.40）
+    max_vx: 0.45
+    max_vy: 0.35
+    max_vyaw: 0.65
+
+    # 加速度 / 变化率限制 (m/s^2, rad/s^2)
+    max_acc_x: 1.0
+    max_acc_y: 0.8
+    max_acc_yaw: 1.5

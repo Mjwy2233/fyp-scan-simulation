@@ -1,0 +1,59 @@
+# ==============================================================================
+# 山猫 M20 Pro GOS (RK3588 ARM64) 离线隔离部署镜像 (ROS 2 Humble)
+# Offline ARM64 / x86_64 Docker image for Lynx M20 Pro GOS (10.21.31.104)
+#
+# 构建与离线导入 GOS 流程 (GOS 位于 AOS 后通常无外网):
+#   1. 在有网主机上构建 ARM64 镜像:
+#        docker buildx build --platform linux/arm64 -f docker/Dockerfile.m20_humble \
+#          -t m20-scan-planner:humble-arm64 --load .
+#   2. 离线打包并传到 GOS (10.21.31.104):
+#        docker save m20-scan-planner:humble-arm64 | gzip > m20-scan-planner-arm64.tar.gz
+#        scp m20-scan-planner-arm64.tar.gz user@10.21.31.104:~/
+#   3. 在 GOS 上导入并绑定 RK3588 大核 (必须用 --cpuset-cpus=4-7，而非 taskset docker run!):
+#        docker load < ~/m20-scan-planner-arm64.tar.gz
+#        docker run -it --rm --name scan_planner_m20pro \
+#          --cpuset-cpus=4-7 --network host --ipc host \
+#          -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+#          -v ~/fyp_nav_ws:/ws -w /ws/SCAN-Planner-Ros2 \
+#          m20-scan-planner:humble-arm64 bash
+# ==============================================================================
+
+# 固定基础镜像 tag（Ubuntu 22.04 Jammy + ROS 2 Humble Base）
+FROM osrf/ros:humble-ros-base-jammy
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    ROS_DISTRO=humble \
+    ROS_DOMAIN_ID=0 \
+    RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    git \
+    pkg-config \
+    libeigen3-dev \
+    libpcl-dev \
+    libtbb-dev \
+    libgoogle-glog-dev \
+    libgflags-dev \
+    python3-colcon-common-extensions \
+    python3-numpy \
+    python3-pytest \
+    python3-yaml \
+    ros-humble-message-filters \
+    ros-humble-pcl-conversions \
+    ros-humble-rmw-cyclonedds-cpp \
+    ros-humble-rmw-fastrtps-cpp \
+    ros-humble-rosbag2 \
+    ros-humble-rosbag2-storage-default-plugins \
+    ros-humble-tf2-eigen \
+    ros-humble-tf2-geometry-msgs \
+    ros-humble-tf2-ros \
+    ros-humble-visualization-msgs \
+    && rm -rf /var/lib/apt/lists/*
+
+# 持久化数据目录（运行时挂载宿主机目录到 /ws/data）
+RUN mkdir -p /ws/data/maps /ws/data/bags /ws/data/routes
+
+WORKDIR /ws/SCAN-Planner-Ros2
+CMD ["bash"]

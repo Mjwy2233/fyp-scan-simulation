@@ -1,0 +1,52 @@
+# ==============================================================================
+# 山猫 M20 Pro 真机规划器覆盖参数 (在 planner.yaml 之后加载，仅 mode:=real 生效)
+# Lynx M20 Pro real-robot SCAN-Planner parameter overlay (Mode 3 unified pipeline)
+#
+# 说明 (对应 §3.1, §4 A0 / E / F):
+#   - 保持原版 config/planner.yaml 数值零改动（用于 PC 仿真基线与单元测试）；
+#   - 真机运行 step1_navigation.launch.py mode:=real 时叠加本文件，落实 M20 本体参数。
+# ==============================================================================
+
+scan_planner_node:
+  ros__parameters:
+    # 全程统一 Mode 3（参考路径引导 + 实时点云 3D 局部避障）
+    fsm.navi_mode: 3
+    fsm.fail_safe: true
+    # 收紧连续重规划失败计数（原版 1000 过于宽松）
+    fsm.max_replan_fail_count: 50
+    fsm.planning_horizon: 3.0
+
+    # base_link 约定：/m20/lidar/points_filtered（来自 /LIDAR/POINTS）已在 base_link，
+    # 严禁开启 need_extrinsic（否则会叠加写死的 Go2 外参）！
+    grid_map.frame_id: world
+    grid_map.sensor_type: lidar
+    grid_map.cloud_is_world: false
+    grid_map.need_extrinsic: false
+
+    # 山猫 M20 Pro 碰撞包络（车身 0.82 m x 0.506 m；上机前结合实测窄楼梯净宽复核）
+    grid_map.double_cylinder_radius: 0.30
+    grid_map.double_cylinder_offset: 0.22
+
+    # M20 站立时机身 base_link 原点离地高度 (m)：上机实测后与路线录制、step1_navigation.yaml 保持同一值
+    grid_map.body_height: 0.45
+
+    # 滑动窗口尺寸适度收紧为 8x8x5 m，降低 RK3588 体素遍历与 RViz 发布压力
+    grid_map.sliding_map_size_x: 8.0
+    grid_map.sliding_map_size_y: 8.0
+    grid_map.sliding_map_size_z: 5.0
+    grid_map.local_update_range_x: 4.0
+    grid_map.local_update_range_y: 4.0
+    grid_map.local_update_range_z: 2.5
+
+    # 台阶垂直膨胀参数（z_down 保持较小，避免把脚下台阶面过度向上膨胀成障碍）
+    grid_map.obstacles_inflation_z_up: 0.15
+    grid_map.obstacles_inflation_z_down: 0.08
+    grid_map.ground_height: -0.5
+
+    # 首测保守运动学约束
+    manager.max_vel: 0.45
+    manager.max_acc: 0.35
+    manager.feasibility_tolerance: 0.25
+    manager.planning_horizon: 3.0
+    optimization.max_vel: 0.45
+    optimization.max_acc: 0.35

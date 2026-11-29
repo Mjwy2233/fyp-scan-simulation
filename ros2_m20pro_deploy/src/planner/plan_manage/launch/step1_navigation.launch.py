@@ -1,12 +1,20 @@
-"""Step 1 启动文件：山猫 M20 Pro 先验地图重定位 (Super-LIO) + SCAN-Planner 避障导航 + RViz 选点。
+"""Step 1 启动文件：山猫 M20 Pro Super-LIO 重定位 + 全程 Mode 3 连续 3D 路线导航 + /NAV_CMD 桥接。
 
-Step 1 prior-map relocalization & RViz Set-Goal navigation launch (Lynx M20 Pro + Super-LIO).
+Step 1 prior-map relocalization & unified Mode 3 3D reference-path navigation launch.
 
-严格边界声明 / Hard Constraint Guarantee:
-  - 核心规划与避障算法 (`scan_planner_node` 内的 3D Sliding Map、双圆柱膨胀、投影 A*、
-    B-spline 轨迹优化) 及山猫 M20 Pro 底层运控逻辑完全未被修改。
-  - 本文件仅负责前端双雷达融合、先验 `.pcd` 地图发布、Super-LIO (或 M20 原厂) 定位接入、
-    标准速度指令 (`geometry_msgs/Twist`: `vx, vy, omega`) 话题重映射与 RViz2 选点可视化。
+核心设计落实 (对应 §3.1, §4 A0 / B / C / D / E / F):
+  1. 全程统一 `navi_mode:=3` + 一条连续 3D 参考路径 (`reference_path_publisher.py` -> `/initial_path`)，
+     平地段 z 恒定、楼梯段 z 沿踏面上升，不做平地/楼梯模式切换。
+  2. `mode:=real` 强制落实 `base_link` 约定：
+     - `grid_map.cloud_is_world:=false`、`grid_map.need_extrinsic:=false`（显式覆写，绝不回退 true）；
+     - 在规划器前串接 `base_link_cloud_filter_node` 对 `/LIDAR/POINTS` 做机身自遮挡裁剪并规范
+       `frame_id="base_link"`（零 TF / 零外参变换）；
+     - 启动 `odom_to_tf.py` 补发 `world -> base_link` TF（严禁为 `lidar_link` 伪造 TF）；
+     - 启动 `super_lio` / `m20_relocation.launch.py`（单位 `lidar_imu` 外参，不使用硬编码 Livox 的 `relocation.py`）；
+     - 不加载 `go2_description` / Go2 URDF；
+     - 启动 `twist_to_nav_cmd_bridge.py`（默认 `bridge_dryrun:=true` 仅发 `/cmd_vel_dryrun`，
+       确认安全验收通过后显式传 `bridge_dryrun:=false` 才发布 `/NAV_CMD`）。
+  3. 严格保持 SCAN-Planner 原版核心规划、避障与控制器 C++ 代码 0 行改动。
 """
 
 import os
@@ -26,26 +34,25 @@ from launch_ros.actions import Node
 
 
 def _as_bool(value):
-    """将启动参数字符串解析为布尔值 / Parse launch string to bool."""
     return str(value).lower() in ("1", "true", "yes", "on")
 
 
 def _default_repo_map(scan_share):
-    """推导仓库根目录默认 map.pcd 路径 / Locate default <workspace>/map.pcd."""
     ws_root = os.path.abspath(os.path.join(scan_share, "..", "..", "..", ".."))
     candidate = os.path.join(ws_root, "map.pcd")
     return candidate if os.path.isfile(candidate) else ""
 
 
 def _setup(context):
-    """读取 step1_navigation.yaml 并根据 sim/real 模式构建完整导航流水线。"""
     scan_share = get_package_share_directory("scan_planner")
-    go2_share = get_package_share_directory("go2_description")
 
     planner_yaml = os.path.join(scan_share, "config", "planner.yaml")
+    planner_m20_yaml = os.path.join(scan_share, "config", "planner_m20.yaml")
     controllers_yaml = os.path.join(scan_share, "config", "controllers.yaml")
     simulator_yaml = os.path.join(scan_share, "config", "simulator.yaml")
     fusion_yaml = os.path.join(scan_share, "config", "dual_lidar_fusion.yaml")
+    cloud_filter_yaml = os.path.join(scan_share, "config", "m20_cloud_filter.yaml")
+    nav_bridge_yaml = os.path.join(scan_share, "config", "nav_cmd_bridge.yaml")
     step1_yaml_path = os.path.join(scan_share, "config", "step1_navigation.yaml")
 
     with open(step1_yaml_path, "r", encoding="utf-8") as handle:
@@ -63,15 +70,19 @@ def _setup(context):
     use_sim_time = _as_bool(LaunchConfiguration("use_sim_time").perform(context))
     enable_rviz = _as_bool(LaunchConfiguration("enable_rviz").perform(context))
     rviz_config = LaunchConfiguration("rviz_config").perform(context) or "navigation.rviz"
-    reference_path_file = LaunchConfiguration("reference_path_file").perform(context)
 
+    default_navi_mode = int(real_cfg.get("navi_mode", 3) if is_real else nav_cfg.get("sim_navi_mode", 3))
     navi_mode_arg = LaunchConfiguration("navi_mode").perform(context)
-    navi_mode = int(navi_mode_arg) if navi_mode_arg != "" else int(nav_cfg.get("sim_navi_mode", 1))
+    navi_mode = int(navi_mode_arg) if navi_mode_arg != "" else default_navi_mode
     if navi_mode not in (1, 2, 3):
         raise RuntimeError("navi_mode must be 1, 2, or 3")
 
     controller_arg = LaunchConfiguration("controller_mode").perform(context)
-    controller_mode = "closed_loop" if is_real else (controller_arg or nav_cfg.get("sim_controller_mode", "closed_loop"))
+    controller_mode = (
+        "closed_loop"
+        if is_real
+        else (controller_arg or nav_cfg.get("sim_controller_mode", "open_loop"))
+    )
     if controller_mode not in ("open_loop", "closed_loop"):
         raise RuntimeError("controller_mode must be 'open_loop' or 'closed_loop'")
 
@@ -80,7 +91,7 @@ def _setup(context):
         enable_fusion = _as_bool(fusion_arg)
     else:
         enable_fusion = bool(
-            real_cfg.get("enable_dual_lidar_fusion", True)
+            real_cfg.get("enable_dual_lidar_fusion", False)
             if is_real
             else nav_cfg.get("sim_enable_dual_lidar_fusion", True)
         )
@@ -96,6 +107,22 @@ def _setup(context):
             "or step1_navigation.yaml (prior_map.pcd_file)"
         )
 
+    reference_path_file = (
+        LaunchConfiguration("reference_path_file").perform(context)
+        or (real_cfg.get("reference_path_file", "") if is_real else "")
+    )
+    if not is_real and navi_mode == 3 and not reference_path_file:
+        default_sim_ref = os.path.join(scan_share, "config", "reference_path.map.yaml")
+        if os.path.isfile(default_sim_ref):
+            reference_path_file = default_sim_ref
+
+    body_height_arg = LaunchConfiguration("body_height").perform(context)
+    body_height = (
+        float(body_height_arg)
+        if body_height_arg != ""
+        else float(real_cfg.get("body_height", 0.45) if is_real else 0.40)
+    )
+
     init_x = float(LaunchConfiguration("init_x").perform(context) or nav_cfg.get("sim_init_x", -5.5))
     init_y = float(LaunchConfiguration("init_y").perform(context) or nav_cfg.get("sim_init_y", 5.5))
     init_z = float(LaunchConfiguration("init_z").perform(context) or nav_cfg.get("sim_init_z", 0.5))
@@ -105,14 +132,14 @@ def _setup(context):
         LogInfo(
             msg=(
                 f"[Step 1 Navigation] mode={mode}, navi_mode={navi_mode}, "
-                f"controller={controller_mode}, dual_lidar_fusion={enable_fusion}, "
-                f"prior_pcd={pcd_map_file}"
+                f"controller={controller_mode}, body_height={body_height:.3f}m, "
+                f"prior_pcd='{pcd_map_file}', route='{reference_path_file or '<none>'}'"
             )
         )
     ]
 
     # --------------------------------------------------------------------------
-    # 1. 加载先验点云地图 (Step 0 产物) -> /map_generator/global_cloud
+    # 1. 先验点云地图发布（仅用于 RViz 可视化，不参与规划器碰撞检测）
     # --------------------------------------------------------------------------
     map_frame_id = (
         real_cfg.get("planner_frame_id", "world")
@@ -139,9 +166,14 @@ def _setup(context):
     )
 
     # --------------------------------------------------------------------------
-    # 2. 按 sim / real 模式组装前端感知与定位话题映射
+    # 2. 按 sim / real 组装感知、base_link 过滤、Super-LIO 重定位、TF 与底盘桥接
     # --------------------------------------------------------------------------
+    planner_param_files = [planner_yaml]
+
     if is_real:
+        if os.path.isfile(planner_m20_yaml):
+            planner_param_files.append(planner_m20_yaml)
+
         topics = real_cfg.get("topics", {})
         loc_backend = (
             LaunchConfiguration("localization_backend").perform(context)
@@ -150,38 +182,35 @@ def _setup(context):
         front_topic = topics.get("front_lidar", "/lidar_front/points")
         rear_topic = topics.get("rear_lidar", "/lidar_rear/points")
         fused_topic = topics.get("fused_lidar", "/fused_lidar/points")
+        m20_lidar = topics.get("m20_merged_lidar", "/LIDAR/POINTS")
+        filtered_lidar = topics.get("filtered_lidar", "/m20/lidar/points_filtered")
+        imu_topic = topics.get("imu", "/IMU")
+        body_pose_topic = topics.get("body_pose", "/lio/odom")
+        sensor_pose_topic = topics.get("sensor_pose", body_pose_topic)
 
-        # 若切换为山猫 M20 Pro 原厂定位对比模式，默认自动对准原厂 /ODOM 与 /ALIGNED_POINTS
-        if loc_backend == "m20_builtin":
-            body_pose_topic = "/ODOM"
-            sensor_pose_topic = "/ODOM"
-            planner_cloud_topic = "/ALIGNED_POINTS"
-            cloud_is_world = True
-            need_extrinsic = False
-        else:
-            body_pose_topic = topics.get("body_pose", "/lio/odom")
-            sensor_pose_topic = topics.get("sensor_pose", body_pose_topic)
-            planner_cloud_topic = (
-                fused_topic
-                if enable_fusion
-                else topics.get("m20_merged_lidar", "/LIDAR/POINTS")
-            )
-            cloud_is_world = bool(real_cfg.get("cloud_is_world", False))
-            need_extrinsic = bool(real_cfg.get("need_extrinsic", False))
-
-        cmd_vel_topic = (
-            LaunchConfiguration("cmd_vel_topic").perform(context)
-            or topics.get("cmd_vel", "/cmd_vel")
+        filter_arg = LaunchConfiguration("enable_base_link_cloud_filter").perform(context)
+        enable_cloud_filter = (
+            _as_bool(filter_arg)
+            if filter_arg != ""
+            else bool(real_cfg.get("enable_base_link_cloud_filter", True))
         )
-        safety = real_cfg.get("safety_limits", {})
-        controller_overrides = {
-            **common,
-            "max_vx": float(safety.get("max_vx", 0.45)),
-            "max_vy": float(safety.get("max_vy", 0.20)),
-            "max_vyaw": float(safety.get("max_vyaw", 0.60)),
-        }
+        bridge_arg = LaunchConfiguration("enable_nav_cmd_bridge").perform(context)
+        enable_bridge = (
+            _as_bool(bridge_arg)
+            if bridge_arg != ""
+            else bool(real_cfg.get("enable_nav_cmd_bridge", True))
+        )
+        dryrun_arg = LaunchConfiguration("bridge_dryrun").perform(context)
+        bridge_dryrun = (
+            _as_bool(dryrun_arg)
+            if dryrun_arg != ""
+            else bool(real_cfg.get("bridge_dryrun", True))
+        )
+        default_gait = LaunchConfiguration("default_gait").perform(context) or "stair"
 
         if enable_fusion:
+            lio_cloud_topic = fused_topic
+            planner_cloud_topic = fused_topic
             actions.append(
                 Node(
                     package="scan_planner",
@@ -200,8 +229,52 @@ def _setup(context):
                     ],
                 )
             )
+        else:
+            # M20 主线：/LIDAR/POINTS 已在 base_link，直接喂给 Super-LIO；
+            # 规划器前经 base_link_cloud_filter_node 裁剪机身自遮挡点并规范 frame_id="base_link"
+            lio_cloud_topic = m20_lidar
+            if enable_cloud_filter:
+                planner_cloud_topic = filtered_lidar
+                actions.append(
+                    Node(
+                        package="scan_planner",
+                        executable="base_link_cloud_filter_node",
+                        name="base_link_cloud_filter",
+                        output="screen",
+                        parameters=[
+                            cloud_filter_yaml,
+                            {
+                                "use_sim_time": use_sim_time,
+                                "input_topic": m20_lidar,
+                                "output_topic": filtered_lidar,
+                                "target_frame": "base_link",
+                            },
+                        ],
+                    )
+                )
+            else:
+                planner_cloud_topic = m20_lidar
 
-        # 外部 SLAM 重定位后端挂钩 (默认 super_lio -> relocation.py)
+        # 强制 base_link 约定，防止 planner.yaml 覆盖回 true
+        cloud_is_world = False
+        need_extrinsic = False
+
+        cmd_vel_topic = (
+            LaunchConfiguration("cmd_vel_topic").perform(context)
+            or topics.get("cmd_vel", "/cmd_vel")
+        )
+        safety = real_cfg.get("safety_limits", {})
+        max_vx = float(safety.get("max_vx", 0.45))
+        max_vy = float(safety.get("max_vy", 0.35))
+        max_vyaw = float(safety.get("max_vyaw", 0.65))
+        controller_overrides = {
+            **common,
+            "max_vx": max_vx,
+            "max_vy": max_vy,
+            "max_vyaw": max_vyaw,
+        }
+
+        # Super-LIO M20 重定位后端（唯一主线定位链）
         loc_hooks = real_cfg.get("localization_launch", {})
         if loc_backend in loc_hooks:
             pkg_name = loc_hooks[loc_backend]["package"]
@@ -211,20 +284,26 @@ def _setup(context):
                 loc_launch = os.path.join(loc_share, "launch", launch_file)
                 if os.path.isfile(loc_launch):
                     actions.append(
-                        IncludeLaunchDescription(PythonLaunchDescriptionSource(loc_launch))
-                    )
-                else:
-                    actions.append(
-                        LogInfo(
-                            msg=f"[Step 1] Found '{pkg_name}' but missing '{loc_launch}'; launch localization externally."
+                        IncludeLaunchDescription(
+                            PythonLaunchDescriptionSource(loc_launch),
+                            launch_arguments={
+                                "lidar_topic": lio_cloud_topic,
+                                "imu_topic": imu_topic,
+                                "save_map_dir": os.path.dirname(os.path.abspath(pcd_map_file)),
+                                "map_name": os.path.basename(os.path.abspath(pcd_map_file)),
+                                "rviz": "false",
+                                "use_sim_time": str(use_sim_time).lower(),
+                            }.items(),
                         )
                     )
+                else:
+                    raise RuntimeError(f"Super-LIO reloc launch missing: {loc_launch}")
             except PackageNotFoundError:
                 actions.append(
                     LogInfo(
                         msg=(
-                            f"[Step 1] External localization package '{pkg_name}' not installed locally. "
-                            f"Waiting for odometry on '{body_pose_topic}' and point cloud on '{planner_cloud_topic}'."
+                            f"[Step 1] Package '{pkg_name}' not built yet. Run ./deploy.sh --build "
+                            f"or launch Super-LIO externally publishing '{body_pose_topic}'."
                         )
                     )
                 )
@@ -232,9 +311,51 @@ def _setup(context):
             actions.append(
                 LogInfo(
                     msg=(
-                        f"[Step 1] Localization backend='{loc_backend}': subscribing odom='{body_pose_topic}', "
-                        f"cloud='{planner_cloud_topic}', cloud_is_world={cloud_is_world}."
+                        f"[Step 1] External localization mode ('{loc_backend}'): "
+                        f"expecting odom='{body_pose_topic}', cloud='{planner_cloud_topic}'."
                     )
+                )
+            )
+
+        # 补发 world -> base_link TF（Super-LIO 默认仅发 world -> imu；不造 lidar_link TF）
+        if bool(real_cfg.get("enable_odom_to_tf", True)):
+            actions.append(
+                Node(
+                    package="scan_planner",
+                    executable="odom_to_tf.py",
+                    name="odom_to_tf",
+                    output="screen",
+                    parameters=[
+                        {
+                            "use_sim_time": use_sim_time,
+                            "odom_topic": body_pose_topic,
+                            "parent_frame": map_frame_id,
+                            "child_frame": "base_link",
+                        }
+                    ],
+                )
+            )
+
+        # Twist -> /NAV_CMD 底盘协议桥接节点（默认 dryrun=true，仅发 /cmd_vel_dryrun）
+        if enable_bridge:
+            actions.append(
+                Node(
+                    package="scan_planner",
+                    executable="twist_to_nav_cmd_bridge.py",
+                    name="twist_to_nav_cmd_bridge",
+                    output="screen",
+                    parameters=[
+                        nav_bridge_yaml,
+                        {
+                            "use_sim_time": use_sim_time,
+                            "cmd_vel_topic": cmd_vel_topic,
+                            "dryrun": bridge_dryrun,
+                            "default_gait": default_gait,
+                            "max_vx": max_vx,
+                            "max_vy": max_vy,
+                            "max_vyaw": max_vyaw,
+                        },
+                    ],
                 )
             )
     else:
@@ -293,6 +414,8 @@ def _setup(context):
             cloud_is_world = True
             need_extrinsic = False
 
+        # 仅仿真模式加载 Go2 URDF 与仿真器节点（真机不依赖 go2_description）
+        go2_share = get_package_share_directory("go2_description")
         actions.extend(
             [
                 Node(
@@ -344,58 +467,60 @@ def _setup(context):
                     parameters=[controllers_yaml, common],
                     remappings=[("body_pose", body_pose_topic)],
                 ),
+                Node(
+                    package="robot_state_publisher",
+                    executable="robot_state_publisher",
+                    name="go2_robot_state_publisher",
+                    output="screen",
+                    parameters=[
+                        common,
+                        {
+                            "robot_description": Command(
+                                [
+                                    "xacro ",
+                                    os.path.join(go2_share, "xacro", "robot.xacro"),
+                                    " use_gazebo:=false",
+                                ]
+                            )
+                        },
+                    ],
+                ),
             ]
         )
 
     # --------------------------------------------------------------------------
-    # 3. 核心 SCAN-Planner 规划与避障节点 (核心算法未做任何修改) + 机器人 URDF
+    # 3. 核心 SCAN-Planner 规划与避障节点 (核心算法 0 行改动)
     # --------------------------------------------------------------------------
-    actions.extend(
-        [
-            Node(
-                package="scan_planner",
-                executable="scan_planner_node",
-                name="scan_planner_node",
-                output="screen",
-                parameters=[
-                    planner_yaml,
-                    {
-                        **common,
-                        "fsm.navi_mode": navi_mode,
-                        "grid_map.frame_id": map_frame_id,
-                        "grid_map.sensor_type": "lidar",
-                        "grid_map.cloud_is_world": cloud_is_world,
-                        "grid_map.need_extrinsic": need_extrinsic,
-                    },
-                ],
-                remappings=[
-                    ("body_pose", body_pose_topic),
-                    ("sensor_pose", sensor_pose_topic),
-                    ("cloud", planner_cloud_topic),
-                    ("move_base_simple/goal", "/move_base_simple/goal"),
-                    ("initial_path", "/initial_path"),
-                ],
-            ),
-            Node(
-                package="robot_state_publisher",
-                executable="robot_state_publisher",
-                name="go2_robot_state_publisher",
-                output="screen",
-                parameters=[
-                    common,
-                    {
-                        "robot_description": Command(
-                            ["xacro ", os.path.join(go2_share, "xacro", "robot.xacro"),
-                             " use_gazebo:=false"]
-                        )
-                    },
-                ],
-            ),
-        ]
+    actions.append(
+        Node(
+            package="scan_planner",
+            executable="scan_planner_node",
+            name="scan_planner_node",
+            output="screen",
+            parameters=planner_param_files
+            + [
+                {
+                    **common,
+                    "fsm.navi_mode": navi_mode,
+                    "grid_map.frame_id": map_frame_id,
+                    "grid_map.sensor_type": "lidar",
+                    "grid_map.body_height": body_height,
+                    "grid_map.cloud_is_world": cloud_is_world,
+                    "grid_map.need_extrinsic": need_extrinsic,
+                }
+            ],
+            remappings=[
+                ("body_pose", body_pose_topic),
+                ("sensor_pose", sensor_pose_topic),
+                ("cloud", planner_cloud_topic),
+                ("move_base_simple/goal", "/move_base_simple/goal"),
+                ("initial_path", "/initial_path"),
+            ],
+        )
     )
 
     # --------------------------------------------------------------------------
-    # 4. 轨迹跟踪控制器 (输出标准 geometry_msgs/Twist: vx, vy, omega)
+    # 4. 轨迹跟踪控制器（真机仅用 closed_loop_controller 输出平面 Twist）
     # --------------------------------------------------------------------------
     if controller_mode == "open_loop":
         actions.append(
@@ -454,7 +579,7 @@ def _setup(context):
             )
 
     # --------------------------------------------------------------------------
-    # 5. Mode 3 3D 选点桥接 / 参考路径演示发布器
+    # 5. Mode 3 参考路径发布器（主线：一条连续 3D 地面路线 YAML -> /initial_path）
     # --------------------------------------------------------------------------
     if navi_mode == 3:
         if reference_path_file:
@@ -473,7 +598,7 @@ def _setup(context):
                     ],
                 )
             )
-        elif bool(nav_cfg.get("enable_3d_goal_bridge", True)):
+        elif not is_real and bool(nav_cfg.get("enable_3d_goal_bridge", False)):
             actions.append(
                 Node(
                     package="scan_planner",
@@ -484,6 +609,7 @@ def _setup(context):
                         {
                             **common,
                             "frame_id": map_frame_id,
+                            "body_height": body_height,
                             "floor_change_z_threshold": float(
                                 nav_cfg.get("floor_change_z_threshold", 0.8)
                             ),
@@ -498,9 +624,19 @@ def _setup(context):
                     ],
                 )
             )
+        else:
+            actions.append(
+                LogInfo(
+                    msg=(
+                        "[Step 1] Mode 3 started without reference_path_file. "
+                        "Pass reference_path_file:=<route.yaml> (or publish /initial_path manually; "
+                        "note reference_path_publisher publishes once per run)."
+                    )
+                )
+            )
 
     # --------------------------------------------------------------------------
-    # 6. RViz2 预置导航界面 (加载 navigation.rviz)
+    # 6. RViz2 可视化界面（RK3588 真机建议优先 --no-rviz 或外接主机查看，防占用单线程 CPU）
     # --------------------------------------------------------------------------
     if enable_rviz:
         actions.append(
@@ -519,29 +655,38 @@ def _setup(context):
 
 
 def generate_launch_description():
-    """声明 Step 1 重定位与导航启动参数 / Declare Step 1 launch arguments."""
     return LaunchDescription(
         [
             DeclareLaunchArgument("mode", default_value="",
                                   description="运行模式: sim (PC仿真) 或 real (山猫M20 Pro真机)"),
             DeclareLaunchArgument("pcd_map_file", default_value="",
-                                  description="Step 0 生成的先验 PCD 地图绝对路径 (sim 默认 <ws>/map.pcd)"),
+                                  description="Step 0 先验 PCD 地图绝对路径 (仅给 Super-LIO 重定位与 RViz)"),
             DeclareLaunchArgument("navi_mode", default_value="",
-                                  description="1=RViz 2D Goal Pose, 3=3D跨层选点/楼梯参考路径"),
-            DeclareLaunchArgument("controller_mode", default_value="",
-                                  description="closed_loop (输出cmd_vel) 或 open_loop (3D跨层仿真)"),
-            DeclareLaunchArgument("cmd_vel_topic", default_value="",
-                                  description="覆盖底盘速度指令输出话题 (如 /cmd_vel 或 /cmd_vel_dryrun)"),
-            DeclareLaunchArgument("localization_backend", default_value="",
-                                  description="真机定位后端: super_lio (主推) / m20_builtin / fast_lio_localization / elevator_lio / external"),
-            DeclareLaunchArgument("enable_dual_lidar_fusion", default_value="",
-                                  description="是否启用双雷达融合节点 (true=外接双路融合 / false=GOS直连/LIDAR/POINTS)"),
+                                  description="导航模式 (真机主线默认 3 = 全程 3D 参考路径)"),
             DeclareLaunchArgument("reference_path_file", default_value="",
-                                  description="可选: Mode 3 自动发布的 3D 参考路径 YAML 文件"),
+                                  description="Mode 3 连续 3D 地面路线 YAML 绝对路径 (route_recorder.py 录制)"),
+            DeclareLaunchArgument("body_height", default_value="",
+                                  description="机身原点离地高度(m)，与路线录制一致 (M20 默认 0.45)"),
+            DeclareLaunchArgument("controller_mode", default_value="",
+                                  description="closed_loop (真机固定) 或 open_loop (3D 仿真)"),
+            DeclareLaunchArgument("cmd_vel_topic", default_value="",
+                                  description="覆盖控制器速度话题 (默认真机 /cmd_vel)"),
+            DeclareLaunchArgument("localization_backend", default_value="",
+                                  description="定位后端: super_lio (主线) 或 external"),
+            DeclareLaunchArgument("enable_dual_lidar_fusion", default_value="",
+                                  description="是否启用双雷达融合 (GOS 直连 /LIDAR/POINTS 必须为 false)"),
+            DeclareLaunchArgument("enable_base_link_cloud_filter", default_value="",
+                                  description="是否启用 base_link 自遮挡裁剪节点 (真机默认 true)"),
+            DeclareLaunchArgument("enable_nav_cmd_bridge", default_value="",
+                                  description="是否启用 Twist->/NAV_CMD 桥接节点 (真机默认 true)"),
+            DeclareLaunchArgument("bridge_dryrun", default_value="",
+                                  description="桥接空跑开关 (true=仅发 /cmd_vel_dryrun, false=实发 /NAV_CMD)"),
+            DeclareLaunchArgument("default_gait", default_value="stair",
+                                  description="桥接默认步态死区回退: flat (0x3002) 或 stair (0x3003)"),
             DeclareLaunchArgument("enable_rviz", default_value="true",
-                                  description="是否启动预置 RViz2 导航界面 (true/false)"),
+                                  description="是否启动 RViz2 (RK3588 真机建议 false)"),
             DeclareLaunchArgument("rviz_config", default_value="navigation.rviz",
-                                  description="RViz2 配置文件名 (默认 navigation.rviz)"),
+                                  description="RViz2 配置文件名"),
             DeclareLaunchArgument("init_x", default_value="", description="仿真初始 X (m)"),
             DeclareLaunchArgument("init_y", default_value="", description="仿真初始 Y (m)"),
             DeclareLaunchArgument("init_z", default_value="", description="仿真初始 Z (m)"),

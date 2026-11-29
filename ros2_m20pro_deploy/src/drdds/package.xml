@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>drdds</name>
+  <version>1.0.0</version>
+  <description>DeepRobotics Lynx M20 Pro ROS 2 / DrDDS custom message definitions for /NAV_CMD, /MOTION_INFO, /MOTION_STATE, /GAIT, and /HES_STATUS.</description>
+  <maintainer email="maintainer@example.com">M20 Pro Deployment Maintainers</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>rosidl_default_generators</buildtool_depend>
+  <exec_depend>rosidl_default_runtime</exec_depend>
+  <member_of_group>rosidl_interface_packages</member_of_group>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

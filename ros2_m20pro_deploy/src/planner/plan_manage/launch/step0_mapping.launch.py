@@ -1,13 +1,15 @@
-"""Step 0 启动文件：山猫 M20 Pro 手动遥控扫图建图流水线（双雷达点云融合 + Super-LIO/SLAM + rosbag2）。
+"""Step 0 启动文件：山猫 M20 Pro 手动遥控建图流水线（Super-LIO + world->base_link TF + rosbag2）。
 
-Step 0 manual mapping pipeline launch file (Dual-LiDAR fusion + Super-LIO/SLAM + rosbag2).
+Step 0 manual mapping pipeline launch file (Lynx M20 Pro + Super-LIO + rosbag2).
 
 业务流程 / Workflow (Lynx M20 Pro 1F -> 2F Manual Mapping):
-  1. 启动本文件：拉起双雷达点云融合 (`dual_lidar_fusion_node`，可选，GOS 直连原厂 `/LIDAR/POINTS` 时可关闭)、
-     SLAM 建图后端 (`super_lio` 主方案 / `m20_builtin` / `fast_lio` / `elevator_lio`) 与 `ros2 bag record`。
-  2. 操作员手动遥控山猫 M20 Pro 从 1 楼走廊平稳走过折返楼梯至 2 楼楼道。
-  3. 结束后在另一终端运行一键存图与校验命令：
-       `ros2 run scan_planner save_map.py --pcd <输出地图路径.pcd>`
+  1. 在 GOS (10.21.31.104) 启动本文件：拉起 Super-LIO M20 建图 (`m20_mapping.launch.py`，
+     默认直连 `/LIDAR/POINTS` + `/IMU`、单位 `lidar_imu` 外参、`save_map=true`)、`odom_to_tf.py`
+     (`world -> base_link`) 与 `ros2 bag record`。
+  2. 先静止 3-5 秒让 Super-LIO 完成重力初始化，再匀速遥控走完 1F -> 楼梯 -> 平台 -> 2F。
+  3. 结束后按 Ctrl+C (SIGINT) 正常退出，Super-LIO 自动合并并落盘 `<map_dir>/<map_name>.pcd`。
+  4. 执行离线校验（自动读取 `step0_mapping.yaml` 阈值）：
+       `ros2 run scan_planner save_map.py --pcd <map_dir>/<map_name>.pcd`
 """
 
 import datetime
@@ -29,21 +31,28 @@ from launch_ros.actions import Node
 
 
 def _as_bool(value):
-    """将启动参数字符串解析为布尔值 / Parse launch string to bool."""
     return str(value).lower() in ("1", "true", "yes", "on")
 
 
 def _default_repo_map(scan_share):
-    """推导仓库根目录默认 map.pcd 路径，供 mode:=sim 离线演练 Step 0 流水线。"""
     ws_root = os.path.abspath(os.path.join(scan_share, "..", "..", "..", ".."))
     candidate = os.path.join(ws_root, "map.pcd")
     return candidate if os.path.isfile(candidate) else ""
 
 
+def _resolve_writable_dir(preferred, fallback):
+    try:
+        os.makedirs(preferred, exist_ok=True)
+        return preferred
+    except OSError:
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
+
+
 def _setup(context):
-    """解析 YAML 配置与命令行覆盖参数，组装 Step 0 建图流水线节点。"""
     scan_share = get_package_share_directory("scan_planner")
     fusion_yaml = os.path.join(scan_share, "config", "dual_lidar_fusion.yaml")
+    cloud_filter_yaml = os.path.join(scan_share, "config", "m20_cloud_filter.yaml")
     step0_yaml_path = os.path.join(scan_share, "config", "step0_mapping.yaml")
     with open(step0_yaml_path, "r", encoding="utf-8") as handle:
         cfg = yaml.safe_load(handle).get("step0_mapping", {})
@@ -63,43 +72,57 @@ def _setup(context):
     enable_fusion = (
         _as_bool(fusion_arg)
         if fusion_arg != ""
-        else (True if mode == "sim" else bool(cfg.get("real_enable_dual_lidar_fusion", True)))
+        else (True if mode == "sim" else bool(cfg.get("real_enable_dual_lidar_fusion", False)))
     )
     enable_rviz = _as_bool(LaunchConfiguration("enable_rviz").perform(context))
     slam_backend = LaunchConfiguration("slam_backend").perform(context) or cfg.get(
         "slam_backend", "super_lio"
     )
-    map_dir = LaunchConfiguration("map_dir").perform(context) or cfg.get("output", {}).get(
-        "map_dir", "/tmp/scan_planner_maps"
+    default_map_dir = (
+        "/tmp/scan_planner_maps"
+        if mode == "sim"
+        else cfg.get("output", {}).get("map_dir", "/ws/data/maps")
+    )
+    default_bag_dir = (
+        "/tmp/scan_planner_bags"
+        if mode == "sim"
+        else cfg.get("output", {}).get("bag_dir", "/ws/data/bags")
+    )
+    map_dir = _resolve_writable_dir(
+        LaunchConfiguration("map_dir").perform(context) or default_map_dir,
+        "/tmp/scan_planner_maps",
+    )
+    bag_dir = _resolve_writable_dir(
+        LaunchConfiguration("bag_dir").perform(context) or default_bag_dir,
+        "/tmp/scan_planner_bags",
     )
     map_name = LaunchConfiguration("map_name").perform(context) or cfg.get("output", {}).get(
         "map_name", "building_1f_2f"
     )
-    bag_dir = LaunchConfiguration("bag_dir").perform(context) or cfg.get("output", {}).get(
-        "bag_dir", "/tmp/scan_planner_bags"
-    )
-    pcd_save_path = os.path.join(map_dir, f"{map_name}.pcd")
+    map_filename = map_name if map_name.endswith(".pcd") else f"{map_name}.pcd"
+    pcd_save_path = os.path.join(map_dir, map_filename)
 
     real_topics = cfg.get("real_topics", {})
     front_topic = real_topics.get("front_lidar", "/lidar_front/points")
     rear_topic = real_topics.get("rear_lidar", "/lidar_rear/points")
     fused_topic = real_topics.get("fused_lidar", "/fused_lidar/points")
-    slam_cloud_input = (
-        fused_topic if enable_fusion else real_topics.get("m20_merged_lidar", "/LIDAR/POINTS")
-    )
+    m20_lidar = real_topics.get("m20_merged_lidar", "/LIDAR/POINTS")
+    imu_topic = real_topics.get("imu", "/IMU")
+    slam_odom = real_topics.get("slam_odom", "/lio/odom")
+    slam_cloud_input = fused_topic if enable_fusion else m20_lidar
 
     actions = [
         LogInfo(
             msg=(
                 f"[Step 0 Mapping] mode={mode}, slam_backend={slam_backend}, "
-                f"dual_lidar_fusion={enable_fusion}, slam_cloud={slam_cloud_input}, "
-                f"pcd_save_path={pcd_save_path}, record_bag={record_bag}"
+                f"dual_lidar_fusion={enable_fusion}, lidar='{slam_cloud_input}', "
+                f"imu='{imu_topic}', output_pcd='{pcd_save_path}', record_bag={record_bag}"
             )
         )
     ]
 
     # --------------------------------------------------------------------------
-    # 1. 仿真建图演练前端 (仅 mode:=sim): 加载 map.pcd 并切分为前后模拟双雷达
+    # 1. 仿真建图演练前端 (仅 mode:=sim；仅用于软件链路演练，不代表真机建图验证)
     # --------------------------------------------------------------------------
     if mode == "sim":
         sim_pcd = LaunchConfiguration("sim_pcd_file").perform(context) or _default_repo_map(scan_share)
@@ -130,12 +153,7 @@ def _setup(context):
                     output="screen",
                     parameters=[
                         controllers_yaml,
-                        {
-                            "use_sim_time": use_sim_time,
-                            "init_x": -5.5,
-                            "init_y": 5.5,
-                            "init_z": 0.5,
-                        },
+                        {"use_sim_time": use_sim_time, "init_x": -5.5, "init_y": 5.5, "init_z": 0.5},
                     ],
                     remappings=[("body_pose", "/quad_0/body_pose")],
                 ),
@@ -158,7 +176,7 @@ def _setup(context):
         )
 
     # --------------------------------------------------------------------------
-    # 2. 前后双激光雷达点云融合节点 (保留 XYZIRT 字段供 Super-LIO 去畸变与存盘)
+    # 2. 双雷达融合节点（仅仿真或外接双路 rslidar_sdk 时启用；GOS 直连默认关闭）
     # --------------------------------------------------------------------------
     if enable_fusion:
         actions.append(
@@ -182,7 +200,7 @@ def _setup(context):
         )
 
     # --------------------------------------------------------------------------
-    # 3. 外部 SLAM 建图后端挂钩 (仅 mode:=real，默认 super_lio)
+    # 3. 真机主线：Super-LIO M20 建图 + world->base_link TF + 可选 base_link 过滤供 RViz
     # --------------------------------------------------------------------------
     if mode == "real":
         slam_map = cfg.get("slam_launch", {})
@@ -195,57 +213,71 @@ def _setup(context):
                 if os.path.isfile(slam_launch_path):
                     actions.append(
                         IncludeLaunchDescription(
-                            PythonLaunchDescriptionSource(slam_launch_path)
+                            PythonLaunchDescriptionSource(slam_launch_path),
+                            launch_arguments={
+                                "lidar_topic": slam_cloud_input,
+                                "imu_topic": imu_topic,
+                                "save_map": "true",
+                                "save_map_dir": map_dir,
+                                "map_name": map_filename,
+                                "rviz": "false",
+                                "use_sim_time": str(use_sim_time).lower(),
+                            }.items(),
                         )
                     )
                 else:
-                    actions.append(
-                        LogInfo(
-                            msg=(
-                                f"[Step 0] Package '{pkg_name}' found, but '{slam_launch_path}' "
-                                "not found. Launch SLAM externally or update step0_mapping.yaml."
-                            )
-                        )
-                    )
+                    raise RuntimeError(f"Super-LIO launch file missing: {slam_launch_path}")
             except PackageNotFoundError:
                 actions.append(
                     LogInfo(
                         msg=(
-                            f"[Step 0] External SLAM package '{pkg_name}' is not installed in this "
-                            "isolated workspace yet. Fusion & rosbag2 remain active; launch "
-                            f"{slam_backend} (e.g. Liansheng-Wang/Super-LIO ros2 branch) subscribing "
-                            f"to cloud='{slam_cloud_input}' and IMU='{real_topics.get('imu', '/IMU')}'."
+                            f"[Step 0] Package '{pkg_name}' not built yet. Run ./deploy.sh --build "
+                            f"to compile src/localization/super_lio."
                         )
                     )
                 )
-        elif slam_backend == "m20_builtin":
+
+        if bool(cfg.get("real_enable_odom_to_tf", True)):
             actions.append(
-                LogInfo(
-                    msg=(
-                        "[Step 0] Using Lynx M20 Pro built-in NOS mapping (`sudo drmap mapping`). "
-                        "rosbag2 backup recording is active."
-                    )
+                Node(
+                    package="scan_planner",
+                    executable="odom_to_tf.py",
+                    name="odom_to_tf",
+                    output="screen",
+                    parameters=[
+                        {
+                            "use_sim_time": use_sim_time,
+                            "odom_topic": slam_odom,
+                            "parent_frame": "world",
+                            "child_frame": "base_link",
+                        }
+                    ],
                 )
             )
-        else:
+
+        if not enable_fusion and enable_rviz:
             actions.append(
-                LogInfo(
-                    msg=(
-                        "[Step 0] Using dual_lidar_fusion TF map accumulation mode. "
-                        "Ensure map_frame -> base_link TF is published while walking 1F -> 2F."
-                    )
+                Node(
+                    package="scan_planner",
+                    executable="base_link_cloud_filter_node",
+                    name="base_link_cloud_filter",
+                    output="screen",
+                    parameters=[
+                        cloud_filter_yaml,
+                        {"use_sim_time": use_sim_time, "input_topic": m20_lidar},
+                    ],
                 )
             )
 
     # --------------------------------------------------------------------------
-    # 4. Rosbag2 录制进程 (记录原始点云、融合点云、IMU、里程计与 TF 树)
+    # 4. Rosbag2 录制进程（离线回放调优 Super-LIO 必备）
     # --------------------------------------------------------------------------
     if record_bag:
-        os.makedirs(bag_dir, exist_ok=True)
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        bag_path = os.path.join(bag_dir, f"{map_name}_{stamp}")
+        bag_stem = map_filename[:-4] if map_filename.endswith(".pcd") else map_filename
+        bag_path = os.path.join(bag_dir, f"{bag_stem}_{stamp}")
         topics = cfg.get("output", {}).get(
-            "bag_topics", [slam_cloud_input, "/IMU", "/tf", "/tf_static"]
+            "bag_topics", [slam_cloud_input, imu_topic, slam_odom, "/tf", "/tf_static"]
         )
         actions.append(
             ExecuteProcess(
@@ -255,9 +287,6 @@ def _setup(context):
         )
         actions.append(LogInfo(msg=f"[Step 0] Recording rosbag2 to: {bag_path}"))
 
-    # --------------------------------------------------------------------------
-    # 5. 可选 RViz2 可视化界面
-    # --------------------------------------------------------------------------
     if enable_rviz:
         actions.append(
             IncludeLaunchDescription(
@@ -271,38 +300,48 @@ def _setup(context):
             )
         )
 
-    save_srv = cfg.get("slam_launch", {}).get(slam_backend, {}).get("save_map_service", "/save_map")
-    actions.append(
-        LogInfo(
-            msg=(
-                "[Step 0] When finished walking 1F -> 2F, save & validate the prior map with:\n"
-                f"  ros2 run scan_planner save_map.py --slam-service {save_srv} --pcd {pcd_save_path}"
+    if mode == "real":
+        actions.append(
+            LogInfo(
+                msg=(
+                    "[Step 0] 建图完成后按 Ctrl+C 正常退出，Super-LIO 将自动合并保存地图至:\n"
+                    f"  {pcd_save_path}\n"
+                    "随后执行离线校验:\n"
+                    f"  ros2 run scan_planner save_map.py --pcd {pcd_save_path}"
+                )
             )
         )
-    )
+    else:
+        actions.append(
+            LogInfo(
+                msg=(
+                    "[Step 0 SIM] Save & validate simulated fusion cloud with:\n"
+                    f"  ros2 run scan_planner save_map.py --call-fusion-service --pcd {pcd_save_path}"
+                )
+            )
+        )
     return actions
 
 
 def generate_launch_description():
-    """声明 Step 0 建图流水线启动参数 / Declare Step 0 launch arguments."""
     return LaunchDescription(
         [
             DeclareLaunchArgument("mode", default_value="",
-                                  description="运行模式: sim (仿真演练) 或 real (山猫M20 Pro真机建图)"),
+                                  description="运行模式: sim (PC仿真演练) 或 real (山猫M20 Pro真机建图)"),
             DeclareLaunchArgument("slam_backend", default_value="",
-                                  description="SLAM后端: super_lio (主推) / m20_builtin / fast_lio / elevator_lio / fusion_accum"),
+                                  description="定位/建图后端 (主线默认 super_lio)"),
             DeclareLaunchArgument("enable_dual_lidar_fusion", default_value="",
-                                  description="是否启用双雷达融合节点 (true=外接rslidar双路融合 / false=GOS直连/LIDAR/POINTS)"),
+                                  description="是否启用双雷达融合 (GOS 直连 /LIDAR/POINTS 必须为 false)"),
             DeclareLaunchArgument("map_dir", default_value="",
-                                  description="先验 PCD 地图保存目录"),
+                                  description="持久化先验地图保存目录 (真机默认 /ws/data/maps)"),
             DeclareLaunchArgument("map_name", default_value="",
-                                  description="先验 PCD 地图文件名 (不含 .pcd)"),
+                                  description="先验地图文件名 (如 building_1f_2f)"),
             DeclareLaunchArgument("bag_dir", default_value="",
-                                  description="rosbag2 录制目录"),
+                                  description="持久化 rosbag2 录制目录 (真机默认 /ws/data/bags)"),
             DeclareLaunchArgument("record_bag", default_value="",
-                                  description="是否录制 rosbag2 (true/false，留空读 YAML)"),
+                                  description="是否录制 rosbag2 (true/false)"),
             DeclareLaunchArgument("enable_rviz", default_value="false",
-                                  description="是否同时拉起 RViz2 实时查看点云"),
+                                  description="是否同时启动 RViz2 (RK3588 真机建议 false 降低 CPU 占用)"),
             DeclareLaunchArgument("sim_pcd_file", default_value="",
                                   description="仅 mode:=sim 使用的仿真场景 PCD 路径"),
             DeclareLaunchArgument("use_sim_time", default_value="false",

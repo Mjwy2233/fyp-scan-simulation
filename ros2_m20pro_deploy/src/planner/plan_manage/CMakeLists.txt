@@ -61,7 +61,9 @@ foreach(target open_loop_controller closed_loop_controller go2_kinematic_sim go2
 endforeach()
 
 # ------------------------------------------------------------------------------
-# 新增前端模块：前后双激光雷达点云融合节点 / Dual-LiDAR point cloud fusion node
+# 新增前端模块：
+#   1. dual_lidar_fusion_node: 外接 rslidar_sdk 双路融合节点（可选/仿真演练）
+#   2. base_link_cloud_filter_node: M20 /LIDAR/POINTS 零外参 base_link 自遮挡裁剪节点（真机主线）
 # ------------------------------------------------------------------------------
 add_executable(dual_lidar_fusion_node src/dual_lidar_fusion_node.cpp)
 target_include_directories(dual_lidar_fusion_node PRIVATE include ${PCL_INCLUDE_DIRS})
@@ -69,6 +71,9 @@ ament_target_dependencies(dual_lidar_fusion_node
   geometry_msgs message_filters pcl_conversions rclcpp sensor_msgs std_srvs
   tf2 tf2_eigen tf2_ros)
 target_link_libraries(dual_lidar_fusion_node Eigen3::Eigen ${PCL_LIBRARIES})
+
+add_executable(base_link_cloud_filter_node src/base_link_cloud_filter_node.cpp)
+ament_target_dependencies(base_link_cloud_filter_node rclcpp sensor_msgs)
 
 # ------------------------------------------------------------------------------
 # 安装可执行文件、头文件、Launch、配置、RViz 与 Python 脚本
@@ -80,6 +85,7 @@ install(TARGETS
   go2_kinematic_sim
   go2_gait_publisher
   dual_lidar_fusion_node
+  base_link_cloud_filter_node
   DESTINATION lib/${PROJECT_NAME})
 
 install(DIRECTORY include/ DESTINATION include)
@@ -87,14 +93,19 @@ install(DIRECTORY launch config rviz DESTINATION share/${PROJECT_NAME} OPTIONAL)
 install(PROGRAMS
   scripts/keypoint_recorder.py
   scripts/reference_path_publisher.py
+  scripts/route_recorder.py
+  scripts/validate_route.py
   scripts/save_map.py
   scripts/validate_map.py
   scripts/goal_3d_bridge.py
   scripts/sim_dual_lidar_splitter.py
+  scripts/odom_to_tf.py
+  scripts/twist_to_nav_cmd_bridge.py
+  scripts/m20_sensor_check.py
   DESTINATION lib/${PROJECT_NAME} OPTIONAL)
 
 # ------------------------------------------------------------------------------
-# 单元测试与 Launch 集成测试 (保留全部原版测试)
+# 单元测试与 Launch 集成测试 (保留全部原版测试 + 新增 M20 流水线单元测试)
 # ------------------------------------------------------------------------------
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
@@ -109,6 +120,11 @@ if(BUILD_TESTING)
   ament_add_pytest_test(
     test_reference_path_publisher_unit
     test/test_reference_path_publisher_unit.py
+    PYTHON_EXECUTABLE /usr/bin/python3
+    ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)
+  ament_add_pytest_test(
+    test_m20_pipeline_unit
+    test/test_m20_pipeline_unit.py
     PYTHON_EXECUTABLE /usr/bin/python3
     ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)
   set(ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD} "${_pytest_disable_plugin_autoload}")

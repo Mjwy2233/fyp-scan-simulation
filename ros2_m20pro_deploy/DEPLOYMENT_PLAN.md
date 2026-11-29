@@ -1,312 +1,266 @@
-# 山猫 M20 Pro 四足机器人室内及跨楼层（1F–2F）自主导航真机部署方案 (`DEPLOYMENT_PLAN.md`)
+# 山猫 M20 Pro 室内及跨楼层（1F–2F）统一导航真机部署方案 (`DEPLOYMENT_PLAN.md`)
 
-> **文档用途**：供指导教师审核批准后，方可进入真机联调与实测阶段。  
-> **目标实车**：云深处 **山猫 M20 Pro**（三主机架构：AOS `10.21.33.103` / NOS `10.21.33.106` / GOS `10.21.33.104`，前后双 96 线速腾 RSAIRY 激光雷达 + 200 Hz IMU）。  
-> **目标场景**：室内平地走廊及 1 楼至 2 楼折返楼梯（初期验收范围：1F–2F）。  
-> **核心技术栈**：`SCAN-Planner`（ROS 2 Humble 移植版）+ **`Super-LIO`（`ros2` 分支：在线重力对齐 + OctVox/HKNN + 原生先验地图重定位）** + 双激光雷达 `XYZIRT` 融合节点（同时兼容山猫 M20 Pro 原厂 `localization.service` 作为对比基线）。  
-> **安全红线**：本方案**未修改任何核心避障/规划算法与山猫底层运控步态**，严禁在 AOS/NOS 主机上部署开发代码，全部运行于 **GOS (`10.21.33.104`) 隔离 Docker 容器或外接 Ubuntu 22.04 Humble 主机**。
+> **目标平台**：云深处 **山猫 M20 Pro**（三主机架构：AOS `10.21.31.103` / NOS `10.21.31.106` / GOS `10.21.31.104`，前后双 96 线速腾 RSAIRY 激光雷达 + 200 Hz IMU）。  
+> **统一架构**：**全程 Mode 3（连续 3D 参考路径 YAML）+ 唯一主线 SLAM（`Super-LIO` 建图 → `Super-LIO` 重定位，已纳入 `src/localization/`）+ `base_link` 零二次变换点云链 + `drdds` `/NAV_CMD` 底盘桥接**。  
+> **核心边界**：
+> 1. **核心算法零改动**：`SCAN-Planner` 原始规划/避障/控制器 C++ 代码与 `config/planner.yaml` 保持 0 行改动；底层运控与步态不改。
+> 2. **三主机严格隔离**：严禁登录修改 AOS / NOS，严禁修改原厂 `send_separately: false`；全部部署于 **GOS (`10.21.31.104`) 离线 ARM64 Humble Docker 容器**（`--cpuset-cpus=4-7` 绑定大核）或外接 `10.21.31.x` Ubuntu 22.04 Humble 笔记本。
+> 3. **技术口径透明**：Mode 3 参考路径由**人工遥控示教录制**，本方案解决的是“先验 3D 路线引导 + 实时局部 3D 避障与轨迹跟踪”，而非无先验的楼梯可通行性规划；PC 仿真仅用于验证软件链路，不代表真机实际爬楼性能。
 
 ---
 
-## 1. 系统整体架构与数据流
+## 1. 全程 Mode 3 统一方案与系统数据流
 
-### 1.1 系统架构图（Mermaid）
+### 1.1 为什么全程统一 Mode 3（平地 + 楼梯不切模式）？
+
+- 平地段与楼梯段统一在一条连续 3D 参考路径（`nav_msgs/Path` → `/initial_path`）中表达：**平地段 `z` 恒定，楼梯段 `z` 沿台阶踏面单调变化**，无需在导航过程中切换 `navi_mode=1` / `navi_mode=3`。
+- `route_recorder.py` 沿 1F → 楼梯 → 折返平台 → 2F 遥控示教录制路线，并将机身 `z` 统一减去一次 `body_height`（默认 `0.45 m`，上机实测标定后保持三处一致）；`scan_planner_node` 收到 `/initial_path` 后统一加回同一个 `grid_map.body_height`。
+- `map.pcd` **只用于 Super-LIO 先验重定位与 RViz 可视化**，不参与规划器局部避障；动态/静态局部障碍物全部来自实时雷达滑动窗口地图。
+
+### 1.2 系统架构图（Mermaid）
 
 ```mermaid
 flowchart LR
-  subgraph M20["山猫 M20 Pro 原厂硬件与驱动层 (AOS/NOS 严禁改动)"]
-    L1["前后双 96 线速腾 RSAIRY\n路径A(外接 rslidar_sdk): /lidar_front/points + /lidar_rear/points\n路径B(GOS直连原厂): /LIDAR/POINTS (10Hz, 已对齐 base_link)"]
-    IMU["机载 6轴 IMU\n/IMU (200Hz, 已对齐 base_link)"]
-    DOG["AOS 底层 RL 运控与安全层\n/NAV_CMD (drdds/msg/NavCmd)\n步态: 敏捷平地(0x3002)/敏捷楼梯(0x3003)\n硬件/遥控器最高优先级急停"]
+  subgraph M20["山猫 M20 Pro 原厂硬件层 (AOS/NOS 严禁改动)"]
+    LIDAR["前后双 96 线速腾雷达 (send_separately=false)\n/LIDAR/POINTS (10 Hz)\n物理点坐标已在 base_link (header写 lidar_link)"]
+    IMU["机载 6 轴 IMU\n/IMU (200 Hz, 轴向已对齐 base_link)"]
+    AOS["AOS 底层 RL 运控 (state=17)\n/NAV_CMD (drdds/msg/NavCmd)\n步态: 敏捷平地(0x3002) / 敏捷楼梯(0x3003)\n/MOTION_INFO, /MOTION_STATE, /HES_STATUS"]
   end
 
-  subgraph GOS["隔离部署层 (GOS 10.21.33.104 ARM64 Humble Docker 或 外接 Humble 主机)"]
-    FUSE["dual_lidar_fusion_node (按需启用)\nApproximateTime 同步 + TF->base_link\n机身自裁剪 + 完整保留 XYZIRT(ring/timestamp)\n-> /fused_lidar/points"]
-
-    subgraph SLAM["定位与建图模块 (已采纳导师建议: Super-LIO ros2)"]
-      S0["Step 0: Super-LIO 建图\nS^2 在线重力对齐 + OctVox\n+ rosbag2 录制 -> save_map.py 导出 .pcd"]
-      PCD["先验三维点云地图\nbuilding_1f_2f.pcd\n(map_pub -> /map_generator/global_cloud)"]
-      S1["Step 1: Super-LIO Relocation 重定位\n(可选对比: M20 Pro 原厂 /ODOM)\n输出实时全局里程计 /lio/odom + /tf"]
+  subgraph GOS["GOS (10.21.31.104) ARM64 Humble Docker (--cpuset-cpus=4-7)"]
+    subgraph LOC["唯一定位链: Super-LIO (src/localization/, commit f89f48d)"]
+      S0["Step 0: super_lio_node (m20_mapping.launch.py)\nROBOSENSE=8 解析 + 单位 lidar_imu\nCtrl+C 合并存盘 -> /ws/data/maps/*.pcd"]
+      S1["Step 1: relocation_node (m20_relocation.launch.py)\n先验 PCD 重定位 -> /lio/odom"]
     end
 
-    subgraph UI["人机交互界面 (RViz2 navigation.rviz)"]
-      RVIZ["RViz2 可视化\n2D Pose Estimate (/initialpose)\n2D Goal Pose (/move_base_simple/goal)\nPublish Point 3D (/clicked_point)"]
-      G3D["goal_3d_bridge.py\n1F-2F 折返楼梯锚点路由 -> /initial_path"]
-    end
+    TF["odom_to_tf.py\n/lio/odom -> TF world -> base_link\n(严禁伪造 lidar_link TF)"]
+    FILT["base_link_cloud_filter_node (零TF/零外参)\nM20 机身自遮挡盒裁剪 + 无损字节拷贝\nframe_id -> base_link -> /m20/lidar/points_filtered"]
 
-    subgraph PLAN_BLK["核心规划与跟踪 (原版算法零改动)"]
-      PLAN["scan_planner_node\n3D Sliding Map + 双圆柱膨胀\n投影 A* + B-spline 优化\n-> /planning/bspline"]
-      CTRL["closed_loop_controller\n轨迹跟踪反馈控制\n-> /cmd_vel (Twist: vx, vy, omega)"]
-      BRIDGE["外部协议桥接 (真机上车前挂接)\n/cmd_vel (Twist) -> /NAV_CMD (NavCmd, 10Hz)\n含超时归零看门狗与速度死区适配"]
-    end
+    ROUTE["Mode 3 路线工具链\nroute_recorder.py (录制/一键反向)\nvalidate_route.py (离线校验)\nreference_path_publisher.py -> /initial_path"]
+
+    PLAN["scan_planner_node (核心 0 改动 + planner_m20.yaml)\nnavi_mode=3, cloud_is_world=false, need_extrinsic=false\n双圆柱 (0.30m, 0.22m), 滑窗 8x8x5m -> /planning/bspline"]
+    CTRL["closed_loop_controller (核心 0 改动)\nmax_vx=0.45, max_vy=0.35, max_vyaw=0.65 -> /cmd_vel"]
+    BR["twist_to_nav_cmd_bridge.py (src/drdds/)\n20Hz, 0.40s超时归零, 官方步态死区适配\ndryrun=true -> /cmd_vel_dryrun\n--live-chassis -> /NAV_CMD"]
   end
 
-  L1 -->|"外接双路组播"| FUSE
-  L1 -->|"GOS 直连 /LIDAR/POINTS"| S0
-  L1 -->|"GOS 直连 /LIDAR/POINTS"| S1
-  L1 -->|"GOS 直连 /LIDAR/POINTS"| PLAN
-  FUSE -->|"/fused_lidar/points (XYZIRT)"| S0
-  FUSE -->|"/fused_lidar/points (XYZIRT)"| S1
-  FUSE -->|"/fused_lidar/points (XYZIRT)"| PLAN
+  LIDAR --> S0
+  LIDAR --> S1
+  LIDAR --> FILT
   IMU --> S0
   IMU --> S1
-  S0 -->|"save_map.py + validate_map.py"| PCD
-  PCD --> S1
-  PCD --> RVIZ
-  S1 -->|"/lio/odom (或 /ODOM)"| PLAN
-  S1 -->|"/lio/odom (或 /ODOM)"| CTRL
-  S1 -->|"/tf (world/map -> base_link)"| RVIZ
-  RVIZ -->|"/initialpose"| S1
-  RVIZ -->|"/move_base_simple/goal (Mode 1)"| PLAN
-  RVIZ -->|"/clicked_point (Mode 3 跨层)"| G3D
-  G3D -->|"/initial_path"| PLAN
+  S0 -->|"Ctrl+C 存盘 + save_map.py 校验"| S1
+  S1 -->|"/lio/odom"| TF
+  S1 -->|"/lio/odom"| PLAN
+  S1 -->|"/lio/odom"| CTRL
+  S1 -->|"/lio/odom"| ROUTE
+  FILT -->|"/m20/lidar/points_filtered (base_link)"| PLAN
+  ROUTE -->|"/initial_path (地面高度)"| PLAN
   PLAN -->|"/planning/bspline"| CTRL
-  PLAN -->|"/optimal_list, /grid_map/occupancy*"| RVIZ
-  CTRL -->|"/cmd_vel (vx, vy, omega)"| BRIDGE
-  BRIDGE -->|"/NAV_CMD (关闭原厂 planner.service)"| DOG
+  CTRL -->|"/cmd_vel (Twist)"| BR
+  AOS -.->|"/MOTION_INFO, /MOTION_STATE, /HES_STATUS"| BR
+  BR -->|"/NAV_CMD (已停 NOS planner.service)"| AOS
 ```
 
-### 1.2 系统架构图（ASCII 终端速览）
+### 1.3 核心 Topic 与坐标系汇总
 
-```text
-[Lynx M20 Pro AOS/NOS — UNTOUCHED]             [GOS 10.21.33.104 Docker or External Humble PC]
-+----------------------------------+           +-----------------------------------------------+
-| Front + Rear 96-ch RSAIRY LiDAR  |== pathA =>| dual_lidar_fusion_node (XYZIRT: ring+ts)      |
-|  - Multicast 224.10.10.201/202   |           |   /lidar_front + /lidar_rear -> /fused_lidar  |
-|  - Or GOS /LIDAR/POINTS (merged) |== pathB ================+                                 |
-+----------------------------------+                         v                                 v
-| 6-axis IMU: /IMU (200Hz, base)   |=========> +----------------------------+    +-------------+------------+
-+----------------------------------+           | Super-LIO (ros2 branch)    |    | scan_planner_node        |
-                                               | Step0: Gravity-Aligned Map |    | (CORE 100% UNMODIFIED!)  |
-                                               |   -> save_map.py -> .pcd   |    | - 3D Sliding Map         |
-                                               | Step1: relocation.py       |===>| - Twin-Cylinder Inflate  |
-                                               |   -> /lio/odom + /tf       |    | - Projected A* + Bspline |
-                                               | (Baseline: M20 /ODOM)      |    +-------------+------------+
-                                               +-------------+--------------+                  | /planning/bspline
-                                                             ^                                 v
-                                               +-------------+--------------+    +-------------+------------+
-                                               | RViz2 (navigation.rviz)    |    | closed_loop_controller   |
-                                               | - 2D Pose Estimate         |    | (CORE 100% UNMODIFIED!)  |
-                                               | - 2D Goal / 3D PublishPt   |    | -> /cmd_vel (vx,vy,w)    |
-                                               +----------------------------+    +-------------+------------+
-                                                                                               |
-+----------------------------------+                                                           v
-| AOS rl_deploy + Hardware E-Stop  |<===== /NAV_CMD (drdds/msg/NavCmd, 10Hz) ==== Twist->NavCmd Bridge
-| (Agile Stair Gait 0x3003)        |       (Original NOS planner.service stopped)
-+----------------------------------+
-```
-
-### 1.3 核心 Topic 与接口汇总表
-
-| 阶段/链路 | Topic 名称（均支持 YAML 配置） | 消息类型 | 频率 | QoS | 坐标系 | 说明 |
-| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
-| 雷达输入（GOS 直连） | `/LIDAR/POINTS` | `sensor_msgs/msg/PointCloud2` | 10 Hz | Best Effort | `lidar_link`（内部已转 `base_link`） | M20 Pro 出厂默认前后已拼接点云（需开启 `multicast-relay.service`） |
-| 雷达输入（外接双路） | `/lidar_front/points`, `/lidar_rear/points` | `sensor_msgs/msg/PointCloud2` | 10 Hz | Best Effort | `lidar_front_link`, `lidar_rear_link` | 外接主机 `rslidar_sdk` 接收双路组播（`224.10.10.201/202`） |
-| 融合点云输出 | `/fused_lidar/points` | `sensor_msgs/msg/PointCloud2` (`XYZIRT`) | 10 Hz | Reliable | `base_link` | 保留逐点 `ring` 与 `timestamp`，同时喂给 `Super-LIO` 去畸变与 `SCAN-Planner` |
-| IMU 输入 | `/IMU` | `sensor_msgs/msg/Imu` | 200 Hz | SensorData | `base_link` | M20 Pro 对外 200 Hz IMU（驱动已旋转对齐 `base_link`） |
-| 先验地图 | `/map_generator/global_cloud` | `sensor_msgs/msg/PointCloud2` | 0.2 Hz | Transient Local | `world` / `map` | Step 0 生成的 1F–2F 先验 `.pcd`（由 `map_pub` 发布） |
-| 重定位里程计 | `/lio/odom`（对比基线 `/ODOM`） | `nav_msgs/msg/Odometry` | 10–100 Hz | SensorData | `world` / `map` | `Super-LIO` 重定位实时位姿，同时接入 `body_pose` 与 `sensor_pose` |
-| 重定位初值 | `/initialpose` | `geometry_msgs/msg/PoseWithCovarianceStamped` | 触发式 | Reliable | `world` / `map` | RViz `2D Pose Estimate` 手动给定初始位姿 |
-| 平面选点 | `/move_base_simple/goal` | `geometry_msgs/msg/PoseStamped` | 触发式 | Reliable | `world` / `map` | RViz `2D Goal Pose`（Mode 1 平地导航） |
-| 跨层 3D 选点 | `/clicked_point` → `/initial_path` | `PointStamped` → `nav_msgs/msg/Path` | 触发式 | Transient Local | `world` / `map` | RViz `Publish Point` 经 `goal_3d_bridge.py` 串联 1F–2F 楼梯锚点 |
-| 规划轨迹 | `/planning/bspline` | `scan_planner_msgs/msg/Bspline` | 10–20 Hz | Reliable | `world` / `map` | `SCAN-Planner` 输出的三次均匀 B-spline 避障轨迹 |
-| 规划速度输出 | `/cmd_vel`（可重映射） | `geometry_msgs/msg/Twist` | 100 Hz | Reliable | `base_link` | `linear.x=vx, linear.y=vy, angular.z=omega` |
-| 山猫底盘控制 | `/NAV_CMD` | `drdds/msg/NavCmd` | 10 Hz | Reliable | `base_link` | 由外部轻量桥接节点从 `/cmd_vel` 转换（`x_vel, y_vel, yaw_vel`） |
+| 链路 | Topic 名称 | 消息类型 | 频率 | 坐标系说明 |
+| :--- | :--- | :--- | :---: | :--- |
+| 原厂拼接点云 | `/LIDAR/POINTS` | `sensor_msgs/msg/PointCloud2` | 10 Hz | 物理坐标**已在 `base_link`**；`header.frame_id` 写 `lidar_link`（须忽略，不做二次外参） |
+| 过滤后规划点云 | `/m20/lidar/points_filtered` | `sensor_msgs/msg/PointCloud2` | 10 Hz | `base_link`（由 `base_link_cloud_filter_node` 零变换自裁剪并规范帧名，无损保留全部字段） |
+| 原厂 IMU | `/IMU` | `sensor_msgs/msg/Imu` | 200 Hz | 轴向已旋转对齐 `base_link`（物理安装偏置 `(63.2, -26.8, -43.5) mm`） |
+| Super-LIO 定位 | `/lio/odom` | `nav_msgs/msg/Odometry` | 10–100 Hz | `world` → `base_link`（由 `odom_to_tf.py` 同步发布动态 TF） |
+| 先验地图显示 | `/map_generator/global_cloud` | `sensor_msgs/msg/PointCloud2` | 0.2 Hz | `world`（仅给 RViz 显示，规划器不订阅） |
+| 重定位初值 | `/initialpose` | `geometry_msgs/msg/PoseWithCovarianceStamped` | 触发式 | `world`（RViz `2D Pose Estimate`） |
+| Mode 3 3D 路线 | `/initial_path` | `nav_msgs/msg/Path` | 单次 | `world`（地面/踏面 `z`；`scan_planner_node` 统一加回 `body_height`） |
+| 规划轨迹 | `/planning/bspline` | `scan_planner_msgs/msg/Bspline` | 10–20 Hz | `world` |
+| 控制器输出 | `/cmd_vel` | `geometry_msgs/msg/Twist` | 100 Hz | `base_link` 平面速度 `(vx, vy, vyaw)` |
+| 底盘控制指令 | `/NAV_CMD`（空跑 `/cmd_vel_dryrun`） | `drdds/msg/NavCmd` | 20 Hz | `base_link`；`0.40 s` 超时归零（`< 500 ms` 官方保护）；受 `/MOTION_INFO`、`/MOTION_STATE`、`/HES_STATUS` 监控 |
 
 ---
 
-## 2. 单包整合结构、SLAM 选型升级与零核心改动说明
+## 2. `base_link` 坐标系对齐与零二次变换约定
 
-### 2.1 为什么采纳导师建议，将主定位方案由 `FAST-LIO2` 升级为 `Super-LIO`（`ros2` 分支）？
+根据《山猫 M20 激光雷达/IMU 开发手册》及实测核实：出厂默认 `send_separately=false` 时，原厂 `rsdriver` 已在驱动层将前后两颗 96 线 RSAIRY 激光雷达拼接并变换到机身 **`base_link`** 坐标系（仅消息头 `header.frame_id` 仍保留 `lidar_link`），同时 `/IMU` 轴向也已对齐 `base_link`。全链路严格执行以下五项约束，**彻底杜绝二次坐标变换**：
 
-- **原框架基线核实**：原版 `SCAN-Planner-Ros2` 代码与文档基于 `Elevator-LIO / FAST-LIO2`（无原生重力对齐与先验地图重定位）。
-- **升级为 `Super-LIO`（arXiv:2509.05723 / `Liansheng-Wang/Super-LIO` `ros2` 分支）的工程优势**：
-  1. **在线重力对齐（$\mathcal{S}^2$ 流形优化）**：消除四足机器人上下楼梯大俯仰角运动引发的建图倾斜与 Z 轴漂移，保证 `SCAN-Planner` 地面高度估计精准。
-  2. **原生集成建图 + 先验地图重定位（`relocation.py`）**：一套框架直接打通 Step 0 扫图与 Step 1 重定位，避免拼装第三方重定位包带来的维护风险。
-  3. **ARM 嵌入式高效架构（OctVox + HKNN）**：显著降低 CPU/内存开销，极度契合山猫 M20 Pro 机载 **RK3588（ARM 8 核）** 算力特性。
-  4. **双方案可切换对比**：在 `step0_mapping.yaml` 与 `step1_navigation.yaml` 中同时保留 `m20_builtin`（山猫 M20 Pro 原厂 `drmap + localization.service`）与 `fast_lio` / `elevator_lio` 切换入口，既可作为实测兜底，也可在论文中进行 1F–2F 楼梯定位精度对比实验。
+1. **点云入口 (`base_link_cloud_filter_node`)**：订阅 `/LIDAR/POINTS`，**不做任何 TF 查询或矩阵变换**，直接在 `base_link` 下剔除 M20 机身自遮挡盒 `[-0.46, 0.46] × [-0.30, 0.30] × [-0.38, 0.25] m` 与超距/NaN 点，按 `point_step` 字节无损拷贝全部字段（兼容 `XYZIRT` 与 `XYZI`），仅将 `header.frame_id` 改写为 `base_link` 后发往 `/m20/lidar/points_filtered`。
+2. **Super-LIO 外参 (`m20_mapping.yaml` / `m20_relocation.yaml`)**：点云与 IMU 均已在 `base_link`，默认配置单位旋转矩阵 `lidar_R_imu = I_3`、零平移（若实测高频旋转下需进一步补偿 IMU 安装偏置，再以 S1 录包离线微调 `t_il = [-0.0632, 0.0268, 0.0435] m` 对比验证）。
+3. **Super-LIO 点云解析 (`LID_TYPE::ROBOSENSE = 8`)**：在 `src/localization/super_lio/src/ros/ROSWrapper.cpp` 中新增按 `PointField.name` 解析的 RoboSense 处理器——既支持合并双雷达后非单调逐点 `timestamp`（按真实 `min_ts`/`max_ts` 计算相对偏置），也兼容不含 `timestamp` 字段的纯 `XYZI` 点云（自动退化为帧时间戳、跳过非法 `dt=0` 去畸变）。
+4. **规划器显式覆盖 (`planner_m20.yaml` + `step1_navigation.launch.py`)**：`mode:=real` 强制设置 `grid_map.cloud_is_world: false` 与 `grid_map.need_extrinsic: false`，使 `GridMap::cloudCallback` 直接按 `sensor_r * pt_base_link + ray_pos` 投影至 `world`，完全绕开原版写死的 Go2 外参。
+5. **TF 与 `body_height` 一致性**：
+   - `odom_to_tf.py` 仅广播 `world -> base_link`，**绝不伪造 `lidar_link` TF**；
+   - `body_height`（默认 `0.45 m`，上机以机身 `base_link` 原点实测离地高度为准）在 `route_recorder.py --body-height`、`config/planner_m20.yaml`、`config/step1_navigation.yaml` 三处保持严格一致（录制时减一次，规划器读 `/initial_path` 时加一次）。
 
-### 2.2 整合后的 `scan_planner` 单包结构
+---
 
-所有新增节点、辅助脚本、Launch 流水线、硬件解耦 YAML 参数与 RViz 视图均已统一整合至 `src/planner/plan_manage/`（包名 `scan_planner`），原有冗余的 `tools/README.md` 与 `launch/default.rviz` 已完成归位清理：
+## 3. 工作空间集成清单与核心算法零改动核验
+
+### 3.1 仓库结构（已将 Super-LIO 与 `drdds` 完整纳入独立工作空间）
 
 ```text
 SCAN-Planner-Ros2/
-├── deploy.sh                                        # [新增] 环境隔离一键构建与 sim/real 启动脚本（含真机安全锁）
-├── DEPLOYMENT_PLAN.md                               # [新增] 本真机部署审批方案（山猫 M20 Pro + Super-LIO）
-├── map.pcd                                          # 电脑端跨层坡道验证先验点云地图 (48 MB)
-└── src/planner/plan_manage/                         # [统一单包] scan_planner
-    ├── CMakeLists.txt                               # [更新] 编译 dual_lidar_fusion_node 并安装 scripts/rviz
-    ├── package.xml                                  # [更新] 补充 PCL/tf2_eigen/message_filters/std_srvs 依赖
-    ├── README.md                                    # [新增] 单包说明（整合原 tools/README.md）
-    ├── config/
-    │   ├── planner.yaml                             # [仅补中英文注释，数值零改动]
-    │   ├── simulator.yaml                           # [仅补中英文注释，数值零改动]
-    │   ├── controllers.yaml                         # [仅补中英文注释，数值零改动]
-    │   ├── reference_path.map.yaml                  # [仅补中英文注释，数值零改动]
-    │   ├── keypoints.example.yaml                   # [仅补中英文注释，数值零改动]
-    │   ├── dual_lidar_fusion.yaml                   # [新增] 山猫 M20 Pro 双雷达外参、XYZIRT 保留与机身裁剪配置
-    │   ├── step0_mapping.yaml                       # [新增] Step 0 Super-LIO 建图、rosbag2 录制与校验阈值配置
-    │   └── step1_navigation.yaml                    # [新增] Step 1 Super-LIO 重定位、安全限幅、话题重映射与楼梯锚点
-    ├── launch/
-    │   ├── run.launch.py / simulator.launch.py / rviz.launch.py  # [仅补注释与 rviz_config 切换]
-    │   ├── step0_mapping.launch.py                  # [新增] Step 0 一键建图与录包启动
-    │   └── step1_navigation.launch.py               # [新增] Step 1 一键重定位与选点导航启动
-    ├── rviz/
-    │   ├── default.rviz                             # [归位] 原版视图
-    │   └── navigation.rviz                          # [新增] Step 1 专用导航视图（含 2D Pose / 2D Goal / 3D Publish Point）
-    ├── scripts/
-    │   ├── keypoint_recorder.py / reference_path_publisher.py    # [仅补注释，逻辑零改动]
-    │   ├── save_map.py                              # [新增] Step 0 一键触发存图并自动校验
-    │   ├── validate_map.py                          # [新增] PCD 点数/NaN 比例/3D 包围盒与 Z 高差校验
-    │   ├── goal_3d_bridge.py                        # [新增] RViz 3D Publish Point 与 1F-2F 折返楼梯锚点桥接
-    │   └── sim_dual_lidar_splitter.py               # [新增] PC 仿真双雷达切分适配器
-    └── src/
-        ├── dual_lidar_fusion_node.cpp               # [新增] C++17 前后双雷达时间同步、TF 变换、XYZIRT 保留与存盘节点
-        └── (其余 7 个原版核心规划/控制 .cpp)          # [严格未改动，git diff = 0 行]
+├── deploy.sh                                    # 隔离构建与 sim/real 一键启动脚本 (支持 --route/--dryrun/--live-chassis/--gait)
+├── DEPLOYMENT_PLAN.md                           # 本真机部署方案
+├── docker/
+│   └── Dockerfile.m20_humble                    # GOS RK3588 ARM64 离线 Docker 镜像定义 (固定 humble-ros-base-jammy)
+└── src/
+    ├── drdds/                                   # [新增] 山猫 M20 Pro ROS 2 控制与状态消息包 (12 个 .msg, 含 NavCmd/MotionInfo/MotionState)
+    ├── localization/                            # [新增] 已纳入 Super-LIO (ros2 分支, 锁定提交 f89f48d, GPL-3.0)
+    │   ├── UPSTREAM_PIN.md / LICENSE_SUPER_LIO
+    │   ├── basic/                               # 日志/工具库 (支持有/无 glog 自适应编译)
+    │   └── super_lio/
+    │       ├── config/{m20_mapping.yaml, m20_relocation.yaml}
+    │       └── launch/{m20_mapping.launch.py, m20_relocation.launch.py}
+    └── planner/
+        ├── plan_env / path_searching / bspline_opt / traj_utils / scan_planner_msgs  # [受保护核心: 0 行改动]
+        └── plan_manage/                         # [统一功能包 scan_planner]
+            ├── config/
+            │   ├── planner.yaml                 # [原版数值 0 改动]
+            │   ├── planner_m20.yaml             # [新增] 真机 M20 参数覆盖 (Mode 3, 双圆柱 0.30/0.22m, 滑窗 8x8x5m, 限速 0.45m/s)
+            │   ├── m20_cloud_filter.yaml        # [新增] base_link 机身自遮挡裁剪盒参数
+            │   ├── nav_cmd_bridge.yaml          # [新增] /cmd_vel -> /NAV_CMD 桥接、死区与急停监控参数
+            │   ├── route_1f_2f.example.yaml     # [新增] 1F->2F Mode 3 连续 3D 地面路线模板
+            │   ├── step0_mapping.yaml           # [更新] Step 0 Super-LIO 建图、/ws/data 持久化路径与校验阈值
+            │   └── step1_navigation.yaml        # [更新] Step 1 Super-LIO 重定位 + Mode 3 路线 + /NAV_CMD 桥接配置
+            ├── launch/
+            │   ├── step0_mapping.launch.py      # [更新] Super-LIO 建图 + odom_to_tf + rosbag2 (真机不加载 go2_description)
+            │   └── step1_navigation.launch.py   # [更新] Super-LIO 重定位 + base_link 过滤 + Mode 3 规划 + 桥接
+            ├── rviz/navigation.rviz             # [更新] 增加 /m20/lidar/points_filtered、/LIDAR/POINTS、/lio/path 显示层
+            ├── scripts/
+            │   ├── m20_sensor_check.py          # [新增] S1 门禁脚本：检查雷达/IMU 频率、字段、时钟偏差、自遮挡与重力模长
+            │   ├── odom_to_tf.py                # [新增] /lio/odom -> world -> base_link 动态 TF 广播器
+            │   ├── route_recorder.py            # [新增] Mode 3 3D 地面路线录制（减一次 body_height、平地锁高、一键生成反向 2F->1F）
+            │   ├── validate_route.py            # [新增] Mode 3 路线离线校验（坐标系、NaN、间距、<=30° 坡度、Z 反转、先验图包围盒）
+            │   ├── twist_to_nav_cmd_bridge.py   # [新增] /cmd_vel -> /NAV_CMD 桥接（20 Hz、0.40 s 看门狗、官方步态死区、dryrun）
+            │   ├── save_map.py / validate_map.py# [更新] 适配 Super-LIO 退出存盘并读取 step0_mapping.yaml 阈值自动校验
+            │   └── goal_3d_bridge.py            # [保留] 真机默认关闭，仅作仿真可选交互工具
+            ├── src/
+            │   ├── base_link_cloud_filter_node.cpp  # [新增] C++17 零外参 base_link 点云裁剪与帧名规范化节点
+            │   ├── dual_lidar_fusion_node.cpp   # [保留] 外接双路 rslidar_sdk / 仿真演练节点
+            │   └── (其余 7 个原版核心规划/控制 .cpp) # [严格 0 行改动]
+            └── test/
+                └── test_m20_pipeline_unit.py    # [新增] 桥接死区、路线录制/反向/校验、odom_to_tf 与 save_map 单元测试
 ```
-
-### 2.3 “零核心算法改动”审计与 PC 仿真基线验证
-
-- **受保护代码 0 行改动**：经 `git diff` 校验，`plan_env/`、`path_searching/`、`bspline_opt/`、`traj_utils/` 以及 `plan_manage/src/` 中全部 7 个原版规划/控制器 C++ 源文件改动均为 **0 行**。
-- **硬编码外参规避**：前端对齐 `base_link` 后设 `grid_map.need_extrinsic: false`，完全规避原版 `GridMap` 中写死的单雷达外参。
-- **电脑端全链路验证通过**：原版 5/5 单元测试与 Launch 测试套件（15/15 用例）全通过；Step 0 双雷达融合（保留标准 32B `XYZIRT` 字段）+ `save_map.py` + `validate_map.py` 全通过；Step 1 Mode 1（`2D Goal Pose` + `cmd_vel` 闭环）与 Mode 3（3D `/clicked_point` 跨层爬升 `+1.386 m`）全通过。
 
 ---
 
-## 3. 山猫 M20 Pro 环境隔离与防污染措施
+## 4. 三主机网络隔离与 GOS ARM64 离线 Docker 部署
 
-### 3.1 严守山猫 M20 Pro 三主机物理隔离原则（不碰 AOS 与 NOS）
+### 4.1 山猫 M20 Pro 三主机正确 IP 与操作边界（《05_网络配置》）
 
-根据《山猫 M20 开发者文档（软件系统架构说明 & 计算平台与资源分配）》，山猫 M20 Pro 拥有三块同等算力的 **RK3588（8 核 ARM + 16 GB RAM，Ubuntu 20.04 + ROS 2 Foxy）** 主机：
+| 主机 | 31 网段 IP（ROS 2 通信） | 33 网段说明 | 职责与操作规范 |
+| :--- | :---: | :---: | :--- |
+| **AOS** | `10.21.31.103` | 内部网络 | 底层 RL 运控与安全层——**严禁登录或修改任何文件** |
+| **NOS** | `10.21.31.106` | 接前后双雷达 (`10.21.33.201/.202`) | 原厂 `rsdriver`（保持 `send_separately: false`）与自带导航——**不部署二开代码**；仅在最终实车发 `/NAV_CMD` 时临时停止原厂 `planner.service` |
+| **GOS** | `10.21.31.104` | 通过 `multicast-relay.service` 接收雷达 | **唯一机载部署主机**（RK3588 8 核 + 16 GB RAM）：运行离线 ARM64 Humble Docker 容器，并通过 `--cpuset-cpus=4-7` 绑定 Cortex-A76 大核 |
 
-| 主机 | IP | 角色 | 本方案操作规范 |
-| :--- | :---: | :--- | :--- |
-| **AOS** | `10.21.33.103` | 底层运控 `rl_deploy`、`basic_server` | **绝对禁止登录修改或部署任何代码** |
-| **NOS** | `10.21.33.106` | 原厂雷达驱动、原厂定位、PTP Master | **不部署二开代码**；仅按官方手册启用自带的 `multicast-relay.service`（供 GOS/外接主机收雷达），并在最终实车闭环发 `/NAV_CMD` 时临时停止原厂 `planner.service` 防指令冲突 |
-| **GOS** | `10.21.33.104` | **官方预留用户二开主机（16 GB RAM 空闲）** | **首选机载部署载体**；在 GOS 上使用 **ARM64 ROS 2 Humble Docker 容器**运行 `Super-LIO (ros2)` + `scan_planner`，并按官方建议通过 `taskset -c 4-7` 绑定大核（Cortex-A76） |
+> **跨版本 DDS 互通**：M20 Pro（`>= V1.1.7`，ROS 2 Foxy）与 Humble 容器统一设置 `ROS_DOMAIN_ID=0` 与 `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`。RK3588 真机运行时默认加 `--no-rviz`，如需可视化可在同一 `10.21.31.x` 网段的外接笔记本上打开 RViz2 订阅话题。
 
-> **开发联调期备选方案**：在首次采包与离线验证 `Super-LIO` 阶段，也可直接使用**外接 Ubuntu 22.04（ROS 2 Humble）笔记本**通过 31 网段以太网（`10.21.31.100` ↔ `10.21.31.106`）接入，实现 100% 物理零接触；官方 V1.1.7+ 已确认 FastDDS 支持 Foxy ↔ Humble 跨版本通信（需统一 `ROS_DOMAIN_ID=0` 与 `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`）。
-
-### 3.2 独立工作空间与 GOS ARM64 Docker 隔离命令
-
-- **局部 `source` + 零全局 Python 依赖**：`deploy.sh` 仅在子进程内 `source`，不改 `~/.bashrc`，不执行全局 `pip install`，并内置 `--real-confirm` 真机安全锁。
-- **GOS（`10.21.33.104`）上用 ARM64 Docker 隔离运行 ROS 2 Humble（宿主机零污染）**：
-  ```bash
-  # 在 GOS 上启动 ARM64 ROS 2 Humble 容器，仅挂载独立目录，并绑定大核 CPU 4-7
-  taskset -c 4-7 docker run -it --rm --name scan_planner_m20pro \
-    --network host --ipc host \
-    -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
-    -v ~/fyp_nav_ws:/ws \
-    -w /ws/SCAN-Planner-Ros2 \
-    osrf/ros:humble-ros-base bash
-
-  # 容器内隔离编译（同时可放入 Liansheng-Wang/Super-LIO ros2 分支于独立 underlay 或同 ws）
-  ./deploy.sh --mode real --build-only
-  ```
-
-### 3.3 一键彻底回滚与卸载命令
+### 4.2 GOS 离线镜像构建、导入与持久化挂载（GOS 通常无外网）
 
 ```bash
-# 1. 停止容器与所有相关节点
+# 1) 在有网开发机构建 ARM64 镜像并离线打包
+docker buildx build --platform linux/arm64 \
+  -f docker/Dockerfile.m20_humble \
+  -t m20-scan-planner:humble-arm64 --load .
+docker save m20-scan-planner:humble-arm64 | gzip > m20-scan-planner-arm64.tar.gz
+scp m20-scan-planner-arm64.tar.gz user@10.21.31.104:~/
+
+# 2) 在 GOS (10.21.31.104) 导入并启动容器（用 --cpuset-cpus=4-7 绑大核，挂载持久化目录 /ws/data）
+docker load < ~/m20-scan-planner-arm64.tar.gz
+mkdir -p ~/fyp_nav_ws/data/{maps,bags,routes}
+docker run -it --rm --name scan_planner_m20pro \
+  --cpuset-cpus=4-7 --network host --ipc host \
+  -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v ~/fyp_nav_ws:/ws \
+  -w /ws/SCAN-Planner-Ros2 \
+  m20-scan-planner:humble-arm64 bash
+
+# 3) 容器内隔离编译（含 drdds, basic, super_lio, scan_planner）
+./deploy.sh --mode real --build --build-only
+```
+
+### 4.3 底盘控制对接要点（`/NAV_CMD`）
+
+- **控制前提**：机器狗处于 **导航模式 + RL 控制状态 (`state = 17`)**，且在进入闭环下发 `/NAV_CMD` 前临时停止 NOS 上原厂 `planner.service`（测试后立即 `systemctl start planner.service` 恢复），避免双源冲突。
+- **步态死区适配（官方 V1.1.7+）**：
+  - 敏捷-平地 `0x3002`：`|vx| >= 0.15 m/s, |vy| >= 0.25 m/s, |vyaw| >= 0.35 rad/s`
+  - 敏捷-楼梯 `0x3003`：`|vx| >= 0.15 m/s, |vy| >= 0.30 m/s, |vyaw| >= 0.40 rad/s`
+  - 控制器与桥接上限配置为 `max_vx=0.45, max_vy=0.35, max_vyaw=0.65`（确保横向与偏航上限大于楼梯步态死区，避免“发了指令狗不动”）；桥接以 **20 Hz** 发送且内置 **0.40 s** 输入超时归零（小于官方 500 ms 保护阈值），并监听 `/MOTION_INFO`、`/MOTION_STATE`、`/HES_STATUS`。
+
+### 4.4 一键清理回滚
+
+```bash
 docker rm -f scan_planner_m20pro 2>/dev/null || true
-pkill -f "scan_planner_node|closed_loop_controller|dual_lidar_fusion_node|goal_3d_bridge|super_lio" || true
-
-# 2. 若实车闭环测试期间在 NOS 临时停止过原厂 planner.service，立即恢复：
-# (在 NOS 上执行) sudo systemctl start planner.service
-
-# 3. 彻底删除独立工作空间与临时地图/录包，机器狗恢复出厂洁净状态
-rm -rf ~/fyp_nav_ws /tmp/scan_planner_maps /tmp/scan_planner_bags
+# 若停过 NOS 原厂规划服务，恢复之:
+# ssh nos@10.21.31.106 "sudo systemctl start planner.service"
 ```
 
 ---
 
-## 4. 山猫 M20 Pro 真机硬件对接清单（上机前逐项核实）
+## 5. 分阶段实测验收流程（S0 → S5）
 
-| 序号 | 核对项 | 对应配置与参数 | 当前默认值 / 官方规格 | 上机前必查动作 | 状态 |
-| :-: | :--- | :--- | :--- | :--- | :---: |
-| 1 | **软件版本与 DDS 通信** | `deploy.sh --domain-id 0` | `ROS_DOMAIN_ID=0`, `rmw_fastrtps_cpp` | 确认 M20 Pro 软件版本 `>= V1.1.7`（支持 `multicast-relay` 及 FastDDS Foxy↔Humble 互通） | `[ ]` |
-| 2 | **NOS 雷达转发服务** | NOS 系统服务 | `multicast-relay.service` | 仅需启用官方自带 `multicast-relay.service`，**切勿修改原厂 `send_separately: false`**（改 true 会破坏原厂定位与充电） | `[ ]` |
-| 3 | **雷达点云接入路径与字段** | `step0/step1`: `enable_dual_lidar_fusion`<br>`dual_lidar_fusion.yaml` | GOS 直连 `/LIDAR/POINTS` (`fusion=false`) 或外接 `rslidar_sdk` 双路融合 (`fusion=true`, 输出 `XYZIRT`) | 在 GOS 执行 `ros2 topic echo --no-arr /LIDAR/POINTS` 核实字段是否含 `ring` 与逐点 `timestamp`（供 `Super-LIO` 去畸变）；若走外接双路组播，需用实测墙面点云标定前后雷达 `pitch/yaw` 倾斜角（平移已按手册预填 `±0.32028, 0, -0.013 m`） | `[ ]` |
-| 4 | **IMU 话题与外参** | `step0_mapping.yaml`: `real_topics.imu` | `/IMU` (`sensor_msgs/Imu`, 200 Hz) | 核实 `ros2 topic hz /IMU` 稳定 200 Hz；文档表明 `/IMU` 已在 AOS 驱动旋转对齐 `base_link`，位置 `(63.2, -26.8, -43.5) mm`，需在 `Super-LIO` 配置中填入对应 LiDAR-IMU 外参 | `[ ]` |
-| 5 | **Super-LIO 话题与坐标系** | `step1_navigation.yaml`: `topics.body_pose`, `planner_frame_id` | `/lio/odom`, `world`, `cloud_is_world=false`, `need_extrinsic=false` | 核实 `Super-LIO` (`ros2` 分支) 实际发布的里程计话题名、`header.frame_id` 及 `save_map` 服务名，与 YAML 对齐 | `[ ]` |
-| 6 | **底盘速度协议桥接 (`/NAV_CMD`)** | `step1_navigation.yaml`: `topics.cmd_vel` | `/cmd_vel` (`Twist`) → 外部桥接至 `/NAV_CMD` (`drdds/msg/NavCmd`, 10 Hz) | 1) 挂接独立 `Twist -> NavCmd` 桥接节点；2) 闭环发速度前在 NOS 临时停止原厂 `planner.service` 防冲突；3) 确认机器人处于 `RL控制(0x11)`，平地切 `敏捷-平地(0x3002)`、楼梯切 `敏捷-楼梯(0x3003)`；4) 桥接层注意处理死区速度（敏捷楼梯 `|vx|>=0.15 m/s`）与 `0.3s` 超时归零 | `[ ]` |
-| 7 | **山猫 M20 机身碰撞尺寸** | `planner.yaml`: `double_cylinder_radius`, `double_cylinder_offset` | 默认 Go2 尺寸 `(0.25m, 0.18m)` | 山猫 M20 车身宽 `0.506 m`、长 `0.82 m`，上真机过窄楼梯前建议将双圆柱参数调大至 `radius=0.30 m, offset=0.22 m`（留安全侧距） | `[ ]` |
-| 8 | **急停与安全限幅** | `step1_navigation.yaml`: `safety_limits` | `max_vx=0.45`, `max_vy=0.20`, `max_vyaw=0.60` | 物理硬急停 + 手持遥控器随时接管最高优先级；确认软急停话题 `/MOTION_STATE (state=2)` 畅通 | `[ ]` |
+> 现场实测全程双人协同（1 人手持遥控器/急停随行，1 人看终端/远程 RViz），前一级未通过不进下一级。
 
----
+### S0：GOS 网络、容器与原厂服务确认（不动车）
+1. 确认 GOS (`10.21.31.104`) 已开启 `multicast-relay.service` 且 NOS `send_separately` 仍为 `false`。
+2. 确认 ARM64 Docker 容器内 `./deploy.sh --mode real --check-env` 与 `./deploy.sh --mode real --build --build-only` 通过；核对 `ros2 topic list` 可见 `/LIDAR/POINTS`、`/IMU`、`/MOTION_INFO`。
+3. 用卷尺实测山猫 M20 Pro 站立时 `base_link` 原点离地高度（默认 `0.45 m`），若偏差 `> 0.02 m` 则同步更新 `planner_m20.yaml`、`step1_navigation.yaml` 及录制参数 `--body-height`。
 
-## 5. 分步实测验收流程（导师审批后按序执行）
-
-> **安全铁律**：全程至少 2 人协同（1 人手持遥控器/硬急停紧跟机器狗，1 人监控终端与 RViz2），前一步未全部打勾通过，禁止进入下一步。
-
-### Phase A：Step 0 —— 遥控扫图建图（1 楼 → 2 楼）与地图验收
-
-1. **静态体检（不开底盘移动）**：
-   - 核实 `/LIDAR/POINTS`（`10 Hz`，PTP 状态 `0x1`）与 `/IMU`（`200 Hz`）数据流稳定；若使用外接双路 `rslidar_sdk`，检查 `dual_lidar_fusion_node` 输出点云在前后重叠区域无缝重合。
-2. **启动 Step 0 建图与 rosbag2 录制**（以 GOS 容器为例，大核绑核）：
+### S1：传感器字段、时间戳、自遮挡与 `base_link` 体检（不动车）
+1. 在容器内运行门禁脚本采样 10 秒：
    ```bash
-   taskset -c 4-7 ./deploy.sh --mode real --step step0 \
-     --slam-backend super_lio --enable-fusion false --real-confirm
+   source /opt/ros/humble/setup.bash && source install/local_setup.bash
+   ros2 run scan_planner m20_sensor_check.py --duration 10
    ```
-   *(若在外接主机通过双路 `rslidar_sdk` 建图，改为 `--enable-fusion true`)*
-3. **人工平稳遥控走完 1F → 折返楼梯 → 2F**：
-   - 先静止 3 秒让 `Super-LIO` 完成重力初始化，再匀速（`<= 0.4 m/s`）遥控上楼至 2 楼走廊；可同步用 `keypoint_recorder.py --odom /lio/odom` 记录 1F 楼梯口、折返平台、2F 出口的 3D 锚点。
-4. **一键保存先验地图并自动校验**：
+2. **通过标准**：`/LIDAR/POINTS` 稳定 ~10 Hz、`/IMU` 稳定 ~200 Hz；确认点云字段构成（是否含 `ring`/`timestamp`，无 `timestamp` 时 Super-LIO 自动降级为帧时间戳）与时钟偏差正常；确认 IMU 静止重力模长接近 `9.81 m/s²`（或归一化 `1.0 g`）；确认机器人正前方地面/障碍物点坐标位于 `+X` 方向且自遮挡盒未误裁台阶。
+
+### S1b：Step 0 建图、Mode 3 路线录制与静态重定位空跑（不发 `/NAV_CMD`）
+1. **Step 0 遥控建图**（静止 3–5 s 完成重力对齐后，匀速 `<= 0.4 m/s` 遥控走完 1F → 折返楼梯 → 2F，结束后按 `Ctrl+C` 触发 Super-LIO 落盘）：
    ```bash
-   ros2 run scan_planner save_map.py \
-     --slam-service /save_map \
-     --pcd /tmp/scan_planner_maps/building_1f_2f.pcd \
-     --min-points 50000 --min-z-span 2.5
+   ./deploy.sh --mode real --step step0 --no-rviz --real-confirm
+   # Ctrl+C 正常退出后校验落盘地图:
+   source /opt/ros/humble/setup.bash && source install/local_setup.bash
+   ros2 run scan_planner save_map.py --pcd /ws/data/maps/building_1f_2f.pcd
    ```
-5. **Step 0 验收通过标准**：
-   - [ ] 成功生成先验 `.pcd` 与完整 `rosbag2`（可用于离线重复验证 `Super-LIO` 参数）。
-   - [ ] `validate_map.py` 报告 `PASSED`（0 异常 NaN，Z 轴高差符合 1F–2F 实测楼层高差）。
-   - [ ] RViz2 中观察 1F 地面、楼梯台阶与 2F 地面水平平整（重力对齐生效，无明显歪斜或重影）。
-
----
-
-### Phase B：Step 1 —— 三级递进重定位与选点导航验收
-
-#### Stage B1：原地静态重定位验证（底盘隔离空跑，不下发 `/NAV_CMD`）
-1. 将速度输出映射至安全隔离话题 `/cmd_vel_dryrun` 启动 Step 1：
+2. **启动 Step 1 静态重定位空跑**（默认 `--dryrun`，绝不发 `/NAV_CMD`），并在远程 RViz 用 `2D Pose Estimate` 给初值确认点云与先验地图重合（`< 0.10 m`）、静止 60 s 无漂移：
    ```bash
-   taskset -c 4-7 ./deploy.sh --mode real --step step1 \
-     --slam-backend super_lio --enable-fusion false \
-     --pcd /tmp/scan_planner_maps/building_1f_2f.pcd \
-     --cmd-vel /cmd_vel_dryrun --real-confirm
+   ./deploy.sh --mode real --step step1 \
+     --pcd /ws/data/maps/building_1f_2f.pcd \
+     --dryrun --no-rviz --real-confirm
    ```
-2. 在 RViz2（`navigation.rviz`）中加载先验地图，必要时用 **2D Pose Estimate** (`/initialpose`) 给定初始位姿。
-3. **验收标准**：
-   - [ ] 实时雷达点云与先验地图墙面重合偏差 `< 0.10 m`；静止 60 秒无漂移；遥控短距移动 2 m 时位姿跟踪准确无跳变。
-   - [ ] 点击 **2D Goal Pose**，`ros2 topic echo /cmd_vel_dryrun` 输出的 `(vx, vy, omega)` 方向符号正确且严格在安全限幅内。
-
-#### Stage B2：1 楼平地短距离 `Set Goal` 闭环测试
-1. 临时关闭 NOS 原厂 `planner.service`，启动 `Twist -> /NAV_CMD` 桥接，切山猫至 `RL控制(0x11)` + `敏捷-平地(0x3002)`，速度限幅收紧为 `max_vx=0.35, max_vy=0.15, max_vyaw=0.50`。
-2. 在 1 楼走廊（3–5 m 无障碍 → 放置 1 个纸箱障碍物）通过 RViz **2D Goal Pose** (`navi_mode:=1`) 下发终点。
-3. **验收标准**：
-   - [ ] 平稳起步、成功绕障、到达目标 `0.25 m` 内自动速度归零；中途遥控器/急停接管响应即时无窜动。
-
-#### Stage B3：1 楼 → 2 楼折返楼梯自主导航测试
-1. 将 Step 0 录制的 1F–2F 折返楼梯居中安全锚点写入 `config/step1_navigation.yaml` 的 `stair_anchors`。
-2. 切换山猫步态至 `敏捷-楼梯(0x3003)`，以 `navi_mode:=3` 启动 Step 1：
+3. **在重定位收敛状态下，人工遥控走一遍 1F → 2F 录制 Mode 3 连续 3D 路线并离线校验**（平地按 `f` 锁高，楼梯每 2–3 级台阶按空格打一点，折返平台在转角前/顶点/后各打一点）：
    ```bash
-   taskset -c 4-7 ./deploy.sh --mode real --step step1 \
-     --slam-backend super_lio --enable-fusion false \
-     --navi-mode 3 --pcd /tmp/scan_planner_maps/building_1f_2f.pcd --real-confirm
+   ros2 run scan_planner route_recorder.py \
+     --odom /lio/odom --body-height 0.45 --frame-id world \
+     --output /ws/data/routes/route_1f_2f.yaml
+   ros2 run scan_planner route_recorder.py \
+     --reverse-from /ws/data/routes/route_1f_2f.yaml \
+     --output /ws/data/routes/route_2f_1f.yaml
+   ros2 run scan_planner validate_route.py \
+     --route /ws/data/routes/route_1f_2f.yaml \
+     --pcd /ws/data/maps/building_1f_2f.pcd
    ```
-3. 先分段（1F→折返平台，平台→2F）再全程：在 RViz2 中用 **Publish Point** 点击先验地图上 **2 楼目标点**，目视核验黄色 `/initial_path` 与局部规划轨迹居中穿过楼梯后放行。
-4. **验收标准**：
-   - [ ] 爬楼及折返转弯全程 `Super-LIO` 重定位稳定不丢帧、不跳变。
-   - [ ] 折返平台处平稳原地对准方向后顺利登顶 2 楼并停于目标点，全程无擦碰扶手/墙面。
+4. **空跑预演**：带上 `--route /ws/data/routes/route_1f_2f.yaml --dryrun` 复跑 Step 1，在 RViz 中确认黄色 `/initial_path`（+`body_height`）居中贯穿楼梯且 `/cmd_vel_dryrun` 输出方向、死区抬升与限幅均正常。
 
----
+### S2：1F 平地短距 Mode 3 闭环（3–5 m 无障 → 放纸箱绕障）
+1. 临时停止 NOS 原厂 `planner.service`；切机器狗至导航模式 + `RL(17)` + `敏捷-平地(0x3002)`。
+2. 录制一条 1F 短距平地 Mode 3 路线（`z` 恒定），开启 `--live-chassis` 启动：
+   ```bash
+   ./deploy.sh --mode real --step step1 \
+     --pcd /ws/data/maps/building_1f_2f.pcd \
+     --route /ws/data/routes/route_1f_flat_test.yaml \
+     --gait flat --live-chassis --no-rviz --real-confirm
+   ```
+3. **通过标准**：平稳起步不卡死区、顺利绕开纸箱并回到参考路径、到终点自动停稳；遥控器随时接管无异常。
 
-## 6. 导师审核签字栏（Approval Checklist）
+### S3：单段上楼（1F 楼梯口 → 折返平台）
+1. 切山猫步态至 `敏捷-楼梯(0x3003)`，使用仅含“1F 入口 → 折返平台”的路线文件，传 `--gait stair --live-chassis`。
+2. **通过标准**：对正楼梯入口不偏磨扶手，Super-LIO 重定位在俯仰变化中无丢帧跳变，稳停于折返平台。
 
-| 审核要点 | 确认状态 | 备注 |
-| :--- | :---: | :--- |
-| 同意采用 **山猫 M20 Pro + `Super-LIO` (`ros2` 分支)** 作为主建图与重定位方案 | `[ ]` | 保留 M20 Pro 原厂定位作对比基线 |
-| 确认部署在 **GOS (`10.21.33.104`) 隔离 Docker** 或外接主机，不改动 AOS/NOS | `[ ]` | 含一键彻底回滚方案 |
-| 已核实核心避障规划与底层运控代码 0 行改动 | `[ ]` | `git diff` 核心目录为空 |
-| 同意按第 5 节分阶段开展 Step 0 扫图与 Step 1 实测 | `[ ]` | 签字/日期：____________ |
+### S4：1F → 折返平台 → 2F 全程连贯导航（核心验收）
+1. 使用完整 `/ws/data/routes/route_1f_2f.yaml`，`--gait stair --live-chassis`。
+2. **通过标准**：1F 平地入口 → 下段楼梯 → 折返平台原地转向对正 → 上段楼梯 → 2F 终点一气呵成，全程无碰撞、无定位跳变。
+
+### S5：2F → 1F 反向全程下楼验收
+1. 使用 `route_recorder.py --reverse-from` 生成的 `/ws/data/routes/route_2f_1f.yaml`，经 `validate_route.py` 校验后以 `--gait stair --live-chassis` 启动。
+2. **通过标准**：2F 平地 → 上段下楼 → 折返平台转向 → 下段下楼 → 1F 终点平稳到达；测试完毕后在 NOS 恢复 `planner.service`。

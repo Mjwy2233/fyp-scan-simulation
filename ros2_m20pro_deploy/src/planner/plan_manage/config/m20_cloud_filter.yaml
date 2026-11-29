@@ -1,0 +1,29 @@
+# ==============================================================================
+# 山猫 M20 Pro base_link 自遮挡裁剪与帧名规范化参数配置
+# M20 Pro base_link self-occlusion crop filter configuration
+#
+# 说明:
+#   - /LIDAR/POINTS 点坐标已在 base_link（header.frame_id 写 lidar_link），本节点
+#     不做任何 TF/外参变换，仅裁剪机身自反射点并规范化 header.frame_id="base_link"。
+#   - 机身参考尺寸: 长 0.82 m、宽 0.506 m、站立总高 0.57 m (base_link 约离地 0.45 m)。
+#   - 上机前请实测核对 self_filter_min/max：确保裁剪掉轮腿自反射点，同时不误裁前方台阶立面！
+# ==============================================================================
+
+base_link_cloud_filter:
+  ros__parameters:
+    use_sim_time: false
+    input_topic: "/LIDAR/POINTS"
+    output_topic: "/m20/lidar/points_filtered"
+    target_frame: "base_link"
+
+    input_qos_best_effort: true
+    output_qos_reliable: true
+    # 若容器与 M20 PTP 时钟未对齐，可临时设为 true 重打戳至本机时间
+    restamp_to_now: false
+
+    min_range: 0.22
+    max_range: 30.0
+    enable_self_filter: true
+    # base_link 系裁剪盒 [x_min, y_min, z_min] .. [x_max, y_max, z_max] (m)
+    self_filter_min: [-0.46, -0.30, -0.38]
+    self_filter_max: [0.46, 0.30, 0.25]

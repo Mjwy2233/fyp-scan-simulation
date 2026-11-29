@@ -106,13 +106,30 @@ class Goal3DBridge(Node):
         )
 
     def odom_callback(self, msg):
-        """记录当前机器狗机身三维位置 / Cache current robot body position."""
+        """记录当前机器狗机身三维位置（做 NaN 过滤与坐标系核对）/ Cache valid body position."""
+        if msg.header.frame_id and msg.header.frame_id != self.frame_id:
+            self.get_logger().warning(
+                f"body_pose frame_id='{msg.header.frame_id}' != configured frame_id='{self.frame_id}'",
+                throttle_duration_sec=5.0,
+            )
         p = msg.pose.pose.position
-        self.latest_body_pos = (float(p.x), float(p.y), float(p.z))
+        pos = (float(p.x), float(p.y), float(p.z))
+        if not all(math.isfinite(v) for v in pos):
+            self.get_logger().warning("Ignored non-finite body_pose", throttle_duration_sec=2.0)
+            return
+        self.latest_body_pos = pos
 
     def clicked_point_callback(self, msg):
         """响应 RViz Publish Point (/clicked_point)：以真实点击的 3D 地面坐标作为终点。"""
+        if msg.header.frame_id and msg.header.frame_id != self.frame_id:
+            self.get_logger().warning(
+                f"Ignored /clicked_point in frame '{msg.header.frame_id}' (expected '{self.frame_id}')"
+            )
+            return
         goal_ground = (float(msg.point.x), float(msg.point.y), float(msg.point.z))
+        if not all(math.isfinite(v) for v in goal_ground):
+            self.get_logger().warning("Ignored non-finite /clicked_point")
+            return
         self.publish_connected_path(goal_ground, source="RViz 3D PublishPoint")
 
     def goal_2d_callback(self, msg):
@@ -120,10 +137,18 @@ class Goal3DBridge(Node):
         if self.latest_body_pos is None:
             self.get_logger().warning("Ignored 2D goal: waiting for body_pose odometry")
             return
+        if msg.header.frame_id and msg.header.frame_id != self.frame_id:
+            self.get_logger().warning(
+                f"Ignored 2D goal in frame '{msg.header.frame_id}' (expected '{self.frame_id}')"
+            )
+            return
         cur_ground_z = self.latest_body_pos[2] - self.body_height
         # 若消息本身携带显著非零 Z（例如命令行手动下发 3D PoseStamped），保留该 Z
         goal_z = float(msg.pose.position.z) if abs(msg.pose.position.z) > 1e-3 else cur_ground_z
         goal_ground = (float(msg.pose.position.x), float(msg.pose.position.y), goal_z)
+        if not all(math.isfinite(v) for v in goal_ground):
+            self.get_logger().warning("Ignored non-finite 2D goal")
+            return
         self.publish_connected_path(goal_ground, source="RViz 2D GoalPose")
 
     def publish_connected_path(self, goal_ground, source):
@@ -141,17 +166,27 @@ class Goal3DBridge(Node):
         dz = goal_ground[2] - start_ground[2]
 
         control_nodes = [start_ground]
-        if abs(dz) >= self.floor_change_z_threshold and len(self.stair_anchors) >= 2:
-            # 上楼按锚点正序，下楼按锚点逆序，仅保留高程位于起终点之间的楼梯锚点
-            ordered = list(self.stair_anchors) if dz > 0.0 else list(reversed(self.stair_anchors))
-            z_lo = min(start_ground[2], goal_ground[2]) - 0.25
-            z_hi = max(start_ground[2], goal_ground[2]) + 0.25
-            filtered = [pt for pt in ordered if z_lo <= pt[2] <= z_hi]
-            control_nodes.extend(filtered)
-            self.get_logger().info(
-                f"[{source}] Cross-floor goal detected (dz={dz:+.2f}m); "
-                f"routing through {len(filtered)} stair anchor(s)"
-            )
+        if abs(dz) >= self.floor_change_z_threshold:
+            if len(self.stair_anchors) < 2:
+                self.get_logger().warning(
+                    f"[{source}] Cross-floor goal (dz={dz:+.2f}m) but stair_anchors is empty/missing; "
+                    "using direct segment (for real M20 stairs use a recorded Mode 3 route YAML instead)."
+                )
+            else:
+                # 上楼按锚点正序，下楼按锚点逆序，仅保留高程位于起终点之间的楼梯锚点
+                ordered = list(self.stair_anchors) if dz > 0.0 else list(reversed(self.stair_anchors))
+                z_lo = min(start_ground[2], goal_ground[2]) - 0.25
+                z_hi = max(start_ground[2], goal_ground[2]) + 0.25
+                filtered = [pt for pt in ordered if z_lo <= pt[2] <= z_hi]
+                if not filtered:
+                    self.get_logger().warning(
+                        f"[{source}] No stair_anchors matched elevation band [{z_lo:.2f}, {z_hi:.2f}] m!"
+                    )
+                control_nodes.extend(filtered)
+                self.get_logger().info(
+                    f"[{source}] Cross-floor goal detected (dz={dz:+.2f}m); "
+                    f"routing through {len(filtered)} stair anchor(s)"
+                )
         control_nodes.append(goal_ground)
 
         # 生成连续均匀插值的三维引导路径
