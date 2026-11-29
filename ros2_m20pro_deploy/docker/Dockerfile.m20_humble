@@ -19,7 +19,7 @@
 # ==============================================================================
 
 # 固定基础镜像 tag（Ubuntu 22.04 Jammy + ROS 2 Humble Base）
-FROM osrf/ros:humble-ros-base-jammy
+FROM ros:humble-ros-base-jammy
 
 ENV DEBIAN_FRONTEND=noninteractive \
     ROS_DISTRO=humble \
