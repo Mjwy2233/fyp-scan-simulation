@@ -40,6 +40,12 @@ step1_navigation:
     # 启用 Twist -> /NAV_CMD 桥接节点；首次上机默认 bridge_dryrun=true（仅发 /cmd_vel_dryrun）
     enable_nav_cmd_bridge: true
     bridge_dryrun: true
+    # GOS 跨版本 DDS 适配：
+    #   - enable_imu_relay=true 时以轻量 rmw_fastrtps_cpp 进程将 AOS /IMU 转为本机 /m20/imu
+    #   - bridge_rmw=rmw_fastrtps_cpp 让底盘桥接节点直连 AOS /MOTION_INFO,/HES_STATUS,/NAV_CMD，
+    #     同时跨 RMW 接收本机 CycloneDDS 规划器的 /cmd_vel
+    enable_imu_relay: true
+    bridge_rmw: "rmw_fastrtps_cpp"
 
     # 唯一主线重定位后端: super_lio (m20_relocation.launch.py，不使用硬编码 Livox 的 relocation.py)
     localization_backend: "super_lio"
@@ -57,7 +63,8 @@ step1_navigation:
       fused_lidar: "/fused_lidar/points"
       m20_merged_lidar: "/LIDAR/POINTS"
       filtered_lidar: "/m20/lidar/points_filtered"
-      imu: "/IMU"
+      raw_imu: "/IMU"
+      imu: "/m20/imu"
       body_pose: "/lio/odom"
       sensor_pose: "/lio/odom"
       cmd_vel: "/cmd_vel"

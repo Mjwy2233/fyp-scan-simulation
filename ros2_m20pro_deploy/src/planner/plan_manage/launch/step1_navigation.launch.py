@@ -184,7 +184,22 @@ def _setup(context):
         fused_topic = topics.get("fused_lidar", "/fused_lidar/points")
         m20_lidar = topics.get("m20_merged_lidar", "/LIDAR/POINTS")
         filtered_lidar = topics.get("filtered_lidar", "/m20/lidar/points_filtered")
-        imu_topic = topics.get("imu", "/IMU")
+        raw_imu_topic = topics.get("raw_imu", "/IMU")
+        imu_relay_arg = LaunchConfiguration("enable_imu_relay").perform(context)
+        enable_imu_relay = (
+            _as_bool(imu_relay_arg)
+            if imu_relay_arg != ""
+            else bool(real_cfg.get("enable_imu_relay", True))
+        )
+        imu_topic = LaunchConfiguration("imu_topic").perform(context) or topics.get(
+            "imu", "/m20/imu"
+        )
+        bridge_rmw_arg = LaunchConfiguration("bridge_rmw").perform(context)
+        bridge_rmw = (
+            ""
+            if bridge_rmw_arg == "inherit"
+            else (bridge_rmw_arg or str(real_cfg.get("bridge_rmw", "rmw_fastrtps_cpp")))
+        )
         body_pose_topic = topics.get("body_pose", "/lio/odom")
         sensor_pose_topic = topics.get("sensor_pose", body_pose_topic)
 
@@ -274,6 +289,26 @@ def _setup(context):
             "max_vyaw": max_vyaw,
         }
 
+        # GOS 跨版本 DDS IMU 转发：以 FastDDS 接收 AOS /IMU 并转发至本机 /m20/imu
+        if enable_imu_relay and imu_topic != raw_imu_topic:
+            actions.append(
+                Node(
+                    package="scan_planner",
+                    executable="m20_imu_relay.py",
+                    name="m20_imu_relay",
+                    output="screen",
+                    additional_env={"RMW_IMPLEMENTATION": "rmw_fastrtps_cpp"},
+                    parameters=[
+                        {
+                            "input_topic": raw_imu_topic,
+                            "output_topic": imu_topic,
+                            "queue_depth": 200,
+                            "reliability": "best_effort",
+                        }
+                    ],
+                )
+            )
+
         # Super-LIO M20 重定位后端（唯一主线定位链）
         loc_hooks = real_cfg.get("localization_launch", {})
         if loc_backend in loc_hooks:
@@ -338,12 +373,14 @@ def _setup(context):
 
         # Twist -> /NAV_CMD 底盘协议桥接节点（默认 dryrun=true，仅发 /cmd_vel_dryrun）
         if enable_bridge:
+            bridge_env = {"RMW_IMPLEMENTATION": bridge_rmw} if bridge_rmw else None
             actions.append(
                 Node(
                     package="scan_planner",
                     executable="twist_to_nav_cmd_bridge.py",
                     name="twist_to_nav_cmd_bridge",
                     output="screen",
+                    additional_env=bridge_env,
                     parameters=[
                         nav_bridge_yaml,
                         {
@@ -679,6 +716,12 @@ def generate_launch_description():
                                   description="是否启用 base_link 自遮挡裁剪节点 (真机默认 true)"),
             DeclareLaunchArgument("enable_nav_cmd_bridge", default_value="",
                                   description="是否启用 Twist->/NAV_CMD 桥接节点 (真机默认 true)"),
+            DeclareLaunchArgument("enable_imu_relay", default_value="",
+                                  description="真机是否自动拉起 FastDDS /IMU -> /m20/imu 转发 (默认 true)"),
+            DeclareLaunchArgument("imu_topic", default_value="",
+                                  description="覆盖 Super-LIO 重定位订阅的 IMU 话题 (默认 /m20/imu)"),
+            DeclareLaunchArgument("bridge_rmw", default_value="",
+                                  description="桥接节点 RMW 实现 (真机默认 rmw_fastrtps_cpp 对接 AOS; inherit 沿用主栈)"),
             DeclareLaunchArgument("bridge_dryrun", default_value="",
                                   description="桥接空跑开关 (true=仅发 /cmd_vel_dryrun, false=实发 /NAV_CMD)"),
             DeclareLaunchArgument("default_gait", default_value="stair",

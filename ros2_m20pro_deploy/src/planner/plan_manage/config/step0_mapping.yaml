@@ -22,6 +22,10 @@ step0_mapping:
   # 建图期间自动补发 world -> base_link TF（Super-LIO 默认仅发 world -> imu）
   real_enable_odom_to_tf: true
 
+  # GOS 跨版本 DDS 转发：以轻量 rmw_fastrtps_cpp 进程将 AOS /IMU 转发到本机 /m20/imu
+  # 使 CycloneDDS 下的 Super-LIO 与 ros2 bag record 无损接收 200 Hz IMU
+  real_enable_imu_relay: true
+
   # Super-LIO M20 专用建图启动文件（已内置单位 lidar_imu 外参与 ROBOSENSE 点云解析）
   slam_launch:
     super_lio:
@@ -34,7 +38,8 @@ step0_mapping:
     rear_lidar: "/lidar_rear/points"
     fused_lidar: "/fused_lidar/points"
     m20_merged_lidar: "/LIDAR/POINTS"
-    imu: "/IMU"
+    raw_imu: "/IMU"
+    imu: "/m20/imu"
     slam_odom: "/lio/odom"
 
   # 持久化地图与 rosbag2 输出目录（容器挂载卷 /ws/data，禁止只放 /tmp）
@@ -45,7 +50,7 @@ step0_mapping:
     bag_dir: "/ws/data/bags"
     bag_topics:
       - "/LIDAR/POINTS"
-      - "/IMU"
+      - "/m20/imu"
       - "/lio/odom"
       - "/lio/robo/odom"
       - "/tf"

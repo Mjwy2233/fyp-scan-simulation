@@ -36,6 +36,7 @@ VALIDATOR = _load_module("validate_route", "validate_route.py")
 ODOM_TF = _load_module("odom_to_tf", "odom_to_tf.py")
 SAVE_MAP = _load_module("save_map", "save_map.py")
 REF_PUB = _load_module("reference_path_publisher", "reference_path_publisher.py")
+IMU_RELAY = _load_module("m20_imu_relay", "m20_imu_relay.py")
 
 
 # ------------------------------------------------------------------------------
@@ -217,3 +218,65 @@ def test_save_map_loads_step0_yaml_thresholds():
     assert defaults["min_z_span"] == pytest.approx(1.0)
     assert defaults["max_nan_ratio"] == pytest.approx(0.05)
     assert defaults["default_pcd"].endswith("building_1f_2f.pcd")
+
+
+# ------------------------------------------------------------------------------
+# GOS cross-version DDS relay & real-robot config tests
+# ------------------------------------------------------------------------------
+def test_m20_imu_relay_qos_helpers():
+    from rclpy.qos import ReliabilityPolicy
+
+    assert IMU_RELAY.normalize_reliability("best_effort") == "best_effort"
+    assert IMU_RELAY.normalize_reliability("BE") == "best_effort"
+    assert IMU_RELAY.normalize_reliability("reliable") == "reliable"
+    with pytest.raises(ValueError):
+        IMU_RELAY.normalize_reliability("unknown")
+
+    assert IMU_RELAY.clamp_queue_depth(200) == 200
+    assert IMU_RELAY.clamp_queue_depth(5000) == 2000
+    with pytest.raises(ValueError):
+        IMU_RELAY.clamp_queue_depth(0)
+
+    qos_be = IMU_RELAY.build_qos_profile(depth=200, reliability="best_effort")
+    assert qos_be.depth == 200
+    assert qos_be.reliability == ReliabilityPolicy.BEST_EFFORT
+
+    qos_rel = IMU_RELAY.build_qos_profile(depth=50, reliability="reliable")
+    assert qos_rel.depth == 50
+    assert qos_rel.reliability == ReliabilityPolicy.RELIABLE
+
+
+def test_gos_onboard_dds_and_mapping_configs():
+    import xml.etree.ElementTree as ET
+
+    repo_root = os.path.abspath(os.path.join(PLAN_MANAGE_DIR, "..", "..", ".."))
+    dds_xml = os.path.join(repo_root, "docker", "cyclonedds_m20.xml")
+    assert os.path.isfile(dds_xml)
+    tree = ET.parse(dds_xml)
+    root = tree.getroot()
+    assert root.tag.endswith("CycloneDDS")
+    xml_text = open(dds_xml, "r", encoding="utf-8").read()
+    assert "10.21.31.104" in xml_text
+    assert "8MB" in xml_text
+
+    gos_ctl = os.path.join(repo_root, "scripts", "m20_gos.sh")
+    assert os.path.isfile(gos_ctl)
+
+    m20_map_yaml = os.path.join(
+        repo_root, "src", "localization", "super_lio", "config", "m20_mapping.yaml"
+    )
+    map_cfg = yaml.safe_load(open(m20_map_yaml, "r", encoding="utf-8"))
+    assert map_cfg["/**"]["ros__parameters"]["lio.map.ds_size"] == pytest.approx(0.10)
+
+    step0_cfg = yaml.safe_load(open(os.path.join(CONFIG_DIR, "step0_mapping.yaml"), "r", encoding="utf-8"))
+    s0 = step0_cfg["step0_mapping"]
+    assert s0["real_enable_imu_relay"] is True
+    assert s0["real_topics"]["raw_imu"] == "/IMU"
+    assert s0["real_topics"]["imu"] == "/m20/imu"
+    assert "/m20/imu" in s0["output"]["bag_topics"]
+
+    step1_cfg = yaml.safe_load(open(os.path.join(CONFIG_DIR, "step1_navigation.yaml"), "r", encoding="utf-8"))
+    s1_real = step1_cfg["step1_navigation"]["real_robot"]
+    assert s1_real["enable_imu_relay"] is True
+    assert s1_real["bridge_rmw"] == "rmw_fastrtps_cpp"
+    assert s1_real["topics"]["imu"] == "/m20/imu"

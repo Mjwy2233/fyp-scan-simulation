@@ -107,7 +107,15 @@ def _setup(context):
     rear_topic = real_topics.get("rear_lidar", "/lidar_rear/points")
     fused_topic = real_topics.get("fused_lidar", "/fused_lidar/points")
     m20_lidar = real_topics.get("m20_merged_lidar", "/LIDAR/POINTS")
-    imu_topic = real_topics.get("imu", "/IMU")
+    raw_imu_topic = real_topics.get("raw_imu", "/IMU")
+    imu_relay_arg = LaunchConfiguration("enable_imu_relay").perform(context)
+    enable_imu_relay = (
+        _as_bool(imu_relay_arg)
+        if imu_relay_arg != ""
+        else bool(cfg.get("real_enable_imu_relay", True))
+    )
+    imu_topic_arg = LaunchConfiguration("imu_topic").perform(context)
+    imu_topic = imu_topic_arg or real_topics.get("imu", "/m20/imu")
     slam_odom = real_topics.get("slam_odom", "/lio/odom")
     slam_cloud_input = fused_topic if enable_fusion else m20_lidar
 
@@ -116,7 +124,8 @@ def _setup(context):
             msg=(
                 f"[Step 0 Mapping] mode={mode}, slam_backend={slam_backend}, "
                 f"dual_lidar_fusion={enable_fusion}, lidar='{slam_cloud_input}', "
-                f"imu='{imu_topic}', output_pcd='{pcd_save_path}', record_bag={record_bag}"
+                f"imu='{imu_topic}', imu_relay={enable_imu_relay}, "
+                f"output_pcd='{pcd_save_path}', record_bag={record_bag}"
             )
         )
     ]
@@ -200,9 +209,28 @@ def _setup(context):
         )
 
     # --------------------------------------------------------------------------
-    # 3. 真机主线：Super-LIO M20 建图 + world->base_link TF + 可选 base_link 过滤供 RViz
+    # 3. 真机主线：跨版本 FastDDS IMU 转发 + Super-LIO M20 建图 + world->base_link TF
     # --------------------------------------------------------------------------
     if mode == "real":
+        if enable_imu_relay and imu_topic != raw_imu_topic:
+            actions.append(
+                Node(
+                    package="scan_planner",
+                    executable="m20_imu_relay.py",
+                    name="m20_imu_relay",
+                    output="screen",
+                    additional_env={"RMW_IMPLEMENTATION": "rmw_fastrtps_cpp"},
+                    parameters=[
+                        {
+                            "input_topic": raw_imu_topic,
+                            "output_topic": imu_topic,
+                            "queue_depth": 200,
+                            "reliability": "best_effort",
+                        }
+                    ],
+                )
+            )
+
         slam_map = cfg.get("slam_launch", {})
         if slam_backend in slam_map:
             pkg_name = slam_map[slam_backend]["package"]
@@ -332,6 +360,10 @@ def generate_launch_description():
                                   description="定位/建图后端 (主线默认 super_lio)"),
             DeclareLaunchArgument("enable_dual_lidar_fusion", default_value="",
                                   description="是否启用双雷达融合 (GOS 直连 /LIDAR/POINTS 必须为 false)"),
+            DeclareLaunchArgument("enable_imu_relay", default_value="",
+                                  description="真机是否自动拉起 FastDDS /IMU -> /m20/imu 转发 (默认 true)"),
+            DeclareLaunchArgument("imu_topic", default_value="",
+                                  description="覆盖 Super-LIO 订阅的 IMU 话题 (默认 /m20/imu)"),
             DeclareLaunchArgument("map_dir", default_value="",
                                   description="持久化先验地图保存目录 (真机默认 /ws/data/maps)"),
             DeclareLaunchArgument("map_name", default_value="",

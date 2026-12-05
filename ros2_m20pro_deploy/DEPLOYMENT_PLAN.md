@@ -153,30 +153,23 @@ SCAN-Planner-Ros2/
 | **NOS** | `10.21.31.106` | 接前后双雷达 (`10.21.33.201/.202`) | 原厂 `rsdriver`（保持 `send_separately: false`）与自带导航——**不部署二开代码**；仅在最终实车发 `/NAV_CMD` 时临时停止原厂 `planner.service` |
 | **GOS** | `10.21.31.104` | 通过 `multicast-relay.service` 接收雷达 | **唯一机载部署主机**（RK3588 8 核 + 16 GB RAM）：运行离线 ARM64 Humble Docker 容器，并通过 `--cpuset-cpus=4-7` 绑定 Cortex-A76 大核 |
 
-> **跨版本 DDS 互通**：M20 Pro（`>= V1.1.7`，ROS 2 Foxy）与 Humble 容器统一设置 `ROS_DOMAIN_ID=0` 与 `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`。RK3588 真机运行时默认加 `--no-rviz`，如需可视化可在同一 `10.21.31.x` 网段的外接笔记本上打开 RViz2 订阅话题。
+> **跨版本 DDS 互通（真机实测闭环方案）**：GOS 宿主机原厂 `rslidar`（DrDDS 2.14）与 Humble 容器内 FastDDS 2.6 存在点云跨版本兼容差异；实机验证主栈统一使用 `ROS_DOMAIN_ID=0` + `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp` + `docker/cyclonedds_m20.xml`（无损接收 10 Hz `/LIDAR/POINTS`），同时由轻量 `m20_imu_relay.py`（`rmw_fastrtps_cpp`）将 AOS `/IMU` 零修改转发至本机 `/m20/imu`（实测 `200.044 Hz`，抖动 `0.27 ms`），`twist_to_nav_cmd_bridge.py` 亦以 `rmw_fastrtps_cpp` 对接 AOS `/NAV_CMD` 及急停状态话题。上述机制已内置于 `deploy.sh --mode real`、`step0/step1` launch 与一键防断网总控脚本 `scripts/m20_gos.sh`（详见 **[REPRODUCE_ON_M20.md](REPRODUCE_ON_M20.md)**）。
 
-### 4.2 GOS 离线镜像构建、导入与持久化挂载（GOS 通常无外网）
+### 4.2 GOS 离线镜像构建、导入与防断网持久容器（GOS 通常无外网）
 
 ```bash
-# 1) 在有网开发机构建 ARM64 镜像并离线打包
+# 1) 在有网开发机构建 ARM64 镜像并离线打包，传至 GOS 59 GB 持久化数据盘
 docker buildx build --platform linux/arm64 \
   -f docker/Dockerfile.m20_humble \
   -t m20-scan-planner:humble-arm64 --load .
 docker save m20-scan-planner:humble-arm64 | gzip > m20-scan-planner-arm64.tar.gz
-scp m20-scan-planner-arm64.tar.gz user@10.21.31.104:~/
+scp m20-scan-planner-arm64.tar.gz user@10.21.31.104:/var/opt/robot/data/fyp_nav_ws/
 
-# 2) 在 GOS (10.21.31.104) 导入并启动容器（用 --cpuset-cpus=4-7 绑大核，挂载持久化目录 /ws/data）
-docker load < ~/m20-scan-planner-arm64.tar.gz
-mkdir -p ~/fyp_nav_ws/data/{maps,bags,routes}
-docker run -it --rm --name scan_planner_m20pro \
-  --cpuset-cpus=4-7 --network host --ipc host \
-  -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
-  -v ~/fyp_nav_ws:/ws \
-  -w /ws/SCAN-Planner-Ros2 \
-  m20-scan-planner:humble-arm64 bash
-
-# 3) 容器内隔离编译（含 drdds, basic, super_lio, scan_planner）
-./deploy.sh --mode real --build --build-only
+# 2) 在 GOS (10.21.31.104) 导入并用一键总控脚本启动持久后台容器 (CPUs 4-7) 与隔离编译
+sudo docker load < /var/opt/robot/data/fyp_nav_ws/m20-scan-planner-arm64.tar.gz
+cd /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2
+./scripts/m20_gos.sh up       # 启动持久容器 (无 --rm，楼梯间断网不死) + /m20/imu 转发
+./scripts/m20_gos.sh build    # 编译 10 个真机包 (drdds, basic, super_lio, planner, map_generator)
 ```
 
 ### 4.3 底盘控制对接要点（`/NAV_CMD`）
@@ -202,15 +195,14 @@ docker rm -f scan_planner_m20pro 2>/dev/null || true
 > 现场实测全程双人协同（1 人手持遥控器/急停随行，1 人看终端/远程 RViz），前一级未通过不进下一级。
 
 ### S0：GOS 网络、容器与原厂服务确认（不动车）
-1. 确认 GOS (`10.21.31.104`) 已开启 `multicast-relay.service` 且 NOS `send_separately` 仍为 `false`。
-2. 确认 ARM64 Docker 容器内 `./deploy.sh --mode real --check-env` 与 `./deploy.sh --mode real --build --build-only` 通过；核对 `ros2 topic list` 可见 `/LIDAR/POINTS`、`/IMU`、`/MOTION_INFO`。
-3. 用卷尺实测山猫 M20 Pro 站立时 `base_link` 原点离地高度（默认 `0.45 m`），若偏差 `> 0.02 m` 则同步更新 `planner_m20.yaml`、`step1_navigation.yaml` 及录制参数 `--body-height`。
+1. 确认 NOS (`10.21.31.106`) 已开启 `multicast-relay.service`、GOS (`10.21.31.104`) 已开启 `rsdriver.service` 且保持原厂 `send_separately: false`。
+2. 在 GOS 执行 `./scripts/m20_gos.sh up` 与 `./scripts/m20_gos.sh build`，确认容器与 `/m20/imu` 转发正常。
+3. 核对山猫 M20 Pro 站立时 `base_link` 原点离地高度（S0 实机建图 1F 地面 `Z ≈ -0.45 m` 已精准印证 `body_height = 0.45 m`）。
 
 ### S1：传感器字段、时间戳、自遮挡与 `base_link` 体检（不动车）
-1. 在容器内运行门禁脚本采样 10 秒：
+1. 在 GOS 运行门禁脚本采样 5–10 秒：
    ```bash
-   source /opt/ros/humble/setup.bash && source install/local_setup.bash
-   ros2 run scan_planner m20_sensor_check.py --duration 10
+   ./scripts/m20_gos.sh check 10
    ```
 2. **通过标准**：`/LIDAR/POINTS` 稳定 ~10 Hz、`/IMU` 稳定 ~200 Hz；确认点云字段构成（是否含 `ring`/`timestamp`，无 `timestamp` 时 Super-LIO 自动降级为帧时间戳）与时钟偏差正常；确认 IMU 静止重力模长接近 `9.81 m/s²`（或归一化 `1.0 g`）；确认机器人正前方地面/障碍物点坐标位于 `+X` 方向且自遮挡盒未误裁台阶。
 

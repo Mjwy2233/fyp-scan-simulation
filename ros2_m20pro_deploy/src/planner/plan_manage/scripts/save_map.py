@@ -75,7 +75,7 @@ def load_step0_validation_defaults(config_path=""):
 def trigger_fusion_save(service_name, timeout_sec, ros_argv):
     import rclpy
     from rclpy.node import Node
-    from std_srvs.srv import Trigge
+    from std_srvs.srv import Trigger
 
     rclpy.init(args=ros_argv)
     node = Node("step0_save_map_client")

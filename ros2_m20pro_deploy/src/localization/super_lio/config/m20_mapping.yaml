@@ -21,10 +21,11 @@
     lio.map.if_filter: true
     lio.map.save_map_dir: "/ws/data/maps"
     lio.map.map_name: "building_1f_2f.pcd"
-    lio.map.ds_size: 0.25
+    # 实机 1F-2F 楼梯验证：0.10 m 体素下采样可清晰保留台阶与扶手轮廓，全图约 1.1 MB
+    lio.map.ds_size: 0.10
     lio.map.save_interval: 500
 
-    # 山猫 M20 Pro 默认传感器话题（GOS 直连，保持原厂 send_separately=false）
+    # 山猫 M20 Pro 默认传感器话题（GOS CycloneDDS 模式下由 launch/m20_gos.sh 覆写为 /m20/imu）
     lio.ros.lidar_topic: "/LIDAR/POINTS"
     lio.ros.imu_topic: "/IMU"
 

@@ -102,6 +102,7 @@ install(PROGRAMS
   scripts/odom_to_tf.py
   scripts/twist_to_nav_cmd_bridge.py
   scripts/m20_sensor_check.py
+  scripts/m20_imu_relay.py
   DESTINATION lib/${PROJECT_NAME} OPTIONAL)
 
 # ------------------------------------------------------------------------------

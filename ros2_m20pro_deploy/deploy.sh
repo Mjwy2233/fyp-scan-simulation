@@ -50,10 +50,12 @@ SLAM_BACKEND=""
 ENABLE_FUSION=""
 BRIDGE_DRYRUN=""          # "" -> follow YAML (real default: true); true | false
 DEFAULT_GAIT=""
+ENABLE_IMU_RELAY=""       # "" -> follow YAML (real default: true); false when managed by m20_gos.sh
+IMU_TOPIC=""
 REAL_CONFIRM=false
 ROS_DISTRO_PREF="${ROS_DISTRO:-humble}"
 DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
-RMW_IMPL="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}"
+RMW_IMPL_USER="${RMW_IMPLEMENTATION:-}"
 
 print_help() {
   cat <<'EOF'
@@ -83,6 +85,8 @@ Options:
   --gait <flat|stair>         桥接默认步态死区回退 (flat=0x3002 / stair=0x3003)
   --slam-backend <name>       覆盖定位后端 (默认 super_lio；可选 external)
   --enable-fusion <true|false> 覆盖双雷达融合开关 (GOS 直连 /LIDAR/POINTS 默认 false)
+  --no-imu-relay              不自动拉起 FastDDS /IMU->/m20/imu 转发 (外部已由 m20_gos.sh 启动时用)
+  --imu-topic <topic>         覆盖 Super-LIO 订阅的 IMU 话题 (真机默认 /m20/imu)
   --domain-id <int>           局部设置 ROS_DOMAIN_ID (山猫 M20 Pro 默认 0)
   --real-confirm              真机启动确认参数
   -h, --help                  显示本帮助信息
@@ -110,6 +114,8 @@ while [[ $# -gt 0 ]]; do
     --gait)                   DEFAULT_GAIT="$2"; shift 2 ;;
     --slam-backend)           SLAM_BACKEND="$2"; shift 2 ;;
     --enable-fusion)          ENABLE_FUSION="$2"; shift 2 ;;
+    --no-imu-relay)           ENABLE_IMU_RELAY="false"; shift ;;
+    --imu-topic)              IMU_TOPIC="$2"; shift 2 ;;
     --domain-id)              DOMAIN_ID="$2"; shift 2 ;;
     --real-confirm)           REAL_CONFIRM=true; shift ;;
     -h|--help)                print_help; exit 0 ;;
@@ -150,7 +156,17 @@ if [[ ! -f "${ROS_SETUP}" ]]; then
 fi
 
 export ROS_DOMAIN_ID="${DOMAIN_ID}"
-export RMW_IMPLEMENTATION="${RMW_IMPL}"
+if [[ -n "${RMW_IMPL_USER}" ]]; then
+  export RMW_IMPLEMENTATION="${RMW_IMPL_USER}"
+elif [[ "${MODE}" == "real" ]]; then
+  # GOS 真机主线默认 CycloneDDS (实测直收宿主机 DrDDS /LIDAR/POINTS 10Hz + 转发 /m20/imu 200Hz)
+  export RMW_IMPLEMENTATION="rmw_cyclonedds_cpp"
+  if [[ -z "${CYCLONEDDS_URI:-}" && -f "${WS_ROOT}/docker/cyclonedds_m20.xml" ]]; then
+    export CYCLONEDDS_URI="file://${WS_ROOT}/docker/cyclonedds_m20.xml"
+  fi
+else
+  export RMW_IMPLEMENTATION="rmw_fastrtps_cpp"
+fi
 export COLCON_LOG_PATH="${WS_ROOT}/log"
 
 # shellcheck disable=SC1090
@@ -206,6 +222,13 @@ build_workspace() {
     colcon build ${symlink_flag} \
       --packages-select scan_planner \
       --cmake-args -DCMAKE_BUILD_TYPE=Release
+  elif [[ "${MODE}" == "real" ]]; then
+    echo "[BUILD] Building real-robot packages (drdds, basic, super_lio, planner, map_generator)..."
+    # shellcheck disable=SC2086
+    colcon build ${symlink_flag} \
+      --packages-select drdds basic super_lio scan_planner_msgs plan_env \
+        path_searching bspline_opt traj_utils scan_planner map_generator \
+      --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
   else
     echo "[BUILD] Building full isolated workspace (drdds, basic, super_lio, planner, simulator)..."
     # shellcheck disable=SC2086
@@ -246,7 +269,7 @@ if [[ "${MODE}" == "real" ]]; then
 [REAL-ROBOT CONFIRM REQUIRED] Pass '--real-confirm' to launch on Lynx M20 Pro hardware.
 Quick checklist:
   1. Running ONLY on GOS (10.21.31.104, docker --cpuset-cpus=4-7) or external 10.21.31.x Humble host (never AOS/NOS).
-  2. multicast-relay.service enabled on GOS; keep original send_separately=false.
+  2. multicast-relay.service enabled on NOS (10.21.31.106) and rsdriver.service on GOS (10.21.31.104); keep send_separately=false.
   3. First run defaults to bridge_dryrun=true (/cmd_vel_dryrun); pass --live-chassis only after S1b passes
      and NOS planner.service is stopped.
 EOF
@@ -273,6 +296,8 @@ if [[ "${STEP}" == "step0" ]]; then
   )
   [[ -n "${SLAM_BACKEND}" ]] && LAUNCH_ARGS+=("slam_backend:=${SLAM_BACKEND}")
   [[ -n "${ENABLE_FUSION}" ]] && LAUNCH_ARGS+=("enable_dual_lidar_fusion:=${ENABLE_FUSION}")
+  [[ -n "${ENABLE_IMU_RELAY}" ]] && LAUNCH_ARGS+=("enable_imu_relay:=${ENABLE_IMU_RELAY}")
+  [[ -n "${IMU_TOPIC}" ]] && LAUNCH_ARGS+=("imu_topic:=${IMU_TOPIC}")
   [[ -n "${PCD_FILE}" ]] && LAUNCH_ARGS+=("sim_pcd_file:=${PCD_FILE}")
   echo "[LAUNCH] ros2 launch scan_planner step0_mapping.launch.py ${LAUNCH_ARGS[*]}"
   exec ros2 launch scan_planner step0_mapping.launch.py "${LAUNCH_ARGS[@]}"
@@ -305,6 +330,8 @@ else
   [[ -n "${CMD_VEL_TOPIC}" ]] && LAUNCH_ARGS+=("cmd_vel_topic:=${CMD_VEL_TOPIC}")
   [[ -n "${SLAM_BACKEND}" ]] && LAUNCH_ARGS+=("localization_backend:=${SLAM_BACKEND}")
   [[ -n "${ENABLE_FUSION}" ]] && LAUNCH_ARGS+=("enable_dual_lidar_fusion:=${ENABLE_FUSION}")
+  [[ -n "${ENABLE_IMU_RELAY}" ]] && LAUNCH_ARGS+=("enable_imu_relay:=${ENABLE_IMU_RELAY}")
+  [[ -n "${IMU_TOPIC}" ]] && LAUNCH_ARGS+=("imu_topic:=${IMU_TOPIC}")
   [[ -n "${BRIDGE_DRYRUN}" ]] && LAUNCH_ARGS+=("bridge_dryrun:=${BRIDGE_DRYRUN}")
   [[ -n "${DEFAULT_GAIT}" ]] && LAUNCH_ARGS+=("default_gait:=${DEFAULT_GAIT}")
   echo "[LAUNCH] ros2 launch scan_planner step1_navigation.launch.py ${LAUNCH_ARGS[*]}"

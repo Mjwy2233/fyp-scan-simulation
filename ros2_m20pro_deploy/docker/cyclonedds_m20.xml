@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  DeepRobotics Lynx M20 Pro GOS (10.21.31.104) CycloneDDS profile.
+  Verified on M20 Pro v1.4 RK3588: receives GOS host DrDDS /LIDAR/POINTS (~10 Hz,
+  70k-153k pts/frame, 26B packed XYZIRT) and local FastDDS-relayed /m20/imu (~200 Hz)
+  continuously across 4,132 frames without frame drops.
+-->
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain id="any">
+    <General>
+      <Interfaces>
+        <NetworkInterface address="10.21.31.104" />
+      </Interfaces>
+      <MaxMessageSize>65500B</MaxMessageSize>
+    </General>
+    <Internal>
+      <SocketReceiveBufferSize min="8MB" />
+    </Internal>
+  </Domain>
+</CycloneDDS>

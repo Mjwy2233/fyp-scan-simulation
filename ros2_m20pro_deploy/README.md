@@ -1,72 +1,186 @@
-# ROS 2 Humble 四足机器人（山猫 M20 Pro + Super-LIO）全程 Mode 3 自主导航部署工程
-
-> **与原仓库内容隔离说明**：
-> - 本目录 **`ros2_m20pro_deploy/`** 位于独立分支 **`ros2-m20pro-deploy`**，与本仓库 `main` 分支原有 **ROS 1 Noetic 地形仿真实验**（`maps/`、`patches/`、`results/`、`scripts/` 与根目录 `README.md`）**完全隔离，原有文件改动为 0 行**。
-> - 本工程基于上游 ROS 2 移植版 [xiaoqi371317/SCAN-Planner-Ros2](https://github.com/xiaoqi371317/SCAN-Planner-Ros2)（提交 `103bce4`，Apache-2.0，上游说明保留于 [README_UPSTREAM_ROS2.md](README_UPSTREAM_ROS2.md) 与 [NOTICE](NOTICE)）扩展构建，**严格保持原版核心避障规划与底层控制器 C++ 代码及 `config/planner.yaml` 零改动**。
-> - **完整真机部署方案与 S0–S5 验收流程**：请直接审阅 **[DEPLOYMENT_PLAN.md](DEPLOYMENT_PLAN.md)**。
-
----
-
-## 1. 核心架构升级总览
-
-面向 **云深处山猫 M20 Pro**（AOS `10.21.31.103` / NOS `10.21.31.106` / GOS `10.21.31.104`，前后双 96 线速腾 RSAIRY 雷达 + 200 Hz IMU）室内平地与 **1F–2F 折返楼梯** 自主导航：
-
-1. **全程 Mode 3 统一方案（平地 + 楼梯不切模式）**：
-   - 平地段与楼梯段统一由一条人工遥控示教录制的连续 3D 地面参考路径 YAML 表达（平地 `z` 恒定，楼梯 `z` 沿踏面单调变化），全程运行 `navi_mode:=3`，消除平地/楼梯切模式与折返路由风险。
-   - 新增 [route_recorder.py](src/planner/plan_manage/scripts/route_recorder.py)（减一次 `body_height`、平地锁高、`--reverse-from` 一键生成 2F→1F 反向路线）与 [validate_route.py](src/planner/plan_manage/scripts/validate_route.py)（坐标系、NaN、间距、<=30° 坡度、Z 反转及先验图包围盒校验）。
-2. **`Super-LIO` 已完整纳入仓库（`src/localization/`）并适配 M20**：
-   - 锁定纳入 [Liansheng-Wang/Super-LIO](https://github.com/Liansheng-Wang/Super-LIO) `ros2` 分支（提交 `f89f48d`，GPL-3.0，详见 [src/localization/UPSTREAM_PIN.md](src/localization/UPSTREAM_PIN.md)）。
-   - 新增按 `PointField.name` 解析的 `LID_TYPE::ROBOSENSE = 8`（同时兼容合并双雷达非单调时间戳 `XYZIRT` 与纯 `XYZI` 帧时间退化）、修复绝对路径 `save_map_dir` 落盘，提供 `m20_mapping.launch.py` 与 `m20_relocation.launch.py`。
-3. **严格落实 `base_link` 零二次变换约定**：
-   - 山猫 M20 Pro 出厂 `send_separately=false` 时 `/LIDAR/POINTS` 与 `/IMU` 已在 `base_link`（仅点云 header 写 `lidar_link`）。
-   - 新增 C++17 [base_link_cloud_filter_node.cpp](src/planner/plan_manage/src/base_link_cloud_filter_node.cpp) 做零 TF / 零外参机身自遮挡盒裁剪与 `frame_id="base_link"` 规范化（无损字节拷贝）；新增 [odom_to_tf.py](src/planner/plan_manage/scripts/odom_to_tf.py) 广播 `world -> base_link`（绝不伪造 `lidar_link` TF）；规划器叠加 [planner_m20.yaml](src/planner/plan_manage/config/planner_m20.yaml) 并强制 `cloud_is_world=false, need_extrinsic=false`。
-4. **打通 `drdds` `/NAV_CMD` 底盘桥接与 S1 体检门禁**：
-   - 新增 [src/drdds](src/drdds)（12 个 M20 Pro 官方 ROS 2 消息定义，含 `NavCmd`、`MotionInfo`、`MotionState`、`Gait`、`StdMsgInt32`）。
-   - 新增 [twist_to_nav_cmd_bridge.py](src/planner/plan_manage/scripts/twist_to_nav_cmd_bridge.py)（20 Hz、0.40 s 看门狗、V1.1.7+ 官方步态死区 `0x3002`/`0x3003`、急停/RL 状态监控，默认 `dryrun=true` 仅发 `/cmd_vel_dryrun`）与 [m20_sensor_check.py](src/planner/plan_manage/scripts/m20_sensor_check.py)。
-5. **GOS (`10.21.31.104`) 离线 ARM64 Docker 隔离部署**：
-   - 提供 [docker/Dockerfile.m20_humble](docker/Dockerfile.m20_humble)（固定 `osrf/ros:humble-ros-base-jammy`、`--cpuset-cpus=4-7` 大核绑定、`/ws/data` 持久化卷）与一键隔离脚本 [deploy.sh](deploy.sh)。
+> **【FYP 山猫 M20 Pro + Super-LIO 二次开发与部署分支 (`fyp-m20pro-deploy`)】**  
+> 本分支与上游原版 `main` 分支保持严格隔离（核心规划/避障/底层控制代码 **0 行改动**）。  
+> - **本次新增内容详解与一键仿真指南**：请直接查看 **[README_FYP.md](README_FYP.md)**  
+> - **山猫 M20 Pro 真机部署审批方案（GOS 隔离 Docker + Super-LIO）**：请审阅 **[DEPLOYMENT_PLAN.md](DEPLOYMENT_PLAN.md)**  
+> - 下方为上游原版 `SCAN-Planner ROS 2` 说明文档（保持原样）。
 
 ---
 
-## 2. 电脑端编译与验证命令（Ubuntu 22.04 / ROS 2 Humble）
+<div align="center">
+  <h1>SCAN-Planner ROS 2</h1>
+  <h2>面向路线引导四足长程导航的空间碰撞感知局部规划器</h2>
+</div>
 
-> 说明：PC 仿真仅用于软件链路与配置完整性演练，不代表真机爬楼性能。
+<p align="center">
+  <img src="assets/images/demo1.png" width="100%"/>
+</p>
+<p align="center">
+  <img src="assets/images/demo2.png" width="100%"/>
+</p>
+<p align="center">
+  <img src="assets/images/demo3.png" width="100%"/>
+</p>
+<p align="center">
+  <img src="assets/images/abstract_real.jpg" width="100%"/>
+</p>
+
+> 二编：增加一个map.pcd，并提供测试例子（非搭建gazebo测试）
+
+SCAN-Planner 是一款面向四足机器人导航的空间碰撞感知局部规划器。本分支是原生 ROS 2 自移植版本，适配 Ubuntu 22.04、ROS 2 Humble、C++17 和 `colcon` 构建系统。
+
+本仓库是 [wuyi2121/SCAN-Planner](https://github.com/wuyi2121/SCAN-Planner) 的衍生 ROS 2 移植版。核心算法、项目设计与原始研究工作归功于 Han Zheng、Zhe Chen、Yiwen Fu、Ming Yang 和 Tong Qin；ROS 2 适配由本仓库维护者完成。
+
+
+
+## 构建
+
+安装 ROS 2 Humble 及包依赖后，在工作空间根目录下执行构建：
 
 ```bash
-cd ros2_m20pro_deploy
+sudo apt update
+rosdep update
+rosdep install --from-paths src --ignore-src -r -y
+sudo apt install libarmadillo-dev libglew-dev libglfw3-dev libgl1-mesa-dev libglu1-mesa-dev
 
-# 1. 全量隔离编译（含 drdds, basic, super_lio, scan_planner, simulator）
-./deploy.sh --mode sim --build --build-only
-
-# 2. 运行全部 6 套单元与 Launch 测试（含新增 test_m20_pipeline_unit）
-source /opt/ros/humble/setup.bash && source install/local_setup.bash
-colcon test --packages-select scan_planner --event-handlers console_direct+
-colcon test-result --verbose
-
-# 3. 跨层 Mode 3 仿真演练（无显示器追加 --no-rviz）
-./deploy.sh --mode sim --step demo3d
-
-# 4. 离线校验 Mode 3 路线模板
-ros2 run scan_planner validate_route.py \
-  --route src/planner/plan_manage/config/route_1f_2f.example.yaml
+colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
+source install/setup.bash
 ```
 
----
+默认构建 CPU 端本地感知后端，如需构建 OpenGL 后端可执行：
 
-## 3. 自动化验证记录（WSL2 Ubuntu 22.04 / ROS 2 Humble）
+```bash
+colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release -DUSE_GPU=ON
+```
+仓库不再链接自带的 x86_64 架构 GLFW 动态库，GPU 构建依赖系统安装的 GLFW、GLEW 和 OpenGL 相关包。
 
-| 验证项 | 内容 | 实测结果 |
-| :--- | :--- | :--- |
-| **全量隔离编译** | `./deploy.sh --mode sim --build --build-only`（16 个功能包，含 `drdds`、`basic`、`super_lio`、`scan_planner`） | **16/16 全部编译通过** |
-| **单元与 Launch 测试** | `colcon test --packages-select scan_planner` | **6/6 套件、25/25 用例 100% 通过**（0 error / 0 failure） |
-| **核心代码零改动核查** | `git diff` 全部受保护核心规划/控制 C++ 文件及 `config/planner.yaml` | **0 行改动** |
-| **`base_link` 过滤节点实测** | 输入 `frame_id="lidar_link"` 32B `XYZIRT`（含机身自遮挡、NaN、超距点） | 输出 `frame_id="base_link"`、无损保留 32B `ring`/`timestamp`、精准剔除自遮挡点 |
-| **`/NAV_CMD` 桥接实测** | `dryrun:=false`, `RL=17`, `0x3003` 楼梯步态 | 死区抬升 `(0.15, -0.30, 0.40)`、0.30 s 超时自动归零、`/HES_STATUS=1` 立即归零 |
-| **`Super-LIO` 建图与重定位节点** | `m20_mapping.launch.py`（输入 `ROBOSENSE` `XYZIRT`+`XYZI`+`/IMU`）与 `m20_relocation.launch.py`（加载 `map.pcd`） | 稳定运行无崩溃 |
-| **路线校验与真机互锁** | `validate_route.py` 校验示例路线；`deploy.sh --mode real`（无 `--real-confirm`） | 两条路线均 **PASSED**；真机互锁拦截退出码 `3` |
+## 快速启动
 
 ---
 
-## 4. 真机部署入口
+### 1.1、在一个终端启动 RViz2：
 
-详细网络配置、GOS 离线 Docker 打包导入、`base_link` 对齐规范与 S0 → S5 分阶段验收清单见 **[DEPLOYMENT_PLAN.md](DEPLOYMENT_PLAN.md)**。
+```bash
+source install/setup.bash
+ros2 launch scan_planner rviz.launch.py
+```
+### 1.2、在另一个终端启动自定义确定性仿真器与规划器（Mode 1 二维闭环演示，机身高度保持不变）：
+
+```bash
+source install/setup.bash
+ros2 launch scan_planner run.launch.py \
+  is_real_world:=false navi_mode:=1 sensor_type:=lidar \
+  controller_mode:=closed_loop use_gpu:=false
+```
+---
+
+
+### 2.1、在一个终端启动 RViz2：
+
+```bash
+source install/setup.bash
+ros2 launch scan_planner rviz.launch.py
+```
+### 2.2、使用 `map.pcd` 运行 Mode 3 跨层开环演示(注意替换自己的路径)：
+
+```bash
+source install/setup.bash
+ros2 launch scan_planner run.launch.py \
+  is_real_world:=false navi_mode:=3 sensor_type:=lidar \
+  controller_mode:=open_loop use_gpu:=false \
+  use_pcd_map:=true \
+  pcd_map_file:=/your_map_location/map.pcd \
+  reference_path_file:=/your_project_location/src/planner/plan_manage/config/reference_path.map.yaml
+```
+
+示例参考路径从 `(-5.5, 5.5, 0.10)` 沿地图坡道上升到
+`(-5.5, -4.5, 1.55)`。路径文件中的 `z` 是地面/路线高度，规划器会再加上
+`grid_map.body_height`（默认 `0.4 m`），因此目标机身高度约为 `1.95 m`。
+
+
+RViz2 配置已适配 ROS 2 Humble：Go2 的 RobotModel 使用现有的 `meshes/base.dae`，Sliding Map Bounds 订阅 `/grid_map/sliding_map_bbox`，Goal 订阅 `/goal_point`。
+
+
+
+### 导航模式说明
+- `navi_mode:=1`：使用 RViz2 的 2D 目标点工具选择导航目标
+- `navi_mode:=2`：按照 ROS 2 参数文件中预设的 `fsm.waypoints` 路径点序列导航
+- `navi_mode:=3`：订阅 `initial_path` 话题获取全局路径，并在局部范围内进行避障
+
+控制器模式分为 `open_loop`（开环）和 `closed_loop`（闭环）两种。本次移植保留的核心启动参数包括：`is_real_world`、`navi_mode`、`sensor_type`、`controller_mode`、`use_gpu`、`use_pcd_map` 和 `pcd_map_file`。
+
+与原作者实现保持一致，`closed_loop` 通过平面 `cmd_vel` 跟踪 `x/y/yaw`，
+适用于二维仿真或真机底盘接口；多楼层仿真应使用 `open_loop`，直接按规划得到的
+三维 B-spline 发布里程计。Mode 3 默认从 `(-5.5, 5.5, 0.5)` 启动，Mode 1
+默认从 `(-19.0, 1.0, 0.25)` 启动，仍可用 `init_x`、`init_y`、`init_z` 覆盖。
+
+Mode 3 默认等待外部节点发布 `/initial_path`。也可以通过
+`reference_path_file` 启动仓库内的演示发布器；该发布器会等待首个
+`body_pose` 和规划器订阅者就绪后发布一次路径。路径至少需要两个 xyz 点，
+相邻点会按三维距离 `0.5 m` 降采样，并始终保留最终点。
+
+当 `use_pcd_map:=true` 时，必须提供已有的 PCD 点云地图文件：
+
+```bash
+ros2 launch scan_planner run.launch.py \
+  use_pcd_map:=true pcd_map_file:=/absolute/path/to/map.pcd
+```
+
+实际硬件部署时，激光惯导里程计（LIO）、相机和宇树（Unitree）驱动均为外部依赖，默认启动会将规划器输入映射到 `/LIO/odom_vehicle`、`/LIO/odom_imu`、`/LIO/clouds_lidar` 话题以及 RealSense 对齐深度图话题，可根据实际安装的驱动栈修改话题重映射配置。
+
+## 配置与接口
+
+规划器、控制器和仿真器的参数分别位于：
+- `src/planner/plan_manage/config/planner.yaml`
+- `src/planner/plan_manage/config/controllers.yaml`
+- `src/planner/plan_manage/config/simulator.yaml`
+
+ROS 2 参数名称使用点号分隔，例如 `grid_map.resolution`。预设路径点是由 xyz 三元组组成的浮点数组：
+
+```yaml
+scan_planner_node:
+  ros__parameters:
+    fsm.navi_mode: 2
+    fsm.waypoints: [0.0, 0.0, 0.3, 5.0, 1.0, 0.3]
+```
+
+自定义消息类型为 `scan_planner_msgs/msg/Bspline` 和 `scan_planner_msgs/msg/DataDisp`。规划器相关话题均为相对话题，支持重映射，核心输出话题包括 `planning/bspline`、`planning/data_display` 和 `planning/go2_execution_frozen`。
+
+关键点记录器现在是原生的 `rclpy` 可执行程序：
+
+```bash
+ros2 run scan_planner keypoint_recorder.py --output keypoints.yaml
+```
+
+参考路径演示发布器也可以独立运行：
+
+```bash
+ros2 run scan_planner reference_path_publisher.py --ros-args \
+  --params-file src/planner/plan_manage/config/reference_path.map.yaml \
+  -r body_pose:=/quad_0/body_pose -r initial_path:=/initial_path
+```
+
+## Gazebo Fortress / Go2 仿真
+
+Go2 四足机器人物理模型基于 Gazebo Fortress、`ros_gz_sim` 和 `gz_ros2_control` 构建，对外提供 12 关节的 `joint_trajectory_controller`、`/joint_states` 话题、IMU 数据、四个足端接触力话题以及 `/clock` 时钟话题：
+
+```bash
+ros2 launch go2_description go2_sim.launch.py
+```
+
+如需在不启动物理仿真时查看模型，可运行：
+
+```bash
+ros2 launch go2_description go2_rviz.launch.py
+```
+旧版 Gazebo Classic 的轨迹/力可视化插件、外力插件以及宇树 ROS 1 专用插件已不在本 ROS 2 仿真版本中提供。
+
+
+## 致谢
+
+首先感谢原项目 [SCAN-Planner](https://github.com/wuyi2121/SCAN-Planner) 的作者 Han Zheng、Zhe Chen、Yiwen Fu、Ming Yang 和 Tong Qin 开源其研究成果与实现。本仓库在保留原项目 Apache-2.0 许可证的前提下完成 ROS 2 移植，完整署名见 [NOTICE](NOTICE)。
+
+SCAN-Planner 的实现借鉴了 EGO-Planner、ROG-Map、MARSIM、Mockamap 和 Leg-KILO 的算法思路与开源代码，真实机器人定位方案基于 Elevator-LIO / FAST-LIO2 实现。
+
+## 许可证
+
+本仓库遵循 [Apache License 2.0](LICENSE)。分发或派生本项目时，请保留 [NOTICE](NOTICE) 中的原项目署名与许可证信息。

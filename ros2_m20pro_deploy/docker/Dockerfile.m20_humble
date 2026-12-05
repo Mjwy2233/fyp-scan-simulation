@@ -6,16 +6,15 @@
 #   1. 在有网主机上构建 ARM64 镜像:
 #        docker buildx build --platform linux/arm64 -f docker/Dockerfile.m20_humble \
 #          -t m20-scan-planner:humble-arm64 --load .
-#   2. 离线打包并传到 GOS (10.21.31.104):
+#   2. 离线打包并传到 GOS (10.21.31.104) 的 59 GB 持久化数据盘:
 #        docker save m20-scan-planner:humble-arm64 | gzip > m20-scan-planner-arm64.tar.gz
-#        scp m20-scan-planner-arm64.tar.gz user@10.21.31.104:~/
-#   3. 在 GOS 上导入并绑定 RK3588 大核 (必须用 --cpuset-cpus=4-7，而非 taskset docker run!):
-#        docker load < ~/m20-scan-planner-arm64.tar.gz
-#        docker run -it --rm --name scan_planner_m20pro \
-#          --cpuset-cpus=4-7 --network host --ipc host \
-#          -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
-#          -v ~/fyp_nav_ws:/ws -w /ws/SCAN-Planner-Ros2 \
-#          m20-scan-planner:humble-arm64 bash
+#        scp m20-scan-planner-arm64.tar.gz user@10.21.31.104:/var/opt/robot/data/fyp_nav_ws/
+#   3. 在 GOS 上导入后，直接用仓库自带防断网总控脚本一键拉起持久容器 (CPUs 4-7) 与编译:
+#        sudo docker load < /var/opt/robot/data/fyp_nav_ws/m20-scan-planner-arm64.tar.gz
+#        cd /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2
+#        ./scripts/m20_gos.sh up
+#        ./scripts/m20_gos.sh build
+#   (完整导师复现步骤见仓库根目录 REPRODUCE_ON_M20.md)
 # ==============================================================================
 
 # 固定基础镜像 tag（Ubuntu 22.04 Jammy + ROS 2 Humble Base）
@@ -40,6 +39,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-numpy \
     python3-pytest \
     python3-yaml \
+    ros-humble-ament-cmake-gtest \
+    ros-humble-ament-cmake-pytest \
+    ros-humble-cv-bridge \
+    ros-humble-launch-testing-ament-cmake \
     ros-humble-message-filters \
     ros-humble-pcl-conversions \
     ros-humble-rmw-cyclonedds-cpp \
