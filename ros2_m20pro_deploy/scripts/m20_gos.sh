@@ -188,7 +188,7 @@ ${cmd}"
 
 ensure_imu_relay() {
   run_in_container '
-if pgrep -f "m20_imu_relay\.py|imu_relay_fastdds\.py" >/dev/null 2>&1; then
+if ps -eo comm=,args= | awk '\''$1 ~ /^python/ && $0 ~ /m20_imu_relay\.py/ {ok=1} END{exit !ok}'\''; then
   echo "[OK] IMU FastDDS relay (/IMU -> /m20/imu) already running."
 else
   echo "[GOS] Starting background FastDDS IMU relay (/IMU -> /m20/imu)..."
@@ -196,8 +196,8 @@ else
     python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/m20_imu_relay.py \
       --input /IMU --output /m20/imu \
     </dev/null >/ws/data/logs/imu_relay.log 2>&1 &
-  sleep 1.5
-  if pgrep -f "m20_imu_relay\.py" >/dev/null 2>&1; then
+  sleep 2
+  if ps -eo comm=,args= | awk '\''$1 ~ /^python/ && $0 ~ /m20_imu_relay\.py/ {ok=1} END{exit !ok}'\''; then
     echo "[OK] IMU relay started (log: /ws/data/logs/imu_relay.log)."
   else
     echo "[ERROR] IMU relay failed to start; recent log:" >&2
@@ -211,20 +211,14 @@ fi
 stop_workloads() {
   run_in_container '
 echo "[GOS] Sending graceful SIGINT to running mapping/reloc/navigation/bag processes..."
-pkill -INT -f "twist_to_nav_cmd_bridge\.py" 2>/dev/null || true
-pkill -INT -f "scan_planner_node" 2>/dev/null || true
-pkill -INT -f "closed_loop_controller" 2>/dev/null || true
-pkill -INT -f "reference_path_publisher\.py" 2>/dev/null || true
-pkill -INT -f "base_link_cloud_filter_node" 2>/dev/null || true
-pkill -INT -f "odom_to_tf\.py" 2>/dev/null || true
-pkill -INT -f "map_pub" 2>/dev/null || true
-pkill -INT -f "relocation_node" 2>/dev/null || true
-pkill -INT -f "super_lio_node" 2>/dev/null || true
-pkill -INT -f "ros2 bag record" 2>/dev/null || true
-pkill -INT -f "ros2 launch (scan_planner|super_lio)" 2>/dev/null || true
+PIDS=$(ps -eo pid=,comm=,args= | awk '\''$2 != "bash" && $2 != "sh" && $2 != "awk" && $0 ~ /(twist_to_nav_cmd_bridge\.py|scan_planner_node|closed_loop_controller|reference_path_publisher\.py|base_link_cloud_filter_node|odom_to_tf\.py|map_pub|relocation_node|super_lio_node|ros2 bag record|ros2 launch (scan_planner|super_lio))/ {print $1}'\'')
+if [[ -n "${PIDS}" ]]; then
+  echo "${PIDS}" | xargs -r kill -INT 2>/dev/null || true
+fi
 
 for _ in $(seq 1 30); do
-  if ! pgrep -f "super_lio_node|relocation_node|scan_planner_node|twist_to_nav_cmd_bridge\.py|ros2 bag record" >/dev/null 2>&1; then
+  LEFT=$(ps -eo pid=,comm=,args= | awk '\''$2 != "bash" && $2 != "sh" && $2 != "awk" && $0 ~ /(super_lio_node|relocation_node|scan_planner_node|twist_to_nav_cmd_bridge\.py|ros2 bag record)/ {print $1}'\'')
+  if [[ -z "${LEFT}" ]]; then
     echo "[OK] All workload processes stopped cleanly."
     exit 0
   fi
@@ -232,7 +226,7 @@ for _ in $(seq 1 30); do
 done
 
 echo "[WARN] Some processes did not exit after 30s; sending SIGTERM..."
-pkill -TERM -f "super_lio_node|relocation_node|scan_planner_node|closed_loop_controller|twist_to_nav_cmd_bridge\.py|ros2 bag record" 2>/dev/null || true
+echo "${LEFT}" | xargs -r kill -TERM 2>/dev/null || true
 sleep 1
 echo "[OK] Stop sequence finished."
 '
@@ -258,7 +252,8 @@ cmd_check() {
   ensure_imu_relay
   run_in_container "
 python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/m20_sensor_check.py \
-  --lidar /LIDAR/POINTS --imu /m20/imu --duration ${duration}
+  --lidar /LIDAR/POINTS --imu /m20/imu --duration ${duration} \
+  2> >(grep -v 'ddsi_udp_conn_write' >&2)
 "
 }
 
@@ -311,13 +306,13 @@ cmd_map_stop() {
   ensure_container
   run_in_container "
 echo '[GOS] Stopping Super-LIO & rosbag2 with graceful SIGINT (merging fragments)...'
-pkill -INT -f 'super_lio_node' 2>/dev/null || true
-pkill -INT -f 'ros2 bag record' 2>/dev/null || true
-pkill -INT -f 'odom_to_tf\.py' 2>/dev/null || true
-pkill -INT -f 'ros2 launch (scan_planner|super_lio)' 2>/dev/null || true
+PIDS=\$(ps -eo pid=,comm=,args= | awk '\$2 != \"bash\" && \$2 != \"sh\" && \$2 != \"awk\" && \$0 ~ /(super_lio_node|ros2 bag record|odom_to_tf\.py|ros2 launch (scan_planner|super_lio))/ {print \$1}')
+if [[ -n \"\${PIDS}\" ]]; then
+  echo \"\${PIDS}\" | xargs -r kill -INT 2>/dev/null || true
+fi
 
 for i in \$(seq 1 45); do
-  if ! pgrep -f 'super_lio_node' >/dev/null 2>&1; then
+  if ! ps -eo comm=,args= | awk '\$1 != \"bash\" && \$1 != \"sh\" && \$1 != \"awk\" && \$0 ~ /super_lio_node/ {ok=1} END{exit !ok}'; then
     echo \"[OK] super_lio_node exited cleanly after \${i}s.\"
     break
   fi
@@ -379,7 +374,7 @@ cmd_route_record() {
 
   ensure_container
   run_in_container_tty "
-if ! pgrep -f 'relocation_node|super_lio_node' >/dev/null 2>&1; then
+if ! ps -eo comm=,args= | awk '\$1 != \"bash\" && \$1 != \"sh\" && \$1 != \"awk\" && \$0 ~ /(relocation_node|super_lio_node)/ {ok=1} END{exit !ok}'; then
   echo '[WARN] No Super-LIO node running yet. Start relocalization first:'
   echo '       ./scripts/m20_gos.sh reloc-start ${pcd_arg}'
   exit 1
@@ -485,8 +480,12 @@ cmd_status() {
   ensure_container
   run_in_container '
 echo "=== Active ROS 2 Processes ==="
-pgrep -af "m20_imu_relay|super_lio_node|relocation_node|scan_planner_node|closed_loop_controller|twist_to_nav_cmd_bridge|base_link_cloud_filter|odom_to_tf|ros2 bag record" \
-  || echo "(none)"
+PROCS=$(ps -eo pid=,comm=,args= | awk '\''$2 != "bash" && $2 != "sh" && $2 != "awk" && $0 ~ /(m20_imu_relay\.py|super_lio_node|relocation_node|scan_planner_node|closed_loop_controller|twist_to_nav_cmd_bridge\.py|base_link_cloud_filter_node|odom_to_tf\.py|reference_path_publisher\.py|map_pub|ros2 bag record)/'\'')
+if [[ -n "${PROCS}" ]]; then
+  echo "${PROCS}"
+else
+  echo "(none)"
+fi
 echo "=== Saved Prior Maps (/ws/data/maps) ==="
 ls -lh /ws/data/maps/*.pcd 2>/dev/null || echo "(none)"
 echo "=== Saved Mode 3 Routes (/ws/data/routes) ==="
@@ -528,7 +527,7 @@ cmd_down() {
     rm_container=true
   fi
   stop_workloads || true
-  run_in_container 'pkill -INT -f "m20_imu_relay\.py|imu_relay_fastdds\.py" 2>/dev/null || true' || true
+  run_in_container 'ps -eo pid=,comm=,args= | awk '\''$2 ~ /^python/ && $0 ~ /m20_imu_relay\.py/ {print $1}'\'' | xargs -r kill -INT 2>/dev/null || true' || true
   if [[ "${rm_container}" == "true" && "${IN_CONTAINER}" != "true" ]]; then
     detect_docker
     "${DOCKER_CMD[@]}" rm -f "${CONTAINER_NAME}" 2>/dev/null || true
