@@ -50,6 +50,10 @@ SLAM_BACKEND=""
 ENABLE_FUSION=""
 BRIDGE_DRYRUN=""          # "" -> follow YAML (real default: true); true | false
 DEFAULT_GAIT=""
+AUTO_SET_GAIT=""
+ENABLE_MAP_EDITOR=""
+EDITOR_PORT=""
+STAIR_SKELETON=""
 ENABLE_IMU_RELAY=""       # "" -> follow YAML (real default: true); false when managed by m20_gos.sh
 IMU_TOPIC=""
 REAL_CONFIRM=false
@@ -82,7 +86,11 @@ Options:
   --cmd-vel <topic>           覆盖控制器输出话题 (默认 /cmd_vel)
   --dryrun                    强制桥接空跑模式 (仅发 /cmd_vel_dryrun，不发 /NAV_CMD)
   --live-chassis              关闭空跑，允许桥接向 /NAV_CMD 下发速度 (需先通过 S1b 验收)
-  --gait <flat|stair>         桥接默认步态死区回退 (flat=0x3002 / stair=0x3003)
+  --gait <flat|stair>         桥接目标与默认步态 (stair=0x3003 / flat=0x3002，默认 stair)
+  --auto-gait <true|false>    实车 RL 静止时是否自动发 /GAIT 切至目标步态 (默认 true)
+  --no-editor                 关闭机载 Web 地图选点编辑器
+  --editor-port <port>        Web 地图选点编辑器监听端口 (默认 8088)
+  --stair-skeleton <path>     跨楼层单点目标使用的楼梯中轴骨架 YAML 路径
   --slam-backend <name>       覆盖定位后端 (默认 super_lio；可选 external)
   --enable-fusion <true|false> 覆盖双雷达融合开关 (GOS 直连 /LIDAR/POINTS 默认 false)
   --no-imu-relay              不自动拉起 FastDDS /IMU->/m20/imu 转发 (外部已由 m20_gos.sh 启动时用)
@@ -112,6 +120,10 @@ while [[ $# -gt 0 ]]; do
     --dryrun)                 BRIDGE_DRYRUN="true"; shift ;;
     --live-chassis)           BRIDGE_DRYRUN="false"; shift ;;
     --gait)                   DEFAULT_GAIT="$2"; shift 2 ;;
+    --auto-gait)              AUTO_SET_GAIT="$2"; shift 2 ;;
+    --no-editor)              ENABLE_MAP_EDITOR="false"; shift ;;
+    --editor-port)            EDITOR_PORT="$2"; shift 2 ;;
+    --stair-skeleton)         STAIR_SKELETON="$2"; shift 2 ;;
     --slam-backend)           SLAM_BACKEND="$2"; shift 2 ;;
     --enable-fusion)          ENABLE_FUSION="$2"; shift 2 ;;
     --no-imu-relay)           ENABLE_IMU_RELAY="false"; shift ;;
@@ -334,6 +346,10 @@ else
   [[ -n "${IMU_TOPIC}" ]] && LAUNCH_ARGS+=("imu_topic:=${IMU_TOPIC}")
   [[ -n "${BRIDGE_DRYRUN}" ]] && LAUNCH_ARGS+=("bridge_dryrun:=${BRIDGE_DRYRUN}")
   [[ -n "${DEFAULT_GAIT}" ]] && LAUNCH_ARGS+=("default_gait:=${DEFAULT_GAIT}")
+  [[ -n "${AUTO_SET_GAIT}" ]] && LAUNCH_ARGS+=("auto_set_gait:=${AUTO_SET_GAIT}")
+  [[ -n "${ENABLE_MAP_EDITOR}" ]] && LAUNCH_ARGS+=("enable_map_editor:=${ENABLE_MAP_EDITOR}")
+  [[ -n "${EDITOR_PORT}" ]] && LAUNCH_ARGS+=("editor_port:=${EDITOR_PORT}")
+  [[ -n "${STAIR_SKELETON}" ]] && LAUNCH_ARGS+=("stair_skeleton_file:=${STAIR_SKELETON}")
   echo "[LAUNCH] ros2 launch scan_planner step1_navigation.launch.py ${LAUNCH_ARGS[*]}"
   exec ros2 launch scan_planner step1_navigation.launch.py "${LAUNCH_ARGS[@]}"
 fi

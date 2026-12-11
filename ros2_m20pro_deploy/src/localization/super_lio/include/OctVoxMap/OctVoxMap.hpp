@@ -184,6 +184,14 @@ public:
     inv_resolution_ = 1.0 / resolution_;
     sub_resolution_ = resolution_ / 2.0;
     sub_inv_resolution_ = 1.0 / sub_resolution_;
+    // [调优批注 2026-12-06] HKNN_list60_gem.h 中 orders_min_dis2 原按 resolution=0.5 m (子体素 0.25 m)
+    // 硬编码写死；当 vox_resolution 调小（如室内楼梯 0.20 m）时，按 (resolution_/0.5)^2 等比缩放早停
+    // 平方距离表，避免 getTopK() 提前退出导致近邻近似误差增大（resolution=0.5 时 scale2=1.0 零变化）。
+    const float scale2 = (resolution_ / 0.5f) * (resolution_ / 0.5f);
+    for (std::size_t i = 0; i < 5; ++i) {
+      scaled_orders_min_dis2_[i] = orders_min_dis2[i] * scale2;
+    }
+    scaled_orders_min_dis2_[5] = orders_min_dis2[5];
   }
 
   void insert(const Points& cloud_world);
@@ -257,6 +265,8 @@ private:
 
   std::vector<uint8_t*> flat_search_ptrs_;
   int group_idx_max_;
+  // [调优批注 2026-12-06] 按当前 resolution_ 缩放后的 HKNN 分组早停平方距离阈值表
+  std::array<float, 6> scaled_orders_min_dis2_ = orders_min_dis2;
 
 };
 
@@ -373,7 +383,8 @@ void OctVoxMap<Point, Scalar>::getTopK(const Point& point, KNNHeapType& top_K) c
     }
 
     if (top_K.count == 5)
-      if (top_K.max_dist2_ < orders_min_dis2[group_idx]){
+      // [调优批注 2026-12-06] 使用随 resolution_ 缩放后的早停阈值 scaled_orders_min_dis2_，替代硬编码 orders_min_dis2
+      if (top_K.max_dist2_ < scaled_orders_min_dis2_[group_idx]){
         break;
       }
 

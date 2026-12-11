@@ -81,6 +81,10 @@ void SuperLIOReLoc::init(){
   points_world_v3_.reserve(21000);
   abcd_vec_.resize(20000);
   effect_knn_idxs_.resize(20000);
+  // [调优批注 2026-12-06] 与基类 SuperLIO::init() 同步初始化动态观测掩码及滑窗历史轨迹，防越界并支持重定位重叠帧去畸变
+  effect_mask_.assign(20000, 0);
+  effect_knn_mask_.assign(20000, 0);
+  state_history_.clear();
   voxel_grid_fliter_.setLeafSize(g_voxel_fliter_size);
 
   LOG(INFO) << GREEN << " ---> [SuperLIO]: initialized." << RESET;

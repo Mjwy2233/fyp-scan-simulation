@@ -77,18 +77,21 @@ print_help() {
   map-stop  [map_name]                发送 SIGINT 等待 Super-LIO 合并落盘，并自动执行 validate_map.py
 
   reloc-start [pcd_path]              后台启动 Super-LIO 重定位 + world->base_link TF (录路线前运行)
-  route-record [route_name] [pcd]     前台示教录制 Mode 3 路线 (默认 route_1f_2f)，退出自动反向并校验
+  route-record [route_name] [pcd] [--auto-dist M]
+                                      前台示教录制 Mode 3 路线 (每点自动落盘防断网，退出自动反向并校验)
+  editor [pcd_path] [port]            后台启动独立 Web 地图选点编辑器 (http://10.21.31.104:8088)
 
-  nav-dryrun [--pcd P] [--route R] [--gait flat|stair]
-                                      S1b 后台空跑导航 (仅发 /cmd_vel_dryrun，绝不控车)
-  nav-live   [--pcd P] [--route R] [--gait flat|stair]
-                                      S2-S5 后台实车闭环导航 (发 /NAV_CMD；需先停 NOS planner.service)
+  nav-dryrun [--pcd P] [--route R] [--gait stair|flat] [--port 8088] [--stair-skeleton S]
+                                      S1b 后台空跑导航 (仅发 /cmd_vel_dryrun；不传 --route 时由 Web 编辑器交互选点发车)
+  nav-live   [--pcd P] [--route R] [--gait stair|flat] [--port 8088] [--stair-skeleton S]
+                                      S2-S5 后台实车闭环导航 (默认敏捷-楼梯 0x3003；需先停 NOS planner.service)
 
 运维与观测命令:
-  stop                                优雅停止当前建图/重定位/导航/录包进程 (保留容器与 IMU 转发)
+  stop                                优雅停止当前建图/重定位/导航/编辑器/录包进程 (保留容器与 IMU 转发)
   down [--rm-container]               停止全部节点与 IMU 转发 (加 --rm-container 一并移除容器)
   status                              查看容器、活跃进程、已存地图/路线/rosbag 与日志路径
-  logs [step0|step1|reloc|imu|bag]    查看最近日志 (自动过滤 CycloneDDS 33网段刷屏)
+  logs [step0|step1|reloc|editor|imu|bag]
+                                      查看最近日志 (自动过滤 CycloneDDS 33网段刷屏)
   shell                               进入已 source 环境的容器交互终端
 
 环境变量覆盖 (可选):
@@ -211,13 +214,13 @@ fi
 stop_workloads() {
   run_in_container '
 echo "[GOS] Sending graceful SIGINT to running mapping/reloc/navigation/bag processes..."
-PIDS=$(ps -eo pid=,comm=,args= | awk '\''$2 != "bash" && $2 != "sh" && $2 != "awk" && $0 ~ /(twist_to_nav_cmd_bridge\.py|scan_planner_node|closed_loop_controller|reference_path_publisher\.py|base_link_cloud_filter_node|odom_to_tf\.py|map_pub|relocation_node|super_lio_node|ros2 bag record|ros2 launch (scan_planner|super_lio))/ {print $1}'\'')
+PIDS=$(ps -eo pid=,comm=,args= | awk '\''$2 != "bash" && $2 != "sh" && $2 != "awk" && $0 ~ /(twist_to_nav_cmd_bridge\.py|map_route_editor\.py|scan_planner_node|closed_loop_controller|reference_path_publisher\.py|base_link_cloud_filter_node|odom_to_tf\.py|map_pub|relocation_node|super_lio_node|ros2 bag record|ros2 launch (scan_planner|super_lio))/ {print $1}'\'')
 if [[ -n "${PIDS}" ]]; then
   echo "${PIDS}" | xargs -r kill -INT 2>/dev/null || true
 fi
 
 for _ in $(seq 1 30); do
-  LEFT=$(ps -eo pid=,comm=,args= | awk '\''$2 != "bash" && $2 != "sh" && $2 != "awk" && $0 ~ /(super_lio_node|relocation_node|scan_planner_node|twist_to_nav_cmd_bridge\.py|ros2 bag record)/ {print $1}'\'')
+  LEFT=$(ps -eo pid=,comm=,args= | awk '\''$2 != "bash" && $2 != "sh" && $2 != "awk" && $0 ~ /(super_lio_node|relocation_node|scan_planner_node|twist_to_nav_cmd_bridge\.py|map_route_editor\.py|ros2 bag record)/ {print $1}'\'')
   if [[ -z "${LEFT}" ]]; then
     echo "[OK] All workload processes stopped cleanly."
     exit 0
@@ -361,8 +364,24 @@ echo '[OK] Relocalization running in background. Check /lio/odom or run ./script
 }
 
 cmd_route_record() {
-  local raw_name="${1:-route_1f_2f}"
-  local pcd_arg="${2:-${DEFAULT_PCD}}"
+  local raw_name="route_1f_2f"
+  local pcd_arg="${DEFAULT_PCD}"
+  local auto_dist="0.0"
+  local positional=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --auto-dist) auto_dist="$2"; shift 2 ;;
+      --pcd)       pcd_arg="$2"; shift 2 ;;
+      *)           positional+=("$1"); shift ;;
+    esac
+  done
+  [[ ${#positional[@]} -ge 1 ]] && raw_name="${positional[0]}"
+  [[ ${#positional[@]} -ge 2 ]] && pcd_arg="${positional[1]}"
+  if [[ "${pcd_arg}" != /* ]]; then
+    pcd_arg="/ws/data/maps/${pcd_arg}"
+  fi
+
   local stem="${raw_name%.yaml}"
   local out_yaml="/ws/data/routes/${stem}.yaml"
   local rev_yaml
@@ -381,7 +400,7 @@ if ! ps -eo comm=,args= | awk '\$1 != \"bash\" && \$1 != \"sh\" && \$1 != \"awk\
 fi
 python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/route_recorder.py \
   --odom /lio/odom --body-height ${DEFAULT_BODY_HEIGHT} --frame-id world \
-  --output \"${out_yaml}\"
+  --auto-dist ${auto_dist} --output \"${out_yaml}\"
 
 if [[ -f \"${out_yaml}\" ]]; then
   echo '[GOS] Generating reversed return route: ${rev_yaml}'
@@ -399,20 +418,49 @@ fi
 "
 }
 
+cmd_editor() {
+  local pcd_arg="${1:-${DEFAULT_PCD}}"
+  local port="${2:-8088}"
+  if [[ "${pcd_arg}" != /* ]]; then
+    pcd_arg="/ws/data/maps/${pcd_arg}"
+  fi
+  ensure_container
+  run_in_container "
+ps -eo pid=,comm=,args= | awk '\$2 != \"bash\" && \$2 != \"sh\" && \$2 != \"awk\" && \$0 ~ /map_route_editor\.py/ {print \$1}' | xargs -r kill -INT 2>/dev/null || true
+sleep 1
+echo \"[GOS] Starting Web Map Route Editor on port ${port} (pcd=${pcd_arg})...\"
+nohup python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/map_route_editor.py \
+  --pcd \"${pcd_arg}\" --maps-dir /ws/data/maps --routes-dir /ws/data/routes \
+  --body-height ${DEFAULT_BODY_HEIGHT} --frame-id world --odom /lio/odom --port \"${port}\" \
+  </dev/null >/ws/data/logs/editor.log 2>&1 &
+sleep 2
+tail -n 15 /ws/data/logs/editor.log || true
+echo \"[OK] Open in browser: http://10.21.31.104:${port}\"
+"
+}
+
 cmd_nav() {
   local mode_kind="$1"
   shift
   local pcd="${DEFAULT_PCD}"
-  local route="${DEFAULT_ROUTE}"
+  local route=""
   local gait="stair"
   local body_height="${DEFAULT_BODY_HEIGHT}"
+  local editor_port="8088"
+  local no_editor=false
+  local auto_gait="true"
+  local stair_skeleton=""
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --pcd)         pcd="$2"; shift 2 ;;
-      --route)       route="$2"; shift 2 ;;
-      --gait)        gait="$2"; shift 2 ;;
-      --body-height) body_height="$2"; shift 2 ;;
+      --pcd)            pcd="$2"; shift 2 ;;
+      --route)          route="$2"; shift 2 ;;
+      --gait)           gait="$2"; shift 2 ;;
+      --body-height)    body_height="$2"; shift 2 ;;
+      --port)           editor_port="$2"; shift 2 ;;
+      --no-editor)      no_editor=true; shift ;;
+      --auto-gait)      auto_gait="$2"; shift 2 ;;
+      --stair-skeleton) stair_skeleton="$2"; shift 2 ;;
       *)
         echo "[ERROR] Unknown nav argument: $1" >&2
         exit 2
@@ -420,18 +468,36 @@ cmd_nav() {
     esac
   done
 
+  if [[ "${pcd}" != /* ]]; then
+    pcd="/ws/data/maps/${pcd}"
+  fi
+  if [[ -n "${route}" && "${route}" != /* ]]; then
+    route="/ws/data/routes/${route}"
+  fi
+  if [[ -n "${stair_skeleton}" && "${stair_skeleton}" != /* ]]; then
+    stair_skeleton="/ws/data/routes/${stair_skeleton}"
+  fi
+
   local bridge_flag="--dryrun"
   if [[ "${mode_kind}" == "live" ]]; then
     bridge_flag="--live-chassis"
     echo "========================================================================"
-    echo " [LIVE CHASSIS MODE] Will publish velocity commands to /NAV_CMD!"
+    echo " [LIVE CHASSIS MODE] Will publish /GAIT (${gait}, auto=${auto_gait}) and /NAV_CMD!"
+    echo " Conservative limits: vx 0.15~0.45 m/s | vy 0.30~0.40 m/s | vyaw 0.40~0.65 rad/s"
     echo " Verify BEFORE robot moves:"
     echo "   1. NOS (10.21.31.106) original planner.service is STOPPED."
-    echo "   2. Robot is in Navigation Mode + RL(17) + matching gait (${gait})."
+    echo "   2. Robot is in Navigation Mode + RL(17) and stationary for gait switch."
     echo "   3. Safety spotter holds remote controller & E-stop at all times."
-    echo "   4. Emergency stop anytime: remote E-stop OR ./scripts/m20_gos.sh stop"
+    echo "   4. Emergency stop anytime: Web red E-STOP / remote E-stop / ./scripts/m20_gos.sh stop"
     echo "========================================================================"
   fi
+
+  local extra_flags=()
+  [[ -n "${route}" ]] && extra_flags+=(--route "${route}")
+  [[ "${no_editor}" == "true" ]] && extra_flags+=(--no-editor)
+  [[ -n "${editor_port}" ]] && extra_flags+=(--editor-port "${editor_port}")
+  [[ -n "${auto_gait}" ]] && extra_flags+=(--auto-gait "${auto_gait}")
+  [[ -n "${stair_skeleton}" ]] && extra_flags+=(--stair-skeleton "${stair_skeleton}")
 
   ensure_container
   ensure_imu_relay
@@ -446,19 +512,22 @@ if [[ ! -f \"${pcd}\" ]]; then
   echo '[ERROR] Prior PCD map not found: ${pcd}' >&2
   exit 1
 fi
-if [[ ! -f \"${route}\" ]]; then
-  echo '[ERROR] Mode 3 route YAML not found: ${route}' >&2
-  exit 1
+if [[ -n \"${route}\" ]]; then
+  if [[ ! -f \"${route}\" ]]; then
+    echo '[ERROR] Mode 3 route YAML not found: ${route}' >&2
+    exit 1
+  fi
+  echo '[GOS] Validating preloaded route before launch...'
+  python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/validate_route.py \
+    --route \"${route}\" --pcd \"${pcd}\"
+else
+  echo '[GOS] Interactive Web Editor mode: robot will hold in WAIT_TARGET until you send a goal/path from browser.'
 fi
 
-echo '[GOS] Validating route before launch...'
-python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/validate_route.py \
-  --route \"${route}\" --pcd \"${pcd}\"
-
-echo \"[GOS] Launching Step 1 Mode 3 navigation (${mode_kind}, gait=${gait}) in background...\"
+echo \"[GOS] Launching Step 1 Mode 3 navigation (${mode_kind}, gait=${gait}, auto_gait=${auto_gait}) in background...\"
 nohup ./deploy.sh --mode real --step step1 --skip-build --no-rviz --no-imu-relay \
-  --pcd \"${pcd}\" --route \"${route}\" --body-height \"${body_height}\" \
-  --gait \"${gait}\" ${bridge_flag} --real-confirm \
+  --pcd \"${pcd}\" --body-height \"${body_height}\" \
+  --gait \"${gait}\" ${bridge_flag} ${extra_flags[*]} --real-confirm \
   </dev/null >/ws/data/logs/step1_nav.log 2>&1 &
 
 sleep 4
@@ -466,6 +535,9 @@ echo '--- Recent Step 1 log (filtered) ---'
 grep -v 'ddsi_udp_conn_write' /ws/data/logs/step1_nav.log | tail -n 25 || true
 echo '------------------------------------'
 echo '[OK] Step 1 navigation running in background (survives WiFi drop).'
+if [[ \"${no_editor}\" != \"true\" ]]; then
+  echo \"     Web Map Editor : http://10.21.31.104:${editor_port}\"
+fi
 echo '     Inspect: ./scripts/m20_gos.sh logs step1   |   Stop: ./scripts/m20_gos.sh stop'
 "
 }
@@ -480,7 +552,7 @@ cmd_status() {
   ensure_container
   run_in_container '
 echo "=== Active ROS 2 Processes ==="
-PROCS=$(ps -eo pid=,comm=,args= | awk '\''$2 != "bash" && $2 != "sh" && $2 != "awk" && $0 ~ /(m20_imu_relay\.py|super_lio_node|relocation_node|scan_planner_node|closed_loop_controller|twist_to_nav_cmd_bridge\.py|base_link_cloud_filter_node|odom_to_tf\.py|reference_path_publisher\.py|map_pub|ros2 bag record)/'\'')
+PROCS=$(ps -eo pid=,comm=,args= | awk '\''$2 != "bash" && $2 != "sh" && $2 != "awk" && $0 ~ /(m20_imu_relay\.py|super_lio_node|relocation_node|scan_planner_node|closed_loop_controller|twist_to_nav_cmd_bridge\.py|map_route_editor\.py|base_link_cloud_filter_node|odom_to_tf\.py|reference_path_publisher\.py|map_pub|ros2 bag record)/'\'')
 if [[ -n "${PROCS}" ]]; then
   echo "${PROCS}"
 else
@@ -504,10 +576,11 @@ cmd_logs() {
     step0|map)   logfile="/ws/data/logs/step0_mapping.log" ;;
     step1|nav)   logfile="/ws/data/logs/step1_nav.log" ;;
     reloc)       logfile="/ws/data/logs/reloc.log" ;;
+    editor)      logfile="/ws/data/logs/editor.log" ;;
     imu)         logfile="/ws/data/logs/imu_relay.log" ;;
     bag)         logfile="/ws/data/logs/step0_bag.log" ;;
     *)
-      echo "[ERROR] Unknown log target '${target}' (choose: step0, step1, reloc, imu, bag)" >&2
+      echo "[ERROR] Unknown log target '${target}' (choose: step0, step1, reloc, editor, imu, bag)" >&2
       exit 2
       ;;
   esac
@@ -552,6 +625,7 @@ case "${SUBCMD}" in
   map-stop)     cmd_map_stop "$@" ;;
   reloc-start)  cmd_reloc_start "$@" ;;
   route-record) cmd_route_record "$@" ;;
+  editor)       cmd_editor "$@" ;;
   nav-dryrun)   cmd_nav "dryrun" "$@" ;;
   nav-live)     cmd_nav "live" "$@" ;;
   stop)         stop_workloads ;;

@@ -89,7 +89,7 @@ install(TARGETS
   DESTINATION lib/${PROJECT_NAME})
 
 install(DIRECTORY include/ DESTINATION include)
-install(DIRECTORY launch config rviz DESTINATION share/${PROJECT_NAME} OPTIONAL)
+install(DIRECTORY launch config rviz web DESTINATION share/${PROJECT_NAME} OPTIONAL)
 install(PROGRAMS
   scripts/keypoint_recorder.py
   scripts/reference_path_publisher.py
@@ -103,6 +103,9 @@ install(PROGRAMS
   scripts/twist_to_nav_cmd_bridge.py
   scripts/m20_sensor_check.py
   scripts/m20_imu_relay.py
+  scripts/stairwell_planner.py
+  scripts/map_route_editor.py
+  scripts/sim_mode3_route.py
   DESTINATION lib/${PROJECT_NAME} OPTIONAL)
 
 # ------------------------------------------------------------------------------

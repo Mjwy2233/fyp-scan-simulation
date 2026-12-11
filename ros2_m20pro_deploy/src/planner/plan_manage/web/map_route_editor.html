@@ -1,0 +1,1760 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>山猫 M20 Pro · 多楼层 Mode 3 智能选点编辑器</title>
+<style>
+  :root {
+    --bg: #0c1118;
+    --panel: #141b26;
+    --panel-2: #1b2433;
+    --panel-3: #101621;
+    --border: #273449;
+    --text: #e6edf7;
+    --muted: #8ea1b8;
+    --accent: #3b82f6;
+    --cyan: #22d3ee;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --purple: #a855f7;
+    --pink: #ec4899;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", Roboto, sans-serif;
+    font-size: 13px;
+  }
+  .app { display: grid; grid-template-rows: 52px 1fr; height: 100vh; }
+
+  /* 顶部栏 */
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 0 14px;
+    background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14px; white-space: nowrap; }
+  .badge {
+    padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    border: 1px solid transparent; white-space: nowrap;
+  }
+  .badge-online { background: rgba(16,185,129,.18); color: #34d399; border-color: rgba(16,185,129,.45); }
+  .badge-offline { background: rgba(245,158,11,.18); color: #fbbf24; border-color: rgba(245,158,11,.45); }
+  .badge-flat { background: rgba(59,130,246,.18); color: #60a5fa; border-color: rgba(59,130,246,.45); }
+  .badge-stair { background: rgba(168,85,247,.25); color: #d8b4fe; border-color: rgba(168,85,247,.6); }
+  .badge-err { background: rgba(239,68,68,.22); color: #f87171; border-color: rgba(239,68,68,.55); }
+
+  .telemetry {
+    display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted);
+    overflow: hidden; white-space: nowrap;
+  }
+  .telemetry code { color: var(--text); font-family: Consolas, monospace; }
+
+  /* 主体两栏 */
+  .main { display: grid; grid-template-columns: 1fr 400px; min-height: 0; }
+  .left-col { display: grid; grid-template-rows: 1fr 148px; min-height: 0; position: relative; }
+  .canvas-wrap { position: relative; overflow: hidden; background: #090d13; user-select: none; }
+  #mapCanvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
+
+  /* 顶部地图悬浮条 */
+  .map-topbar {
+    position: absolute; top: 10px; left: 10px; right: 10px;
+    display: flex; flex-wrap: wrap; gap: 7px; align-items: center;
+    pointer-events: none;
+  }
+  .pill-bar {
+    pointer-events: auto;
+    display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+    background: rgba(20, 27, 38, 0.93);
+    border: 1px solid var(--border);
+    border-radius: 9px; padding: 5px 8px;
+    backdrop-filter: blur(5px);
+  }
+  .bar-label { color: var(--muted); font-size: 11.5px; font-weight: 600; margin-right: 2px; }
+  .story-chip {
+    background: rgba(168, 85, 247, 0.16); color: #d8b4fe;
+    border: 1px solid rgba(168, 85, 247, 0.4);
+    border-radius: 6px; padding: 2px 7px; font-size: 11px; font-family: Consolas, monospace;
+  }
+
+  .map-hud {
+    position: absolute; left: 10px; bottom: 10px;
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    background: rgba(12, 17, 24, 0.90); border: 1px solid var(--border);
+    border-radius: 8px; padding: 5px 10px;
+    font-family: Consolas, monospace; font-size: 11.5px;
+  }
+  .legend {
+    position: absolute; right: 10px; bottom: 10px;
+    display: flex; gap: 9px; align-items: center; flex-wrap: wrap;
+    background: rgba(12, 17, 24, 0.88); border: 1px solid var(--border);
+    border-radius: 8px; padding: 5px 9px; font-size: 11px; color: var(--muted);
+  }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
+  .box-swatch {
+    display: inline-block; width: 10px; height: 8px; margin-right: 4px;
+    border: 1.5px dashed #a855f7; background: rgba(168,85,247,0.18); vertical-align: middle;
+  }
+
+  /* 底部高程剖面图 */
+  .profile-wrap {
+    background: var(--panel-3); border-top: 1px solid var(--border);
+    display: grid; grid-template-rows: 24px 1fr; padding: 4px 10px 6px 10px;
+  }
+  .profile-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11.5px; color: var(--muted);
+  }
+  .profile-hdr b { color: var(--text); }
+  #profileCanvas { display: block; width: 100%; height: 100%; }
+
+  /* 右侧 4 步引导侧边栏 */
+  .sidebar {
+    background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0;
+    overflow-y: auto; padding: 10px 11px; gap: 9px;
+  }
+  .card {
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 9px; padding: 9px 10px;
+  }
+  .card-title {
+    display: flex; align-items: center; justify-content: space-between;
+    font-weight: 700; font-size: 12.5px; margin-bottom: 7px; color: #e2ecfa;
+  }
+  .step-num {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 19px; height: 19px; border-radius: 50%;
+    background: var(--accent); color: #fff; font-size: 11px; font-weight: 800; margin-right: 6px;
+  }
+  .row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; flex-wrap: wrap; }
+  .row:last-child { margin-bottom: 0; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 6px; }
+  .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; margin-bottom: 6px; }
+  .field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .field label { font-size: 10.5px; color: var(--muted); }
+  label { color: var(--muted); font-size: 12px; white-space: nowrap; }
+
+  input[type="number"], input[type="text"], select {
+    background: var(--panel-3); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 4px 6px; font-size: 12px; font-family: Consolas, monospace;
+    min-width: 0; width: 100%;
+  }
+  select.compact { width: auto; max-width: 205px; }
+
+  button {
+    background: #243146; color: var(--text);
+    border: 1px solid #354764; border-radius: 6px;
+    padding: 5px 9px; font-size: 12px; cursor: pointer;
+    transition: background .12s, border-color .12s; white-space: nowrap;
+  }
+  button:hover:not(:disabled) { background: #30415c; border-color: #4d6488; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.active { background: var(--accent); border-color: #60a5fa; color: #fff; font-weight: 700; }
+  button.active-purple { background: #7e22ce; border-color: #c084fc; color: #fff; font-weight: 700; }
+  button.active-pink { background: #be185d; border-color: #f472b6; color: #fff; font-weight: 700; }
+  button.btn-primary { background: #1d4ed8; border-color: #3b82f6; color: #fff; font-weight: 700; }
+  button.btn-primary:hover:not(:disabled) { background: #2563eb; }
+  button.btn-purple { background: #7e22ce; border-color: #a855f7; color: #fff; font-weight: 700; width: 100%; padding: 7px 10px; }
+  button.btn-purple:hover:not(:disabled) { background: #9333ea; }
+  button.btn-go { background: #059669; border-color: #10b981; color: #fff; font-weight: 700; width: 100%; padding: 8px 12px; font-size: 13px; }
+  button.btn-go:hover:not(:disabled) { background: #10b981; }
+  button.btn-estop { background: #b91c1c; border-color: #ef4444; color: #fff; font-weight: 800; padding: 6px 13px; }
+  button.btn-estop:hover:not(:disabled) { background: #dc2626; }
+  button.btn-sm { padding: 3px 7px; font-size: 11px; }
+
+  .info-box {
+    background: var(--panel-3); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 8px; font-size: 11.5px; line-height: 1.5;
+  }
+  .portal-pill {
+    display: flex; align-items: center; justify-content: space-between;
+    background: var(--panel-3); border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 8px; margin-bottom: 5px; font-size: 11.5px;
+  }
+  .portal-pill code { color: #f472b6; font-family: Consolas, monospace; font-weight: 700; }
+  .portal-pill.unset code { color: var(--muted); font-weight: 400; }
+
+  .metrics-grid {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin-top: 6px;
+  }
+  .metric-cell {
+    background: var(--panel-3); border: 1px solid var(--border); border-radius: 6px;
+    padding: 4px 6px; text-align: center;
+  }
+  .metric-cell .k { font-size: 10px; color: var(--muted); }
+  .metric-cell .v { font-size: 12px; font-family: Consolas, monospace; font-weight: 700; color: var(--cyan); }
+
+  details { margin-top: 5px; }
+  details summary {
+    cursor: pointer; color: var(--muted); font-size: 11.5px; user-select: none;
+    padding: 2px 0;
+  }
+  details summary:hover { color: var(--text); }
+
+  .wp-table-wrap {
+    max-height: 170px; overflow-y: auto; margin-top: 5px;
+    border: 1px solid var(--border); border-radius: 6px; background: var(--panel-3);
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 11px; font-family: Consolas, monospace; }
+  th, td { padding: 3px 5px; border-bottom: 1px solid #1e293b; text-align: right; }
+  th { position: sticky; top: 0; background: #182130; color: var(--muted); text-align: center; }
+  td.idx { text-align: center; color: var(--amber); font-weight: 700; }
+
+  .val-pass { color: #34d399; font-weight: 700; }
+  .val-fail { color: #f87171; font-weight: 700; }
+  .val-warn { color: #fbbf24; }
+
+  .toast {
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+    background: #1e293b; border: 1px solid #475569; color: #f8fafc;
+    padding: 8px 15px; border-radius: 8px; font-size: 12.5px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.5); opacity: 0; pointer-events: none;
+    transition: opacity .18s; z-index: 999; max-width: 82vw;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- 顶部栏 -->
+  <header class="topbar">
+    <div class="brand">
+      <span>山猫 M20 Pro · 多楼层 Mode 3 选点器</span>
+      <span id="modeBadge" class="badge badge-offline">加载中...</span>
+      <span id="zoneLiveBadge" class="badge badge-flat">平层巡航</span>
+      <select id="mapSelect" class="compact" title="切换先验 PCD 地图"></select>
+    </div>
+    <div class="telemetry">
+      <span>位姿: <code id="poseText">--</code></span>
+      <span>|</span>
+      <span>步态: <code id="gaitText">0x3003 (默认)</code></span>
+      <span>|</span>
+      <span>限速: <code id="limitText">0.45/0.40/0.65</code></span>
+    </div>
+    <div style="display:flex;gap:6px;align-items:center;">
+      <button id="btnEstop" class="btn-estop" onclick="setEstop(true)">⛔ 急停</button>
+      <button id="btnClearEstop" class="btn-sm" onclick="setEstop(false)" style="display:none;">解除</button>
+    </div>
+  </header>
+
+  <div class="main">
+    <!-- 左侧：俯视点云图 + 底部高程剖面 -->
+    <div class="left-col">
+      <div class="canvas-wrap" id="canvasWrap">
+        <canvas id="mapCanvas"></canvas>
+
+        <!-- 简洁两段式工具栏 -->
+        <div class="map-topbar">
+          <div class="pill-bar" id="floorTabBar">
+            <span class="bar-label">楼层:</span>
+          </div>
+          <div class="pill-bar">
+            <button id="toolFloorPath" onclick="setTool('floor_path')" title="在当前平层依次点击选点（如 1F 路径 + 3F 路径），再点“一键联通”自动拼接楼梯间 3D 路径">✏️ 选平层路径</button>
+            <button id="toolGoal" class="active" onclick="setTool('goal')" title="单点模式：点击目标点 (x,y)，自动规划平层 A* + 楼梯间 3D 路径">🎯 单点目标</button>
+            <button id="toolPortal" onclick="setTool('portal')" title="在当前平层点击标定楼梯口点 (stair1 / stair2)">🚪 标楼梯口</button>
+            <button id="toolBox" onclick="setTool('box')" title="按住左键在地图上拖框，框定楼梯间坐标范围">📐 框定楼梯间</button>
+            <button id="toolPose" onclick="setTool('pose')" title="离线: 设定起点 point1；在线: 下发 3D /initialpose 重定位">🧭 设起点/重定位</button>
+            <button onclick="resetView()" title="视图居中适配">🔄 适配</button>
+          </div>
+        </div>
+
+        <div class="map-hud">
+          <span id="toolHint" style="color:var(--cyan);">点击地图选目标 (x, y)</span>
+          <span>|</span>
+          <span>光标: <b id="cursorXY">X=--, Y=--</b></span>
+          <span>地面: <b id="cursorZ">Z=--</b></span>
+          <span>离墙: <b id="cursorClr">--</b></span>
+        </div>
+
+        <div class="legend">
+          <span><i class="dot" style="background:#475569;"></i>地面</span>
+          <span><i class="dot" style="background:#22d3ee;"></i>墙/障碍</span>
+          <span><i class="box-swatch"></i>楼梯间范围</span>
+          <span><i class="dot" style="background:#ec4899;"></i>楼梯口 stair</span>
+          <span><i class="dot" style="background:#a855f7;"></i>楼梯 3D 自动路径</span>
+          <span><i class="dot" style="background:#f59e0b;"></i>Mode 3 全路径</span>
+          <span><i class="dot" style="background:#10b981;"></i>起点/狗</span>
+        </div>
+      </div>
+
+      <!-- 底部 3D 高程剖面图（地面 z_ground + 质心 z_com = z_ground + 0.50 m） -->
+      <div class="profile-wrap">
+        <div class="profile-hdr">
+          <span><b>路径高程剖面 (S → Z)</b> · <span style="color:#f59e0b;">实线 = Mode 3 地面踏面 Z</span> · <span style="color:#a855f7;">虚线 = 狗质心参考轨迹 (离地 +0.50 m)</span></span>
+          <span id="profileStats">尚未生成路径</span>
+        </div>
+        <canvas id="profileCanvas"></canvas>
+      </div>
+    </div>
+
+    <!-- 右侧 4 步极简工作流 -->
+    <aside class="sidebar">
+      <!-- 步骤 1：楼层识别与层高测量 -->
+      <div class="card">
+        <div class="card-title">
+          <span><i class="step-num">1</i>楼层切分与层高测量</span>
+          <button class="btn-sm" onclick="autoRedetectFloors()">自动重测</button>
+        </div>
+        <div id="floorSummaryBox" class="info-box">正在识别楼层...</div>
+        <details>
+          <summary>微调/增删楼层高程</summary>
+          <div id="floorEditList" style="margin-top:6px;"></div>
+          <div class="row" style="margin-top:6px;">
+            <button class="btn-sm" onclick="addFloorRow()">+ 添加楼层</button>
+            <button class="btn-sm btn-primary" onclick="applyFloorEdits()">应用楼层切分</button>
+          </div>
+        </details>
+      </div>
+
+      <!-- 步骤 2：框定楼梯间 + 标 stair1/stair2 + 3D 体素自动寻路 -->
+      <div class="card">
+        <div class="card-title">
+          <span><i class="step-num">2</i>楼梯间框定与自动寻路</span>
+          <select id="zoneSelect" class="compact" style="max-width:145px;" onchange="onZoneChanged()"></select>
+        </div>
+        <div id="noZoneNotice" class="info-box" style="display:none;color:var(--muted);">
+          当前地图仅检测到 1 层平层，无需跨层楼梯间；可直接执行步骤 3 单层选点。
+        </div>
+        <div id="zonePanelBody">
+          <!-- 两端平层楼梯口点 -->
+          <div id="portalLowerPill" class="portal-pill unset">
+            <span><b id="portalLowerLabel">1F 楼梯口 (stair1)</b>: <code id="portalLowerCoord">未标定</code></span>
+            <button class="btn-sm" onclick="startMarkPortal('lower')">去标定</button>
+          </div>
+          <div id="portalUpperPill" class="portal-pill unset">
+            <span><b id="portalUpperLabel">2F 楼梯口 (stair2)</b>: <code id="portalUpperCoord">未标定</code></span>
+            <button class="btn-sm" onclick="startMarkPortal('upper')">去标定</button>
+          </div>
+
+          <!-- 楼梯间坐标范围框（支持画布拖框或数值微调） -->
+          <div class="grid-2" style="margin-top:6px;">
+            <div class="field"><label>X 最小 (m)</label><input id="zXmin" type="number" step="0.1" /></div>
+            <div class="field"><label>X 最大 (m)</label><input id="zXmax" type="number" step="0.1" /></div>
+            <div class="field"><label>Y 最小 (m)</label><input id="zYmin" type="number" step="0.1" /></div>
+            <div class="field"><label>Y 最大 (m)</label><input id="zYmax" type="number" step="0.1" /></div>
+            <div class="field"><label>Z 最小 (m)</label><input id="zZmin" type="number" step="0.1" /></div>
+            <div class="field"><label>Z 最大 (m)</label><input id="zZmax" type="number" step="0.1" /></div>
+          </div>
+
+          <div class="row" style="margin-bottom:6px;">
+            <button class="btn-sm" onclick="setTool('box')" style="flex:1;">📐 在图上拖框</button>
+            <button class="btn-sm btn-primary" onclick="saveCurrentZone()" style="flex:1;">保存范围框</button>
+          </div>
+
+          <button class="btn-purple" onclick="generateStairwellPath()">⚡ 体素化 + 膨胀层 · 自动生成楼梯路径</button>
+
+          <div id="stairMetricsWrap" style="display:none;">
+            <div class="metrics-grid">
+              <div class="metric-cell"><div class="k">寻路耗时</div><div class="v" id="smTime">--</div></div>
+              <div class="metric-cell"><div class="k">净空 min/均</div><div class="v" id="smClr">--</div></div>
+              <div class="metric-cell"><div class="k">最大坡度</div><div class="v" id="smSlope">--</div></div>
+            </div>
+          </div>
+
+          <details>
+            <summary>M20 碰撞体积膨胀层参数 (体素 0.15m · 硬 0.30m · 软 0.58m)</summary>
+            <div class="info-box" id="inflationRationale" style="margin-top:5px;font-size:11px;color:var(--muted);"></div>
+            <div class="grid-2" style="margin-top:6px;">
+              <div class="field"><label>质心参考高 ref_height (m)</label><input id="zRefH" type="number" step="0.05" value="0.50" /></div>
+              <div class="field"><label>3D 体素分辨率 (m)</label><input id="zVox" type="number" step="0.01" value="0.15" /></div>
+              <div class="field"><label>硬膨胀 r_hard (m)</label><input id="zHard" type="number" step="0.02" value="0.30" /></div>
+              <div class="field"><label>软膨胀 r_soft (m)</label><input id="zSoft" type="number" step="0.02" value="0.58" /></div>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <!-- 步骤 3：平层选路径 / 目标点 -> 自动生成完整跨层 Mode 3 路径 -->
+      <div class="card">
+        <div class="card-title">
+          <span><i class="step-num">3</i>选平层路径并联通 Mode 3</span>
+          <button class="btn-sm" onclick="clearRoute()">全部清空</button>
+        </div>
+        <div id="floorPathSummary" class="info-box" style="margin-bottom:6px;">
+          切到 <b>1F</b> 点击选点，再切到 <b>3F</b> 点击选点，然后点击下方“一键联通”。
+        </div>
+        <button class="btn-primary" style="width:100%;padding:7px 10px;margin-bottom:6px;" onclick="connectFloorPaths()">🔗 一键联通各楼层路径 (含自动楼梯 3D A*)</button>
+        <div class="row" style="margin-bottom:6px;">
+          <label style="display:flex;align-items:center;gap:5px;cursor:pointer;font-size:11.5px;">
+            <input id="chkDoorwayFallback" type="checkbox" checked />
+            兼容旧图防火门穿透回退（防半关门阻隔 2D A*）
+          </label>
+        </div>
+        <details>
+          <summary>或使用单点模式（起点 → 单目标） / 手输坐标</summary>
+          <div class="info-box" style="margin:6px 0;">
+            <div>起点 (point1): <code id="startText" style="color:#34d399;">未设（点“设起点”或自动用实时位姿）</code></div>
+            <div>目标 (point2): <code id="goalText" style="color:#fbbf24;">切到目标楼层后直接点击地图</code></div>
+          </div>
+          <div class="row">
+            <label>手输目标:</label>
+            <input id="manualGoalX" type="number" step="0.1" placeholder="X (m)" style="width:78px;" />
+            <input id="manualGoalY" type="number" step="0.1" placeholder="Y (m)" style="width:78px;" />
+            <button class="btn-sm btn-primary" onclick="planManualGoal()">规划路径</button>
+          </div>
+        </details>
+        <div id="validationBox" class="info-box" style="margin-top:6px;color:var(--muted);">
+          尚未生成路径。在各楼层点选路径后点击“一键联通”，即可自动拼接平层 2D A* 与楼梯间 3D 路径。
+        </div>
+        <details>
+          <summary id="wpTableSummary">查看/微调航点列表 (0 点)</summary>
+          <div class="wp-table-wrap">
+            <table>
+              <thead><tr><th>#</th><th>X</th><th>Y</th><th>地面 Z</th><th>质心 Z</th><th></th></tr></thead>
+              <tbody id="wpTbody"></tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+
+      <!-- 步骤 4：Mode 3 一键执行与 YAML 导出 -->
+      <div class="card">
+        <div class="card-title">
+          <span><i class="step-num">4</i>Mode 3 执行与路线导出</span>
+        </div>
+        <button id="btnPublish" class="btn-go" onclick="publishPath()">🚀 下发至 Mode 3 执行 (/initial_path + 同步楼梯区)</button>
+        <div class="row" style="margin-top:7px;">
+          <input id="routeFilename" type="text" value="route_1f_2f.yaml" style="flex:1;" />
+          <button class="btn-sm btn-primary" onclick="saveRouteYaml(false)">💾 保存 YAML</button>
+          <button class="btn-sm" onclick="saveRouteYaml(true)" title="同时生成反向 (如 2F→1F) YAML">⇄ 双保存</button>
+        </div>
+        <div class="row" style="margin-top:5px;">
+          <select id="routeSelect" style="flex:1;"></select>
+          <button class="btn-sm" onclick="loadRouteYaml()">📂 载入</button>
+          <button class="btn-sm" onclick="reverseCurrentRoute()">⇄ 反向</button>
+        </div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+// ==============================================================================
+// 全局状态
+// ==============================================================================
+const state = {
+  online: false,
+  bodyHeight: 0.45,
+  refHeight: 0.50,
+  floors: [],
+  storyHeights: [],
+  stairwellZones: [],
+  layers: [],
+  inflationDesign: null,
+  activeLayerId: null,
+  activeZoneId: null,
+  markingPortalSide: "lower", // "lower" | "upper"
+  slice: { ground_xy: [], obs_xy: [], bounds: { x_min: -5, x_max: 5, y_min: -5, y_max: 5 } },
+  tool: "floor_path", // "floor_path" | "goal" | "portal" | "box" | "pose"
+  floorPaths: {},     // { floor_id: [[x, y, z_ground], ...] }
+  floorPathOrder: [], // ["floor_1", "floor_3", ...] 按用户首次选点先后排序
+  virtualStart: null, // [x, y, z_ground]
+  lastGoal: null,     // [x, y, z_ground]
+  waypoints: [],      // [[x, y, z_ground], ...]
+  comWaypoints: [],   // [[x, y, z_com], ...]
+  validation: null,
+  live: {},
+  // 画布视图变换
+  view: { cx: 0, cy: 0, scale: 40 },
+  panning: false,
+  panStart: null,
+  boxDrawing: false,
+  boxStartWorld: null,
+  boxPreviewWorld: null,
+  hoverWorld: null,
+};
+
+const mapCanvas = document.getElementById("mapCanvas");
+const mapCtx = mapCanvas.getContext("2d");
+const profileCanvas = document.getElementById("profileCanvas");
+const profileCtx = profileCanvas.getContext("2d");
+
+let toastTimer = null;
+function showToast(msg, isErr = false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.borderColor = isErr ? "#ef4444" : "#3b82f6";
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 3200);
+}
+
+async function apiGet(url) {
+  const res = await fetch(url);
+  return await res.json();
+}
+async function apiPost(url, body) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  return await res.json();
+}
+
+// ==============================================================================
+// 坐标变换
+// ==============================================================================
+function worldToScreen(wx, wy) {
+  const w = mapCanvas.clientWidth, h = mapCanvas.clientHeight;
+  return [
+    w * 0.5 + (wx - state.view.cx) * state.view.scale,
+    h * 0.5 - (wy - state.view.cy) * state.view.scale,
+  ];
+}
+function screenToWorld(sx, sy) {
+  const w = mapCanvas.clientWidth, h = mapCanvas.clientHeight;
+  return [
+    state.view.cx + (sx - w * 0.5) / state.view.scale,
+    state.view.cy - (sy - h * 0.5) / state.view.scale,
+  ];
+}
+function resetView() {
+  // 优先按活跃切片点云（或楼梯间范围）居中，防止极远室外杂点把视图缩得极小
+  const gxy = state.slice.ground_xy || [];
+  const oxy = state.slice.obs_xy || [];
+  const xs = [], ys = [];
+  for (let i = 0; i < gxy.length; i += 2) { xs.push(gxy[i]); ys.push(gxy[i + 1]); }
+  for (let i = 0; i < oxy.length; i += 2) { xs.push(oxy[i]); ys.push(oxy[i + 1]); }
+  let xMin, xMax, yMin, yMax;
+  if (xs.length >= 20) {
+    xs.sort((a, b) => a - b); ys.sort((a, b) => a - b);
+    xMin = xs[Math.floor(xs.length * 0.02)]; xMax = xs[Math.floor(xs.length * 0.98)];
+    yMin = ys[Math.floor(ys.length * 0.02)]; yMax = ys[Math.floor(ys.length * 0.98)];
+  } else {
+    const b = state.slice.bounds || { x_min: -5, x_max: 5, y_min: -5, y_max: 5 };
+    xMin = b.x_min; xMax = b.x_max; yMin = b.y_min; yMax = b.y_max;
+  }
+  const dx = Math.max(2.0, xMax - xMin);
+  const dy = Math.max(2.0, yMax - yMin);
+  const w = mapCanvas.clientWidth || 800;
+  const h = mapCanvas.clientHeight || 600;
+  state.view.cx = 0.5 * (xMin + xMax);
+  state.view.cy = 0.5 * (yMin + yMax);
+  state.view.scale = Math.max(8, Math.min(200, 0.80 * Math.min(w / dx, h / dy)));
+  drawMap();
+}
+
+function getActiveLayer() {
+  return state.layers.find(l => l.id === state.activeLayerId) || state.layers[0] || {
+    id: "floor_1", name: "1F", z_min: -0.8, z_max: 1.2, z_floor: -0.45, kind: "floor"
+  };
+}
+function getActiveZone() {
+  return state.stairwellZones.find(z => z.id === state.activeZoneId) || state.stairwellZones[0] || null;
+}
+
+// ==============================================================================
+// 工具模式切换
+// ==============================================================================
+function setTool(tool) {
+  state.tool = tool;
+  document.getElementById("toolFloorPath").className = tool === "floor_path" ? "active" : "";
+  document.getElementById("toolGoal").className = tool === "goal" ? "active" : "";
+  document.getElementById("toolPortal").className = tool === "portal" ? "active-pink" : "";
+  document.getElementById("toolBox").className = tool === "box" ? "active-purple" : "";
+  document.getElementById("toolPose").className = tool === "pose" ? "active" : "";
+
+  const hint = document.getElementById("toolHint");
+  if (tool === "floor_path") {
+    const lyr = getActiveLayer();
+    const flName = lyr.kind === "floor" ? `${lyr.floor_index}F` : lyr.name;
+    hint.textContent = `在 [${flName}] 点击添加平层路径点，各层选好后点击右侧“一键联通”`;
+  } else if (tool === "goal") {
+    hint.textContent = "点击地图任意平层位置选单目标 (x, y) 自动规划";
+  } else if (tool === "portal") {
+    const z = getActiveZone();
+    const sideText = state.markingPortalSide === "lower" ? "下层楼梯口 (stair1)" : "上层楼梯口 (stair2)";
+    hint.textContent = z ? `点击平层地图标定 [${z.name}] 的 ${sideText}` : "请先配置多楼层楼梯间";
+  } else if (tool === "box") {
+    hint.textContent = "按住鼠标左键在地图上拖拽框定楼梯间范围 [X, Y]";
+  } else if (tool === "pose") {
+    hint.textContent = state.online
+      ? "点击地图下发 3D /initialpose 重定位初值"
+      : "点击地图设定离线模拟起点 (point1)";
+  }
+  mapCanvas.style.cursor = tool === "box" ? "cell" : "crosshair";
+}
+
+function startMarkPortal(side) {
+  const z = getActiveZone();
+  if (!z) return;
+  state.markingPortalSide = side;
+  const targetFloorId = side === "lower" ? z.from_floor : z.to_floor;
+  if (targetFloorId && state.activeLayerId !== targetFloorId) {
+    selectLayer(targetFloorId);
+  }
+  setTool("portal");
+  showToast(`已切换至 ${targetFloorId.replace("floor_", "")}F 切片，请在图上点击楼梯口位置`);
+}
+
+// ==============================================================================
+// 楼层切分与层高显示/编辑
+// ==============================================================================
+function renderFloorUI() {
+  // 1) 顶部画布楼层切换 Pill
+  const bar = document.getElementById("floorTabBar");
+  bar.innerHTML = '<span class="bar-label">楼层切片:</span>';
+  const showLayers = state.layers.filter(l => l.kind === "floor" || l.kind === "all");
+  showLayers.forEach(l => {
+    const btn = document.createElement("button");
+    btn.className = "btn-sm" + (l.id === state.activeLayerId ? " active" : "");
+    btn.textContent = l.kind === "floor" ? `${l.floor_index}F (${l.z_floor >= 0 ? "+" : ""}${l.z_floor.toFixed(2)}m)` : "全图";
+    btn.onclick = () => selectLayer(l.id);
+    bar.appendChild(btn);
+  });
+  // 显示层高芯片
+  state.storyHeights.forEach(st => {
+    const span = document.createElement("span");
+    span.className = "story-chip";
+    span.textContent = `${st.label}: ΔH=${st.delta_h_m.toFixed(2)}m`;
+    bar.appendChild(span);
+  });
+
+  // 2) 右侧卡片 1 汇总
+  const box = document.getElementById("floorSummaryBox");
+  if (!state.floors.length) {
+    box.innerHTML = '<span style="color:var(--muted);">未检测到楼层（请加载先验 .pcd 地图）</span>';
+  } else {
+    const floorRows = state.floors.map(f =>
+      `<div><b>${f.floor_index}F 平台</b>: 地面 <code>z = ${f.z_floor >= 0 ? "+" : ""}${f.z_floor.toFixed(2)} m</code>` +
+      (f.walk_m2 ? ` <span style="color:var(--muted);">(可通行 ≈ ${f.walk_m2} m²)</span>` : "") + `</div>`
+    ).join("");
+    const storyRows = state.storyHeights.length
+      ? state.storyHeights.map(s =>
+          `<div style="color:#d8b4fe;">↕ <b>${s.label} 层高 ΔH = ${s.delta_h_m.toFixed(2)} m</b>` +
+          (s.landings_z && s.landings_z.length ? ` <span style="color:var(--muted);">(折返平台 z=${s.landings_z.map(v => v.toFixed(2)).join(",")}m)</span>` : "") +
+          `</div>`
+        ).join("")
+      : '<div style="color:var(--muted);">单层地图（无跨层楼梯）</div>';
+    box.innerHTML = floorRows + storyRows;
+  }
+
+  // 3) 可展开楼层编辑器
+  const editList = document.getElementById("floorEditList");
+  editList.innerHTML = "";
+  state.floors.forEach((f, idx) => {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.innerHTML = `
+      <span style="width:32px;font-weight:700;">${idx + 1}F</span>
+      <label>z=</label>
+      <input type="number" step="0.05" value="${f.z_floor.toFixed(2)}" data-fidx="${idx}" style="width:76px;" />
+      <span style="color:var(--muted);font-size:11px;">m</span>
+      <button class="btn-sm" onclick="removeFloorRow(${idx})" ${state.floors.length <= 1 ? "disabled" : ""}>删</button>
+    `;
+    editList.appendChild(row);
+  });
+}
+
+function addFloorRow() {
+  const lastZ = state.floors.length ? state.floors[state.floors.length - 1].z_floor : -0.45;
+  state.floors.push({
+    id: `floor_${state.floors.length + 1}`,
+    floor_index: state.floors.length + 1,
+    z_floor: Number((lastZ + 3.5).toFixed(2)),
+  });
+  renderFloorUI();
+}
+function removeFloorRow(idx) {
+  if (state.floors.length <= 1) return;
+  state.floors.splice(idx, 1);
+  renderFloorUI();
+}
+async function applyFloorEdits() {
+  const inputs = document.querySelectorAll("#floorEditList input[data-fidx]");
+  const payload = Array.from(inputs).map(inp => ({ z_floor: parseFloat(inp.value) }));
+  const res = await apiPost("/api/update_floors", { floors: payload });
+  if (!res.ok) return showToast(res.error || "更新楼层失败", true);
+  state.floors = res.floors;
+  state.storyHeights = res.story_heights;
+  state.stairwellZones = res.stairwell_zones;
+  state.layers = res.layers;
+  if (!state.layers.find(l => l.id === state.activeLayerId)) {
+    state.activeLayerId = state.floors[0] ? state.floors[0].id : "all";
+  }
+  renderFloorUI();
+  renderZoneUI();
+  await loadMapSlice();
+  showToast(`已更新为 ${state.floors.length} 层并重新计算层高`);
+}
+async function autoRedetectFloors() {
+  const res = await apiPost("/api/update_floors", { auto_detect: true });
+  if (!res.ok) return showToast(res.error || "重测失败", true);
+  state.floors = res.floors;
+  state.storyHeights = res.story_heights;
+  state.stairwellZones = res.stairwell_zones;
+  state.layers = res.layers;
+  state.activeLayerId = state.floors[0] ? state.floors[0].id : "all";
+  state.activeZoneId = state.stairwellZones[0] ? state.stairwellZones[0].id : null;
+  renderFloorUI();
+  renderZoneUI();
+  await loadMapSlice();
+  showToast(`自动识别 ${state.floors.length} 层平层与 ${state.stairwellZones.length} 个楼梯间`);
+}
+
+// ==============================================================================
+// 楼梯间范围框与 3D 体素自动寻路 UI
+// ==============================================================================
+function renderZoneUI() {
+  const sel = document.getElementById("zoneSelect");
+  const noNotice = document.getElementById("noZoneNotice");
+  const body = document.getElementById("zonePanelBody");
+  sel.innerHTML = "";
+
+  if (!state.stairwellZones.length) {
+    sel.style.display = "none";
+    noNotice.style.display = "block";
+    body.style.display = "none";
+    return;
+  }
+  sel.style.display = "inline-block";
+  noNotice.style.display = "none";
+  body.style.display = "block";
+
+  state.stairwellZones.forEach(z => {
+    const opt = document.createElement("option");
+    opt.value = z.id;
+    opt.textContent = z.name || z.id;
+    sel.appendChild(opt);
+  });
+  if (!state.stairwellZones.find(z => z.id === state.activeZoneId)) {
+    state.activeZoneId = state.stairwellZones[0].id;
+  }
+  sel.value = state.activeZoneId;
+
+  const z = getActiveZone();
+  if (!z) return;
+  const loNum = (z.from_floor || "floor_1").replace("floor_", "");
+  const hiNum = (z.to_floor || "floor_2").replace("floor_", "");
+  document.getElementById("portalLowerLabel").textContent = `${loNum}F 楼梯口 (stair${loNum})`;
+  document.getElementById("portalUpperLabel").textContent = `${hiNum}F 楼梯口 (stair${hiNum})`;
+
+  const pLo = document.getElementById("portalLowerPill");
+  const pHi = document.getElementById("portalUpperPill");
+  if (z.entry_lower) {
+    pLo.classList.remove("unset");
+    document.getElementById("portalLowerCoord").textContent =
+      `(${z.entry_lower[0].toFixed(2)}, ${z.entry_lower[1].toFixed(2)}, ${z.entry_lower[2].toFixed(2)})`;
+  } else {
+    pLo.classList.add("unset");
+    document.getElementById("portalLowerCoord").textContent = "未标定";
+  }
+  if (z.entry_upper) {
+    pHi.classList.remove("unset");
+    document.getElementById("portalUpperCoord").textContent =
+      `(${z.entry_upper[0].toFixed(2)}, ${z.entry_upper[1].toFixed(2)}, ${z.entry_upper[2].toFixed(2)})`;
+  } else {
+    pHi.classList.add("unset");
+    document.getElementById("portalUpperCoord").textContent = "未标定";
+  }
+
+  document.getElementById("zXmin").value = z.x_min;
+  document.getElementById("zXmax").value = z.x_max;
+  document.getElementById("zYmin").value = z.y_min;
+  document.getElementById("zYmax").value = z.y_max;
+  document.getElementById("zZmin").value = z.z_min;
+  document.getElementById("zZmax").value = z.z_max;
+  document.getElementById("zRefH").value = z.ref_height_m ?? 0.50;
+  document.getElementById("zVox").value = z.voxel_size_m ?? 0.15;
+  document.getElementById("zHard").value = z.inflate_hard_m ?? 0.30;
+  document.getElementById("zSoft").value = z.inflate_soft_m ?? 0.58;
+
+  if (state.inflationDesign && state.inflationDesign.rationale) {
+    document.getElementById("inflationRationale").textContent = state.inflationDesign.rationale;
+  }
+
+  const mWrap = document.getElementById("stairMetricsWrap");
+  if (z.auto_metrics) {
+    mWrap.style.display = "block";
+    document.getElementById("smTime").textContent = `${z.auto_metrics.runtime_ms} ms`;
+    const cMin = z.auto_metrics.interior_min_clearance_m ?? z.auto_metrics.min_clearance_m;
+    document.getElementById("smClr").textContent = `${cMin != null ? cMin.toFixed(2) : "--"}/${(z.auto_metrics.mean_clearance_m || 0).toFixed(2)}m`;
+    document.getElementById("smSlope").textContent = `${z.auto_metrics.max_slope_deg}°`;
+  } else {
+    mWrap.style.display = "none";
+  }
+}
+
+function onZoneChanged() {
+  state.activeZoneId = document.getElementById("zoneSelect").value;
+  renderZoneUI();
+  drawMap();
+}
+
+function collectZoneFromInputs() {
+  const z = getActiveZone();
+  if (!z) return null;
+  return {
+    ...z,
+    x_min: parseFloat(document.getElementById("zXmin").value),
+    x_max: parseFloat(document.getElementById("zXmax").value),
+    y_min: parseFloat(document.getElementById("zYmin").value),
+    y_max: parseFloat(document.getElementById("zYmax").value),
+    z_min: parseFloat(document.getElementById("zZmin").value),
+    z_max: parseFloat(document.getElementById("zZmax").value),
+    ref_height_m: parseFloat(document.getElementById("zRefH").value),
+    voxel_size_m: parseFloat(document.getElementById("zVox").value),
+    inflate_hard_m: parseFloat(document.getElementById("zHard").value),
+    inflate_soft_m: parseFloat(document.getElementById("zSoft").value),
+  };
+}
+
+async function saveCurrentZone(silent = false) {
+  const payload = collectZoneFromInputs();
+  if (!payload) return;
+  const res = await apiPost("/api/update_stairwell_zone", { zone: payload });
+  if (!res.ok) return showToast(res.error || "保存楼梯间范围失败", true);
+  state.stairwellZones = res.stairwell_zones;
+  renderZoneUI();
+  drawMap();
+  if (!silent) {
+    showToast(`已保存 [${payload.name}] 范围框` + (state.online ? " 并同步至 Mode 3 底盘桥接" : ""));
+  }
+}
+
+async function generateStairwellPath() {
+  const payload = collectZoneFromInputs();
+  if (!payload) return;
+  if (!payload.entry_lower || !payload.entry_upper) {
+    showToast("请先分别标定上下两层的楼梯口点 (stair1 / stair2)！", true);
+    return;
+  }
+  showToast("正在执行楼梯间 3D 体素化 + 碰撞体积膨胀 + 3D A* 寻路...");
+  const res = await apiPost("/api/plan_stairwell", {
+    zone_id: payload.id,
+    zone: payload,
+    direction: "up",
+  });
+  if (!res.ok) {
+    showToast(res.error || "楼梯间自动寻路失败", true);
+    return;
+  }
+  state.stairwellZones = res.stairwell_zones;
+  // 若当前尚未生成整条路线，也将该楼梯段预览到剖面图
+  if (!state.waypoints.length) {
+    state.waypoints = res.ground_waypoints;
+    state.comWaypoints = res.com_waypoints;
+    renderWaypointTable();
+    drawProfile();
+  }
+  renderZoneUI();
+  drawMap();
+  const m = res.metrics;
+  showToast(`楼梯路径生成成功：${m.num_points} 点, 长 ${m.total_length_m}m, 均值净空 ${m.mean_clearance_m}m (${m.runtime_ms}ms)`);
+}
+
+// ==============================================================================
+// 路径规划、校验、保存与 ROS 2 下发
+// ==============================================================================
+function getEffectiveStart() {
+  if (state.online && state.live && state.live.robot_pose) {
+    const rp = state.live.robot_pose;
+    return [rp.x, rp.y, Number((rp.z - state.bodyHeight).toFixed(4))];
+  }
+  return state.virtualStart;
+}
+
+function updateStartGoalText() {
+  const st = getEffectiveStart();
+  document.getElementById("startText").textContent = st
+    ? `(${st[0].toFixed(2)}, ${st[1].toFixed(2)}, z=${st[2].toFixed(2)})` + (state.online && state.live.robot_pose ? " [实时定位]" : " [虚拟起点]")
+    : "未设（默认当前 1F 原点，可用“设起点”指定）";
+  document.getElementById("goalText").textContent = state.lastGoal
+    ? `(${state.lastGoal[0].toFixed(2)}, ${state.lastGoal[1].toFixed(2)}, z=${state.lastGoal[2].toFixed(2)})`
+    : "切到目标楼层后直接点击地图";
+}
+
+async function planToGoalXY(gx, gy) {
+  const layer = getActiveLayer();
+  let start = getEffectiveStart();
+  if (!start) {
+    const f0 = state.floors[0];
+    start = [0.0, 0.0, f0 ? f0.z_floor : -state.bodyHeight];
+  }
+  const flatZ = layer.kind === "floor" ? layer.z_floor : null;
+  const allowDoor = !!(document.getElementById("chkDoorwayFallback") && document.getElementById("chkDoorwayFallback").checked);
+  const res = await apiPost("/api/plan_goal", {
+    goal_x: gx,
+    goal_y: gy,
+    start_xyz: start,
+    z_min: layer.z_min,
+    z_max: layer.z_max,
+    flat_lock_z: flatZ,
+    use_astar: true,
+    ref_height: state.refHeight,
+    allow_doorway_fallback: allowDoor,
+  });
+  if (!res.ok) {
+    showToast(res.error || "路径规划失败", true);
+    return;
+  }
+  state.waypoints = res.waypoints;
+  state.comWaypoints = res.com_waypoints || res.waypoints.map(p => [p[0], p[1], Number((p[2] + state.refHeight).toFixed(4))]);
+  state.validation = res.validation;
+  state.lastGoal = [gx, gy, res.goal_probe ? res.goal_probe.z : res.waypoints[res.waypoints.length - 1][2]];
+  updateStartGoalText();
+  renderValidation(res.route_kind);
+  renderWaypointTable();
+  drawMap();
+  drawProfile();
+  // 刷新状态以便同步刚缓存的楼梯间自动路径
+  refreshStateQuiet();
+  showToast(`已生成 Mode 3 路径（${state.waypoints.length} 航点，长 ${res.validation.stats.total_length_m} m）`);
+}
+
+function renderFloorPathSummary() {
+  const box = document.getElementById("floorPathSummary");
+  if (!box) return;
+  const activeLegs = state.floorPathOrder.filter(fid => (state.floorPaths[fid] || []).length > 0);
+  if (!activeLegs.length) {
+    box.innerHTML = '点上方 <b>✏️ 选平层路径</b>：先在 <b>1F</b> 点选路径，再切到 <b>3F</b> 点选路径，然后点击“一键联通”。';
+    return;
+  }
+  box.innerHTML = activeLegs.map(fid => {
+    const fl = state.floors.find(f => f.id === fid);
+    const label = fl ? `${fl.floor_index}F` : fid;
+    const pts = state.floorPaths[fid] || [];
+    const coordStr = pts.map((p, i) => `(${p[0].toFixed(1)},${p[1].toFixed(1)})`).join("→");
+    return `<div style="display:flex;align-items:center;justify-content:space-between;gap:4px;margin-bottom:3px;">
+      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+        <b style="color:#34d399;">${label}</b> (${pts.length}点): <code style="font-size:10.5px;">${coordStr}</code>
+      </span>
+      <span style="display:flex;gap:3px;flex-shrink:0;">
+        <button class="btn-sm" onclick="undoFloorPoint('${fid}')">撤</button>
+        <button class="btn-sm" onclick="clearFloorPoints('${fid}')">清</button>
+      </span>
+    </div>`;
+  }).join("");
+}
+
+function undoFloorPoint(fid) {
+  const arr = state.floorPaths[fid];
+  if (arr && arr.length) arr.pop();
+  if (!arr || !arr.length) {
+    delete state.floorPaths[fid];
+    state.floorPathOrder = state.floorPathOrder.filter(id => id !== fid);
+  }
+  renderFloorPathSummary();
+  drawMap();
+}
+
+function clearFloorPoints(fid) {
+  delete state.floorPaths[fid];
+  state.floorPathOrder = state.floorPathOrder.filter(id => id !== fid);
+  renderFloorPathSummary();
+  drawMap();
+}
+
+async function connectFloorPaths() {
+  const legs = state.floorPathOrder
+    .filter(fid => (state.floorPaths[fid] || []).length > 0)
+    .map(fid => ({ floor_id: fid, points: state.floorPaths[fid] }));
+  const totalPts = legs.reduce((acc, l) => acc + l.points.length, 0);
+  if (totalPts < 2) {
+    return showToast("请先在 1F / 3F 地图上至少点选 2 个平层路径点", true);
+  }
+  const allowDoor = !!(document.getElementById("chkDoorwayFallback") && document.getElementById("chkDoorwayFallback").checked);
+  showToast("正在联通各楼层路径并拼接楼梯间 3D 自动路径...");
+  const res = await apiPost("/api/connect_floor_paths", {
+    floor_paths: legs,
+    use_astar: true,
+    ref_height: state.refHeight,
+    allow_doorway_fallback: allowDoor,
+  });
+  if (!res.ok) {
+    return showToast(res.error || "联通失败", true);
+  }
+  state.waypoints = res.waypoints;
+  state.comWaypoints = res.com_waypoints || res.waypoints.map(p => [p[0], p[1], Number((p[2] + state.refHeight).toFixed(4))]);
+  state.validation = res.validation;
+  renderValidation(res.route_kind);
+  renderWaypointTable();
+  drawMap();
+  drawProfile();
+  refreshStateQuiet();
+  showToast(`已联通完整跨层 Mode 3 路径：${state.waypoints.length} 航点，长 ${res.validation.stats.total_length_m} m！`);
+}
+
+function planManualGoal() {
+  const gx = parseFloat(document.getElementById("manualGoalX").value);
+  const gy = parseFloat(document.getElementById("manualGoalY").value);
+  if (!Number.isFinite(gx) || !Number.isFinite(gy)) {
+    return showToast("请输入有效的 X、Y 坐标", true);
+  }
+  planToGoalXY(gx, gy);
+}
+
+function renderValidation(routeKind = "") {
+  const box = document.getElementById("validationBox");
+  const v = state.validation;
+  if (!v) {
+    box.innerHTML = '<span style="color:var(--muted);">尚未生成路径。</span>';
+    return;
+  }
+  const s = v.stats || {};
+  const kindLabel = {
+    same_floor_astar: "平层 2D A*",
+    multifloor_auto_stairwell_astar: "多楼层（平层 2D A* + 楼梯间 3D 体素自动寻路）",
+    multifloor_connected_floor_paths: "多楼层自选平层路径 + 楼梯间 3D 体素自动联通",
+    cross_floor_stair_astar: "跨楼层路线",
+  }[routeKind] || "Mode 3 路线";
+  const statusHtml = v.passed
+    ? `<span class="val-pass">✔ 校验通过</span> · ${kindLabel}`
+    : `<span class="val-fail">✖ 校验失败</span>`;
+  const statLine = `航点 <b>${s.num_points}</b> · 长度 <b>${s.total_length_m || 0} m</b> · 高差 <b>${(s.overall_dz_m || 0) >= 0 ? "+" : ""}${s.overall_dz_m || 0} m</b> · 最大坡度 <b>${s.max_slope_deg || 0}°</b>`;
+  const warnHtml = (v.warnings || []).slice(0, 3).map(w => `<div class="val-warn">⚠ ${w}</div>`).join("");
+  const errHtml = (v.errors || []).map(e => `<div class="val-fail">✖ ${e}</div>`).join("");
+  box.innerHTML = `<div>${statusHtml}</div><div>${statLine}</div>${errHtml}${warnHtml}`;
+}
+
+function renderWaypointTable() {
+  const tbody = document.getElementById("wpTbody");
+  document.getElementById("wpTableSummary").textContent = `查看/微调航点列表 (${state.waypoints.length} 点)`;
+  tbody.innerHTML = "";
+  state.waypoints.forEach((p, idx) => {
+    const zCom = (p[2] + state.refHeight).toFixed(2);
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td class="idx">${idx + 1}</td>
+      <td>${p[0].toFixed(2)}</td>
+      <td>${p[1].toFixed(2)}</td>
+      <td>${p[2].toFixed(2)}</td>
+      <td style="color:#c084fc;">${zCom}</td>
+      <td><button class="btn-sm" onclick="deleteWaypoint(${idx})">×</button></td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+async function deleteWaypoint(idx) {
+  state.waypoints.splice(idx, 1);
+  state.comWaypoints = state.waypoints.map(p => [p[0], p[1], Number((p[2] + state.refHeight).toFixed(4))]);
+  if (state.waypoints.length >= 2) {
+    const r = await apiPost("/api/validate_route", { waypoints: state.waypoints });
+    state.validation = r.validation;
+  } else {
+    state.validation = null;
+  }
+  renderValidation();
+  renderWaypointTable();
+  drawMap();
+  drawProfile();
+}
+
+function clearRoute() {
+  state.waypoints = [];
+  state.comWaypoints = [];
+  state.validation = null;
+  state.lastGoal = null;
+  state.floorPaths = {};
+  state.floorPathOrder = [];
+  updateStartGoalText();
+  renderFloorPathSummary();
+  renderValidation();
+  renderWaypointTable();
+  drawMap();
+  drawProfile();
+}
+
+async function reverseCurrentRoute() {
+  if (state.waypoints.length < 2) return showToast("至少需要 2 个航点", true);
+  state.waypoints.reverse();
+  state.comWaypoints = state.waypoints.map(p => [p[0], p[1], Number((p[2] + state.refHeight).toFixed(4))]);
+  const r = await apiPost("/api/validate_route", { waypoints: state.waypoints });
+  state.validation = r.validation;
+  renderValidation();
+  renderWaypointTable();
+  drawMap();
+  drawProfile();
+  showToast("已将当前路线反转");
+}
+
+async function saveRouteYaml(alsoReverse) {
+  if (state.waypoints.length < 2) return showToast("请先生成有效路径", true);
+  const filename = document.getElementById("routeFilename").value.trim() || "route_1f_2f.yaml";
+  const res = await apiPost("/api/save_route", {
+    filename,
+    waypoints: state.waypoints,
+    also_reverse: alsoReverse,
+  });
+  if (!res.ok) return showToast(res.error || "保存失败", true);
+  await refreshStateQuiet();
+  showToast(alsoReverse ? `已保存正反向 YAML 至 ${res.path}` : `已保存 Mode 3 YAML: ${res.path}`);
+}
+
+async function loadRouteYaml() {
+  const filename = document.getElementById("routeSelect").value;
+  if (!filename) return showToast("路线目录为空", true);
+  const res = await apiPost("/api/load_route", { filename });
+  if (!res.ok) return showToast(res.error || "载入失败", true);
+  state.waypoints = res.waypoints;
+  state.comWaypoints = res.waypoints.map(p => [p[0], p[1], Number((p[2] + state.refHeight).toFixed(4))]);
+  state.validation = res.validation;
+  renderValidation();
+  renderWaypointTable();
+  drawMap();
+  drawProfile();
+  showToast(`已载入路线 ${filename} (${state.waypoints.length} 点)`);
+}
+
+async function publishPath() {
+  if (!state.online) {
+    return showToast("当前为离线模式：请点击“保存 YAML”后部署至 GOS 机载执行", true);
+  }
+  if (state.waypoints.length < 2) return showToast("请先生成完整路线", true);
+  const res = await apiPost("/api/publish_path", { waypoints: state.waypoints });
+  if (!res.ok) return showToast(res.error || "下发失败", true);
+  showToast(`已下发 ${res.published_points} 个航点到 /initial_path 并同步楼梯间范围框 (订阅数: ${res.subscribers})`);
+}
+
+async function setEstop(active) {
+  if (!state.online) return showToast("离线模式无实车急停话题", true);
+  const res = await apiPost("/api/estop", { active });
+  if (!res.ok) return showToast(res.error || "急停指令失败", true);
+  document.getElementById("btnClearEstop").style.display = active ? "inline-block" : "none";
+  showToast(active ? "⛔ 已触发软件急停，/NAV_CMD 立即归零！" : "已解除软件急停", active);
+}
+
+// ==============================================================================
+// 地图切片加载与切换
+// ==============================================================================
+async function selectLayer(layerId) {
+  state.activeLayerId = layerId;
+  renderFloorUI();
+  if (state.tool === "floor_path") setTool("floor_path");
+  await loadMapSlice();
+}
+
+async function loadMapSlice() {
+  const layer = getActiveLayer();
+  const qs = `z_min=${encodeURIComponent(layer.z_min)}&z_max=${encodeURIComponent(layer.z_max)}&z_floor=${encodeURIComponent(layer.z_floor)}`;
+  state.slice = await apiGet(`/api/map_slice?${qs}`);
+  drawMap();
+}
+
+async function onMapSelected() {
+  const fname = document.getElementById("mapSelect").value;
+  if (!fname) return;
+  showToast(`正在加载点云地图 ${fname} 并自动测层高...`);
+  const res = await apiPost("/api/load_pcd", { filename: fname });
+  if (!res.ok) return showToast(res.error || "加载 PCD 失败", true);
+  state.floors = res.floors;
+  state.storyHeights = res.story_heights;
+  state.stairwellZones = res.stairwell_zones;
+  state.layers = res.layers;
+  state.activeLayerId = state.floors[0] ? state.floors[0].id : "all";
+  state.activeZoneId = state.stairwellZones[0] ? state.stairwellZones[0].id : null;
+  clearRoute();
+  renderFloorUI();
+  renderZoneUI();
+  await loadMapSlice();
+  resetView();
+  showToast(`地图加载完成：${res.num_points} 点 · ${state.floors.length} 层`);
+}
+
+// ==============================================================================
+// 画布渲染：2D 俯视点云 + 楼梯间包围盒 + 楼梯口 + 自动 3D 路径 + Mode 3 路径
+// ==============================================================================
+function resizeCanvases() {
+  const dpr = window.devicePixelRatio || 1;
+  [mapCanvas, profileCanvas].forEach(c => {
+    const r = c.parentElement.getBoundingClientRect();
+    const w = Math.max(100, c === profileCanvas ? r.width - 20 : r.width);
+    const h = Math.max(80, c === profileCanvas ? r.height - 30 : r.height);
+    c.width = Math.round(w * dpr);
+    c.height = Math.round(h * dpr);
+    c.style.width = w + "px";
+    c.style.height = h + "px";
+    c.getContext("2d").setTransform(dpr, 0, 0, dpr, 0, 0);
+  });
+  drawMap();
+  drawProfile();
+}
+
+function drawMap() {
+  const w = mapCanvas.clientWidth, h = mapCanvas.clientHeight;
+  mapCtx.clearRect(0, 0, w, h);
+
+  // 1) 1m 网格线
+  const step = state.view.scale < 18 ? 5 : state.view.scale < 35 ? 2 : 1;
+  const [wx0, wy1] = screenToWorld(0, 0);
+  const [wx1, wy0] = screenToWorld(w, h);
+  mapCtx.strokeStyle = "#151d2b";
+  mapCtx.lineWidth = 1;
+  mapCtx.beginPath();
+  for (let x = Math.floor(wx0 / step) * step; x <= wx1; x += step) {
+    const [sx] = worldToScreen(x, 0);
+    mapCtx.moveTo(sx, 0); mapCtx.lineTo(sx, h);
+  }
+  for (let y = Math.floor(wy0 / step) * step; y <= wy1; y += step) {
+    const [, sy] = worldToScreen(0, y);
+    mapCtx.moveTo(0, sy); mapCtx.lineTo(w, sy);
+  }
+  mapCtx.stroke();
+
+  // 原点十字
+  const [ox, oy] = worldToScreen(0, 0);
+  mapCtx.strokeStyle = "#334155";
+  mapCtx.beginPath();
+  mapCtx.moveTo(ox - 8, oy); mapCtx.lineTo(ox + 8, oy);
+  mapCtx.moveTo(ox, oy - 8); mapCtx.lineTo(ox, oy + 8);
+  mapCtx.stroke();
+
+  // 2) 地面点云 & 墙体障碍点云
+  const gxy = state.slice.ground_xy || [];
+  mapCtx.fillStyle = "rgba(100, 116, 139, 0.55)";
+  for (let i = 0; i < gxy.length; i += 2) {
+    const [sx, sy] = worldToScreen(gxy[i], gxy[i + 1]);
+    if (sx >= 0 && sx <= w && sy >= 0 && sy <= h) mapCtx.fillRect(sx, sy, 2, 2);
+  }
+  const oxy = state.slice.obs_xy || [];
+  mapCtx.fillStyle = "rgba(34, 211, 238, 0.82)";
+  for (let i = 0; i < oxy.length; i += 2) {
+    const [sx, sy] = worldToScreen(oxy[i], oxy[i + 1]);
+    if (sx >= 0 && sx <= w && sy >= 0 && sy <= h) mapCtx.fillRect(sx, sy, 2.2, 2.2);
+  }
+
+  // 3) 所有楼梯间坐标范围框 + 已生成的楼梯间自动 3D 路径 + 楼梯口标记
+  state.stairwellZones.forEach(z => {
+    const isAct = z.id === state.activeZoneId;
+    const [x0, y0] = worldToScreen(z.x_min, z.y_max);
+    const [x1, y1] = worldToScreen(z.x_max, z.y_min);
+    mapCtx.save();
+    mapCtx.fillStyle = isAct ? "rgba(168, 85, 247, 0.12)" : "rgba(168, 85, 247, 0.05)";
+    mapCtx.strokeStyle = isAct ? "#c084fc" : "rgba(168, 85, 247, 0.45)";
+    mapCtx.lineWidth = isAct ? 2 : 1;
+    mapCtx.setLineDash([6, 4]);
+    mapCtx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    mapCtx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+    mapCtx.setLineDash([]);
+    mapCtx.fillStyle = "#e9d5ff";
+    mapCtx.font = "bold 11px sans-serif";
+    mapCtx.fillText(`${z.name} [${z.x_min}..${z.x_max}, ${z.y_min}..${z.y_max}]`, x0 + 5, y0 + 14);
+    mapCtx.restore();
+
+    // 楼梯间自动生成的 3D 路径投影
+    if (z.auto_path && z.auto_path.length >= 2) {
+      mapCtx.save();
+      mapCtx.strokeStyle = "#a855f7";
+      mapCtx.lineWidth = 3;
+      mapCtx.setLineDash([5, 3]);
+      mapCtx.beginPath();
+      z.auto_path.forEach((p, idx) => {
+        const [sx, sy] = worldToScreen(p[0], p[1]);
+        if (idx === 0) mapCtx.moveTo(sx, sy); else mapCtx.lineTo(sx, sy);
+      });
+      mapCtx.stroke();
+      mapCtx.restore();
+    }
+
+    // 楼梯口 stair1 / stair2
+    const loIdx = (z.from_floor || "floor_1").replace("floor_", "");
+    const hiIdx = (z.to_floor || "floor_2").replace("floor_", "");
+    if (z.entry_lower) drawMarker(z.entry_lower[0], z.entry_lower[1], "#ec4899", `stair${loIdx}`);
+    if (z.entry_upper) drawMarker(z.entry_upper[0], z.entry_upper[1], "#f472b6", `stair${hiIdx}`);
+  });
+
+  // 正在拖拽的框预览
+  if (state.boxDrawing && state.boxStartWorld && state.boxPreviewWorld) {
+    const bx0 = Math.min(state.boxStartWorld[0], state.boxPreviewWorld[0]);
+    const bx1 = Math.max(state.boxStartWorld[0], state.boxPreviewWorld[0]);
+    const by0 = Math.min(state.boxStartWorld[1], state.boxPreviewWorld[1]);
+    const by1 = Math.max(state.boxStartWorld[1], state.boxPreviewWorld[1]);
+    const [sx0, sy0] = worldToScreen(bx0, by1);
+    const [sx1, sy1] = worldToScreen(bx1, by0);
+    mapCtx.save();
+    mapCtx.fillStyle = "rgba(245, 158, 11, 0.16)";
+    mapCtx.strokeStyle = "#f59e0b";
+    mapCtx.lineWidth = 2;
+    mapCtx.setLineDash([4, 3]);
+    mapCtx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+    mapCtx.strokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+    mapCtx.restore();
+  }
+
+  // 3.5) 用户在当前楼层选取的平层路径点 (1F / 3F ...)
+  const activeLyr = getActiveLayer();
+  Object.keys(state.floorPaths).forEach(fid => {
+    const pts = state.floorPaths[fid] || [];
+    if (!pts.length) return;
+    const isCur = (activeLyr.id === fid || activeLyr.kind === "all");
+    const fl = state.floors.find(f => f.id === fid);
+    const flTag = fl ? `${fl.floor_index}F` : fid;
+    mapCtx.save();
+    mapCtx.globalAlpha = isCur ? 1.0 : 0.25;
+    if (pts.length >= 2) {
+      mapCtx.strokeStyle = "#10b981";
+      mapCtx.lineWidth = isCur ? 3.0 : 1.5;
+      mapCtx.setLineDash([6, 3]);
+      mapCtx.beginPath();
+      pts.forEach((p, idx) => {
+        const [sx, sy] = worldToScreen(p[0], p[1]);
+        if (idx === 0) mapCtx.moveTo(sx, sy); else mapCtx.lineTo(sx, sy);
+      });
+      mapCtx.stroke();
+      mapCtx.setLineDash([]);
+    }
+    pts.forEach((p, idx) => {
+      drawMarker(p[0], p[1], idx === 0 ? "#10b981" : "#22d3ee", `${flTag}-${idx + 1}`);
+    });
+    mapCtx.restore();
+  });
+
+  // 4) Mode 3 完整路径
+  if (state.waypoints.length >= 2) {
+    mapCtx.save();
+    mapCtx.strokeStyle = "#f59e0b";
+    mapCtx.lineWidth = 2.6;
+    mapCtx.beginPath();
+    state.waypoints.forEach((p, idx) => {
+      const [sx, sy] = worldToScreen(p[0], p[1]);
+      if (idx === 0) mapCtx.moveTo(sx, sy); else mapCtx.lineTo(sx, sy);
+    });
+    mapCtx.stroke();
+    state.waypoints.forEach((p, idx) => {
+      const [sx, sy] = worldToScreen(p[0], p[1]);
+      mapCtx.fillStyle = idx === 0 ? "#10b981" : (idx === state.waypoints.length - 1 ? "#ef4444" : "#fbbf24");
+      mapCtx.beginPath(); mapCtx.arc(sx, sy, idx === 0 || idx === state.waypoints.length - 1 ? 5.5 : 3.2, 0, Math.PI * 2); mapCtx.fill();
+    });
+    mapCtx.restore();
+  }
+
+  // 5) 实时 B-spline
+  const bsp = (state.live && state.live.bspline_pts) || [];
+  if (bsp.length >= 2) {
+    mapCtx.save();
+    mapCtx.strokeStyle = "#3b82f6";
+    mapCtx.lineWidth = 2.5;
+    mapCtx.beginPath();
+    bsp.forEach((p, idx) => {
+      const [sx, sy] = worldToScreen(p[0], p[1]);
+      if (idx === 0) mapCtx.moveTo(sx, sy); else mapCtx.lineTo(sx, sy);
+    });
+    mapCtx.stroke();
+    mapCtx.restore();
+  }
+
+  // 6) 起点 / 实时机器狗位姿
+  const rp = state.live && state.live.robot_pose;
+  if (rp) {
+    const [sx, sy] = worldToScreen(rp.x, rp.y);
+    mapCtx.save();
+    mapCtx.translate(sx, sy);
+    mapCtx.rotate(-rp.yaw);
+    mapCtx.fillStyle = "#10b981";
+    mapCtx.strokeStyle = "#ecfdf5";
+    mapCtx.lineWidth = 1.5;
+    mapCtx.beginPath();
+    mapCtx.moveTo(11, 0); mapCtx.lineTo(-7, -6); mapCtx.lineTo(-4, 0); mapCtx.lineTo(-7, 6);
+    mapCtx.closePath(); mapCtx.fill(); mapCtx.stroke();
+    mapCtx.restore();
+  } else if (state.virtualStart) {
+    drawMarker(state.virtualStart[0], state.virtualStart[1], "#10b981", "起点");
+  }
+}
+
+function drawMarker(wx, wy, color, label) {
+  const [sx, sy] = worldToScreen(wx, wy);
+  mapCtx.save();
+  mapCtx.fillStyle = color;
+  mapCtx.strokeStyle = "#0f172a";
+  mapCtx.lineWidth = 2;
+  mapCtx.beginPath(); mapCtx.arc(sx, sy, 6, 0, Math.PI * 2); mapCtx.fill(); mapCtx.stroke();
+  mapCtx.fillStyle = "#ffffff";
+  mapCtx.font = "bold 11px Consolas, monospace";
+  mapCtx.fillText(label, sx + 8, sy + 4);
+  mapCtx.restore();
+}
+
+// ==============================================================================
+// 底部 3D 高程剖面图（S-Z）
+// ==============================================================================
+function drawProfile() {
+  const w = profileCanvas.clientWidth, h = profileCanvas.clientHeight;
+  profileCtx.clearRect(0, 0, w, h);
+  const wps = state.waypoints;
+  if (!wps || wps.length < 2) {
+    document.getElementById("profileStats").textContent = "尚未生成路径";
+    profileCtx.fillStyle = "#475569";
+    profileCtx.font = "12px sans-serif";
+    profileCtx.fillText("生成楼梯路径或跨层全路径后，此处自动显示地面踏面 Z 与离地 +0.50m 狗质心高程曲线", 14, h * 0.54);
+    return;
+  }
+
+  // 计算累积水平/三维里程 S
+  const sArr = [0];
+  for (let i = 1; i < wps.length; i++) {
+    const dx = wps[i][0] - wps[i - 1][0];
+    const dy = wps[i][1] - wps[i - 1][1];
+    const dz = wps[i][2] - wps[i - 1][2];
+    sArr.push(sArr[i - 1] + Math.hypot(dx, dy, dz));
+  }
+  const sMax = Math.max(1.0, sArr[sArr.length - 1]);
+  const zs = wps.map(p => p[2]);
+  const zMin = Math.min(...zs, ...state.floors.map(f => f.z_floor)) - 0.5;
+  const zMax = Math.max(...zs.map(z => z + state.refHeight), ...state.floors.map(f => f.z_floor)) + 0.6;
+  const padL = 44, padR = 14, padT = 10, padB = 18;
+  const pw = Math.max(20, w - padL - padR);
+  const ph = Math.max(20, h - padT - padB);
+
+  const toX = s => padL + (s / sMax) * pw;
+  const toY = z => padT + (1.0 - (z - zMin) / Math.max(0.5, zMax - zMin)) * ph;
+
+  // 绘制楼层水平参考虚线
+  profileCtx.save();
+  profileCtx.setLineDash([4, 4]);
+  profileCtx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+  profileCtx.fillStyle = "#94a3b8";
+  profileCtx.font = "10.5px Consolas, monospace";
+  state.floors.forEach(f => {
+    const y = toY(f.z_floor);
+    profileCtx.beginPath(); profileCtx.moveTo(padL, y); profileCtx.lineTo(padL + pw, y); profileCtx.stroke();
+    profileCtx.fillText(`${f.floor_index}F`, 6, y + 3);
+  });
+  profileCtx.restore();
+
+  // 绘制地面 Z 曲线
+  profileCtx.save();
+  profileCtx.strokeStyle = "#f59e0b";
+  profileCtx.lineWidth = 2.4;
+  profileCtx.beginPath();
+  wps.forEach((p, i) => {
+    const x = toX(sArr[i]), y = toY(p[2]);
+    if (i === 0) profileCtx.moveTo(x, y); else profileCtx.lineTo(x, y);
+  });
+  profileCtx.stroke();
+
+  // 绘制质心 CoM (+0.50m) 虚线
+  profileCtx.strokeStyle = "#a855f7";
+  profileCtx.lineWidth = 2;
+  profileCtx.setLineDash([5, 3]);
+  profileCtx.beginPath();
+  wps.forEach((p, i) => {
+    const x = toX(sArr[i]), y = toY(p[2] + state.refHeight);
+    if (i === 0) profileCtx.moveTo(x, y); else profileCtx.lineTo(x, y);
+  });
+  profileCtx.stroke();
+  profileCtx.restore();
+
+  const dzAll = wps[wps.length - 1][2] - wps[0][2];
+  document.getElementById("profileStats").textContent =
+    `总长 ${sMax.toFixed(2)} m · 地面 Z: ${wps[0][2].toFixed(2)} → ${wps[wps.length - 1][2].toFixed(2)} m (ΔZ=${dzAll >= 0 ? "+" : ""}${dzAll.toFixed(2)} m)`;
+}
+
+// ==============================================================================
+// 画布交互事件（左键执行工具、中/右键平移、滚轮缩放）
+// ==============================================================================
+mapCanvas.addEventListener("contextmenu", e => e.preventDefault());
+
+mapCanvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const rect = mapCanvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const [wx, wy] = screenToWorld(mx, my);
+  const factor = e.deltaY < 0 ? 1.16 : 1 / 1.16;
+  state.view.scale = Math.max(6, Math.min(280, state.view.scale * factor));
+  const [nx, ny] = screenToWorld(mx, my);
+  state.view.cx += (wx - nx);
+  state.view.cy += (wy - ny);
+  drawMap();
+}, { passive: false });
+
+mapCanvas.addEventListener("mousedown", e => {
+  const rect = mapCanvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const [wx, wy] = screenToWorld(mx, my);
+
+  // 右键或中键平移视图
+  if (e.button === 1 || e.button === 2) {
+    state.panning = true;
+    state.panStart = { mx, my, cx: state.view.cx, cy: state.view.cy };
+    return;
+  }
+  if (e.button !== 0) return;
+
+  if (state.tool === "box") {
+    if (!getActiveZone()) {
+      showToast("单层地图无楼梯间区域可框定", true);
+      return;
+    }
+    state.boxDrawing = true;
+    state.boxStartWorld = [wx, wy];
+    state.boxPreviewWorld = [wx, wy];
+    drawMap();
+    return;
+  }
+
+  handleCanvasClick(wx, wy);
+});
+
+let probeTimer = null;
+mapCanvas.addEventListener("mousemove", e => {
+  const rect = mapCanvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const [wx, wy] = screenToWorld(mx, my);
+  state.hoverWorld = [wx, wy];
+  document.getElementById("cursorXY").textContent = `X=${wx.toFixed(2)}, Y=${wy.toFixed(2)}`;
+
+  if (state.panning && state.panStart) {
+    state.view.cx = state.panStart.cx - (mx - state.panStart.mx) / state.view.scale;
+    state.view.cy = state.panStart.cy + (my - state.panStart.my) / state.view.scale;
+    drawMap();
+    return;
+  }
+  if (state.boxDrawing) {
+    state.boxPreviewWorld = [wx, wy];
+    drawMap();
+    return;
+  }
+
+  clearTimeout(probeTimer);
+  probeTimer = setTimeout(async () => {
+    const layer = getActiveLayer();
+    const res = await apiPost("/api/probe_point", {
+      x: wx, y: wy, z_min: layer.z_min, z_max: layer.z_max,
+      flat_lock_z: layer.kind === "floor" ? layer.z_floor : null,
+    });
+    if (res && res.ok) {
+      document.getElementById("cursorZ").textContent = `Z=${res.z >= 0 ? "+" : ""}${res.z.toFixed(2)}m`;
+      document.getElementById("cursorClr").textContent = res.clearance_m != null ? `${res.clearance_m.toFixed(2)}m` : "--";
+    }
+  }, 120);
+});
+
+window.addEventListener("mouseup", async () => {
+  if (state.panning) {
+    state.panning = false;
+    state.panStart = null;
+  }
+  if (state.boxDrawing && state.boxStartWorld && state.boxPreviewWorld) {
+    state.boxDrawing = false;
+    const x0 = Math.min(state.boxStartWorld[0], state.boxPreviewWorld[0]);
+    const x1 = Math.max(state.boxStartWorld[0], state.boxPreviewWorld[0]);
+    const y0 = Math.min(state.boxStartWorld[1], state.boxPreviewWorld[1]);
+    const y1 = Math.max(state.boxStartWorld[1], state.boxPreviewWorld[1]);
+    state.boxStartWorld = null;
+    state.boxPreviewWorld = null;
+    if ((x1 - x0) >= 0.6 && (y1 - y0) >= 0.6) {
+      document.getElementById("zXmin").value = x0.toFixed(2);
+      document.getElementById("zXmax").value = x1.toFixed(2);
+      document.getElementById("zYmin").value = y0.toFixed(2);
+      document.getElementById("zYmax").value = y1.toFixed(2);
+      await saveCurrentZone();
+    } else {
+      drawMap();
+    }
+  }
+});
+
+async function handleCanvasClick(wx, wy) {
+  const layer = getActiveLayer();
+  const flatZ = layer.kind === "floor" ? layer.z_floor : null;
+  const probe = await apiPost("/api/probe_point", {
+    x: wx, y: wy, z_min: layer.z_min, z_max: layer.z_max, flat_lock_z: flatZ,
+  });
+  const gz = (probe && probe.ok) ? probe.z : (flatZ ?? -state.bodyHeight);
+
+  if (state.tool === "floor_path") {
+    let targetFid = layer.kind === "floor" ? layer.id : null;
+    if (!targetFid && state.floors.length) {
+      // 全图视图下按就近楼层归属
+      let best = state.floors[0];
+      state.floors.forEach(f => {
+        if (Math.abs(f.z_floor - gz) < Math.abs(best.z_floor - gz)) best = f;
+      });
+      targetFid = best.id;
+    }
+    targetFid = targetFid || "floor_1";
+    const flObj = state.floors.find(f => f.id === targetFid);
+    const ptZ = flObj ? flObj.z_floor : gz;
+    if (!state.floorPaths[targetFid]) state.floorPaths[targetFid] = [];
+    if (!state.floorPathOrder.includes(targetFid)) state.floorPathOrder.push(targetFid);
+    state.floorPaths[targetFid].push([Number(wx.toFixed(3)), Number(wy.toFixed(3)), Number(ptZ.toFixed(3))]);
+    const flTag = flObj ? `${flObj.floor_index}F` : targetFid;
+    renderFloorPathSummary();
+    drawMap();
+    showToast(`已添加 ${flTag} 路径点 #${state.floorPaths[targetFid].length}: (${wx.toFixed(2)}, ${wy.toFixed(2)}, z=${ptZ.toFixed(2)})`);
+    return;
+  }
+
+  if (state.tool === "goal") {
+    await planToGoalXY(wx, wy);
+    return;
+  }
+
+  if (state.tool === "portal") {
+    const z = getActiveZone();
+    if (!z) return showToast("当前地图无楼梯间区域", true);
+    const updated = collectZoneFromInputs();
+    // 根据当前所在楼层或指定侧自动写入 entry_lower / entry_upper
+    let side = state.markingPortalSide;
+    if (layer.id === z.from_floor) side = "lower";
+    else if (layer.id === z.to_floor) side = "upper";
+    const pt = [Number(wx.toFixed(3)), Number(wy.toFixed(3)), Number(gz.toFixed(3))];
+    if (side === "lower") updated.entry_lower = pt;
+    else updated.entry_upper = pt;
+
+    const res = await apiPost("/api/update_stairwell_zone", { zone: updated });
+    if (!res.ok) return showToast(res.error || "标定楼梯口失败", true);
+    state.stairwellZones = res.stairwell_zones;
+    renderZoneUI();
+    drawMap();
+
+    const curZ = getActiveZone();
+    if (curZ && curZ.entry_lower && curZ.entry_upper) {
+      showToast("上下两层楼梯口已标齐，正在自动生成楼梯间 3D 路径...");
+      await generateStairwellPath();
+      setTool("goal");
+    } else {
+      const nextSide = side === "lower" ? "upper" : "lower";
+      showToast(`已标定 ${side === "lower" ? "下层" : "上层"}楼梯口，请继续标定另一层楼梯口`);
+      startMarkPortal(nextSide);
+    }
+    return;
+  }
+
+  if (state.tool === "pose") {
+    if (state.online) {
+      const res = await apiPost("/api/publish_initialpose", { x: wx, y: wy, ground_z: gz, yaw: 0.0 });
+      if (!res.ok) return showToast(res.error || "重定位发布失败", true);
+      showToast(`已发布 3D /initialpose: (${wx.toFixed(2)}, ${wy.toFixed(2)}, z_body=${res.pose.z})`);
+    } else {
+      state.virtualStart = [Number(wx.toFixed(3)), Number(wy.toFixed(3)), Number(gz.toFixed(3))];
+      updateStartGoalText();
+      drawMap();
+      showToast(`已设起点 point1: (${wx.toFixed(2)}, ${wy.toFixed(2)}, z=${gz.toFixed(2)})`);
+    }
+  }
+}
+
+// ==============================================================================
+// 初始化与在线状态轮询
+// ==============================================================================
+async function refreshStateQuiet() {
+  const st = await apiGet("/api/state");
+  state.online = !!st.online;
+  state.bodyHeight = st.body_height || 0.45;
+  state.floors = st.floors || [];
+  state.storyHeights = st.story_heights || [];
+  state.stairwellZones = st.stairwell_zones || [];
+  state.layers = st.layers || [];
+  state.inflationDesign = st.inflation_design || null;
+  state.live = st.live || {};
+  updateHeaderStatus(st);
+  updateRouteList(st.available_routes || []);
+}
+
+function updateHeaderStatus(st) {
+  const modeBadge = document.getElementById("modeBadge");
+  modeBadge.textContent = state.online ? "在线 ROS 2" : "离线模式";
+  modeBadge.className = "badge " + (state.online ? "badge-online" : "badge-offline");
+
+  const rp = state.live.robot_pose;
+  document.getElementById("poseText").textContent = rp
+    ? `(${rp.x.toFixed(2)}, ${rp.y.toFixed(2)}, ${rp.z.toFixed(2)})`
+    : (state.online ? "等待 /lio/odom" : "离线");
+
+  const bs = state.live.bridge_status;
+  const inStair = (bs && bs.in_stairwell) || state.live.in_stairwell;
+  const zoneBadge = document.getElementById("zoneLiveBadge");
+  if (inStair) {
+    const zName = (bs && bs.active_stairwell_zone_name) || (state.live.active_stairwell_zone && state.live.active_stairwell_zone.name) || "楼梯间";
+    zoneBadge.textContent = `🧗 爬楼模式 (${zName} · 0x3003)`;
+    zoneBadge.className = "badge badge-stair";
+  } else {
+    zoneBadge.textContent = "平层巡航";
+    zoneBadge.className = "badge badge-flat";
+  }
+
+  if (bs) {
+    document.getElementById("gaitText").textContent = `${bs.active_gait_name || "待确认"} (RL=${bs.motion_state ?? "--"})`;
+    if (bs.limits) {
+      document.getElementById("limitText").textContent = bs.limits.map(v => Number(v).toFixed(2)).join("/");
+    }
+    if (bs.editor_estop || bs.hard_estop || bs.soft_estop) {
+      zoneBadge.textContent = "⛔ 急停中";
+      zoneBadge.className = "badge badge-err";
+    }
+  }
+  updateStartGoalText();
+}
+
+function updateRouteList(routes) {
+  const sel = document.getElementById("routeSelect");
+  const prev = sel.value;
+  sel.innerHTML = "";
+  routes.forEach(r => {
+    const opt = document.createElement("option");
+    opt.value = r; opt.textContent = r;
+    sel.appendChild(opt);
+  });
+  if (routes.includes(prev)) sel.value = prev;
+}
+
+async function init() {
+  const st = await apiGet("/api/state");
+  state.online = !!st.online;
+  state.bodyHeight = st.body_height || 0.45;
+  state.floors = st.floors || [];
+  state.storyHeights = st.story_heights || [];
+  state.stairwellZones = st.stairwell_zones || [];
+  state.layers = st.layers || [];
+  state.inflationDesign = st.inflation_design || null;
+  state.live = st.live || {};
+  if (st.initial_waypoints && st.initial_waypoints.length >= 2) {
+    state.waypoints = st.initial_waypoints;
+    state.comWaypoints = st.initial_waypoints.map(p => [p[0], p[1], Number((p[2] + state.refHeight).toFixed(4))]);
+  }
+
+  const mapSel = document.getElementById("mapSelect");
+  mapSel.innerHTML = "";
+  (st.available_maps || []).forEach(m => {
+    const opt = document.createElement("option");
+    opt.value = m; opt.textContent = m;
+    mapSel.appendChild(opt);
+  });
+  if (st.pcd_name) mapSel.value = st.pcd_name;
+  mapSel.onchange = onMapSelected;
+
+  state.activeLayerId = state.floors[0] ? state.floors[0].id : (state.layers[0] ? state.layers[0].id : "all");
+  state.activeZoneId = state.stairwellZones[0] ? state.stairwellZones[0].id : null;
+
+  if (state.floors.length >= 3) {
+    document.getElementById("routeFilename").value = `route_1f_${state.floors.length}f.yaml`;
+  }
+  updateHeaderStatus(st);
+  updateRouteList(st.available_routes || []);
+  renderFloorUI();
+  renderZoneUI();
+  renderFloorPathSummary();
+  renderWaypointTable();
+  setTool(state.online ? "goal" : "floor_path");
+  await loadMapSlice();
+  resizeCanvases();
+  resetView();
+
+  // 在线模式下 500ms 轮询位姿与楼梯区状态
+  setInterval(async () => {
+    if (!state.online) return;
+    try {
+      const liveSt = await apiGet("/api/state");
+      state.live = liveSt.live || {};
+      updateHeaderStatus(liveSt);
+      drawMap();
+    } catch (_) {}
+  }, 500);
+}
+
+window.addEventListener("resize", resizeCanvases);
+init();
+</script>
+</body>
+</html>

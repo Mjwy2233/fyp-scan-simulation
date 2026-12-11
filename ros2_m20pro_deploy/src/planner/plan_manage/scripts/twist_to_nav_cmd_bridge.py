@@ -7,27 +7,42 @@ Chassis velocity protocol bridge for DeepRobotics Lynx M20 Pro:
 
 核心特性 / Key Features:
   - 定时 10-20 Hz 发布（默认 20 Hz），输入超时（默认 0.40 s < 官方 500 ms）自动归零。
-  - 官方步态死区适配（《运动控制(ROS2)》V1.1.7+）:
+  - 官方步态自动切换与死区适配（《运动控制(ROS2)》V1.1.7+）:
       敏捷-平地 0x3002: |vx|>=0.15, |vy|>=0.25, |vyaw|>=0.35
       敏捷-楼梯 0x3003: |vx|>=0.15, |vy|>=0.30, |vyaw|>=0.40
-    支持订阅 /MOTION_INFO 自动识别当前步态，或按参数 default_gait 指定。
-  - 限幅 + 变化率限制 (slew-rate limiting) + NaN/Inf 防护。
-  - 软/硬急停监听：订阅 /MOTION_INFO、/MOTION_STATE 与 /HES_STATUS，异常或非 RL(17) 时归零。
-  - 空跑开关 (`dryrun=true`)：仅发布至 `/cmd_vel_dryrun`，绝不向 `/NAV_CMD` 下发任何速度。
+    支持订阅 /MOTION_INFO 自动识别当前步态；当 `auto_set_gait=true` 且处于非 dryrun、
+    RL(17) 静止状态时，自动向 `/GAIT` (`drdds/msg/Gait`) 下发目标步态（默认敏捷-楼梯 0x3003），
+    并在 `/MOTION_INFO` 反馈确认切入目标步态前保持零速输出。
+  - 分轴死区起振阈值 (`stop_epsilon_x/y/yaw`) + 限幅 + 变化率限制 + NaN/Inf 防护。
+  - 软/硬急停与编辑器急停监听：订阅 /MOTION_INFO、/MOTION_STATE、/HES_STATUS 及
+    `/m20/editor_estop`，异常或非 RL(17) 时立即归零，并发布 `/m20/bridge_status` 供前端观测。
+  - 空跑开关 (`dryrun=true`)：仅发布至 `/cmd_vel_dryrun`，绝不向 `/NAV_CMD` 或 `/GAIT` 下发指令。
 """
 
+import json
 import math
+import os
+import sys
 import time
 
 import rclpy
 from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from std_msgs.msg import Bool, String
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from stairwell_planner import find_active_stairwell_zone, normalize_stairwell_zone  # noqa: E402
 
 try:
-    from drdds.msg import MotionInfo, MotionState, NavCmd, StdMsgInt32
+    from drdds.msg import Gait, MotionInfo, MotionState, NavCmd, StdMsgInt32
     DRDDS_AVAILABLE = True
 except ImportError:
+    Gait = None
     MotionInfo = None
     MotionState = None
     NavCmd = None
@@ -40,6 +55,13 @@ GAIT_STANDARD_BASIC = 0x1001
 GAIT_STANDARD_STAIR = 0x1003
 GAIT_AGILE_FLAT = 0x3002
 GAIT_AGILE_STAIR = 0x3003
+
+GAIT_NAMES = {
+    GAIT_STANDARD_BASIC: "standard_basic(0x1001)",
+    GAIT_STANDARD_STAIR: "standard_stair(0x1003)",
+    GAIT_AGILE_FLAT: "agile_flat(0x3002)",
+    GAIT_AGILE_STAIR: "agile_stair(0x3003)",
+}
 
 STATE_IDLE = 0
 STATE_STAND = 1
@@ -57,13 +79,172 @@ GAIT_DEADZONES = {
 }
 
 
+def parse_gait_code(value, default=GAIT_AGILE_STAIR):
+    """将步态别名或编码（如 'stair', '0x3003', 12291）解析为官方十六进制步态码。"""
+    if value is None:
+        return default
+    if isinstance(value, int):
+        return value if value in GAIT_DEADZONES else default
+    text = str(value).strip().lower()
+    aliases = {
+        "basic": GAIT_STANDARD_BASIC,
+        "standard_basic": GAIT_STANDARD_BASIC,
+        "0x1001": GAIT_STANDARD_BASIC,
+        "4097": GAIT_STANDARD_BASIC,
+        "standard_stair": GAIT_STANDARD_STAIR,
+        "0x1003": GAIT_STANDARD_STAIR,
+        "4099": GAIT_STANDARD_STAIR,
+        "flat": GAIT_AGILE_FLAT,
+        "agile_flat": GAIT_AGILE_FLAT,
+        "0x3002": GAIT_AGILE_FLAT,
+        "12290": GAIT_AGILE_FLAT,
+        "stair": GAIT_AGILE_STAIR,
+        "stairs": GAIT_AGILE_STAIR,
+        "agile_stair": GAIT_AGILE_STAIR,
+        "0x3003": GAIT_AGILE_STAIR,
+        "12291": GAIT_AGILE_STAIR,
+    }
+    if text in aliases:
+        return aliases[text]
+    try:
+        parsed = int(text, 0)
+        return parsed if parsed in GAIT_DEADZONES else default
+    except ValueError:
+        return default
+
+
 def select_gait_deadzones(gait_code, default_gait="stair"):
     """根据当前步态码返回 (dz_x, dz_y, dz_yaw)；未知时按 default_gait 回退。"""
     if gait_code in GAIT_DEADZONES:
         return GAIT_DEADZONES[gait_code]
-    if str(default_gait).lower() in ("flat", "0x3002", "12290"):
-        return GAIT_DEADZONES[GAIT_AGILE_FLAT]
-    return GAIT_DEADZONES[GAIT_AGILE_STAIR]
+    return GAIT_DEADZONES[parse_gait_code(default_gait, GAIT_AGILE_STAIR)]
+
+
+class GaitSwitchStateMachine:
+    """山猫 M20 Pro 官方 /GAIT 步态自动切换状态机（仅在 RL(17) 且静止时切换）。
+
+    遵循《运动控制(ROS2)》4.2 节要求：
+      1. 仅在 RL 控制状态 (state=17) 且机器人静止时发布 /GAIT；
+      2. 若已处于目标步态（如敏捷-楼梯 0x3003），直接确认就绪、不重复切换；
+      3. 可选 reset_via_basic=True 时先切 0x1001 确认后再切目标步态；
+      4. 在 /MOTION_INFO 反馈确认前，指示桥接保持零速度输出。
+    """
+
+    def __init__(
+        self,
+        target_gait=GAIT_AGILE_STAIR,
+        enabled=True,
+        reset_via_basic=True,
+        retry_interval_sec=1.0,
+    ):
+        self.target_gait = parse_gait_code(target_gait, GAIT_AGILE_STAIR)
+        self.enabled = bool(enabled)
+        self.reset_via_basic = bool(reset_via_basic)
+        self.retry_interval_sec = max(0.2, float(retry_interval_sec))
+        self.basic_reset_done = False
+        self.last_send_mono = -1e9
+        self.last_sent_gait = None
+        self.confirmed = False
+
+    def reset_for_new_rl_session(self):
+        """重新进入 RL 控制状态时重置内部确认标记。"""
+        self.basic_reset_done = False
+        self.confirmed = False
+        self.last_sent_gait = None
+
+    def set_target_gait(self, new_target_gait):
+        """动态更新目标步态（例如进入楼梯间包围盒时强制切换至敏捷-楼梯 0x3003）。"""
+        code = parse_gait_code(new_target_gait, GAIT_AGILE_STAIR)
+        if code != self.target_gait:
+            self.target_gait = code
+            self.basic_reset_done = False
+            self.confirmed = False
+            self.last_sent_gait = None
+
+    def step(
+        self,
+        now_mono,
+        motion_state,
+        active_gait,
+        is_stationary,
+        dryrun=False,
+    ):
+        """评估当前状态，返回 (gait_to_publish: int | None, ready_for_nav: bool)。"""
+        if not self.enabled:
+            self.confirmed = True
+            return None, True
+
+        if dryrun:
+            return None, True
+
+        if active_gait == self.target_gait:
+            self.confirmed = True
+            self.basic_reset_done = True
+            return None, True
+
+        self.confirmed = False
+
+        # 仅在确认进入 RL(17) 且静止时允许发 /GAIT
+        if motion_state != STATE_RL_CONTROL:
+            return None, False
+        if not is_stationary:
+            return None, False
+
+        # 判断本步需要下发的步态码
+        if self.reset_via_basic and self.target_gait != GAIT_STANDARD_BASIC:
+            if active_gait == GAIT_STANDARD_BASIC:
+                self.basic_reset_done = True
+            desired = self.target_gait if self.basic_reset_done else GAIT_STANDARD_BASIC
+        else:
+            desired = self.target_gait
+
+        if (
+            self.last_sent_gait != desired
+            or (now_mono - self.last_send_mono) >= self.retry_interval_sec
+        ):
+            self.last_send_mono = now_mono
+            self.last_sent_gait = desired
+            return desired, False
+
+        return None, False
+
+
+def evaluate_zone_motion_profile(
+    robot_xyz,
+    stairwell_zones,
+    flat_limits,
+    stair_limits,
+    flat_gait=GAIT_AGILE_STAIR,
+    margin_xy=0.25,
+    margin_z=0.35,
+):
+    """根据当前位姿与楼梯间三维坐标框，评估是否进入楼梯区并返回对应的目标步态与限速。"""
+    if robot_xyz is not None and stairwell_zones:
+        active = find_active_stairwell_zone(
+            robot_xyz[0],
+            robot_xyz[1],
+            robot_xyz[2],
+            stairwell_zones,
+            margin_xy=margin_xy,
+            margin_z=margin_z,
+        )
+        if active is not None:
+            return {
+                "in_stairwell": True,
+                "active_zone_id": active.get("id", ""),
+                "active_zone_name": active.get("name", ""),
+                "profile": "stairwell",
+                "target_gait": GAIT_AGILE_STAIR,
+                "limits": tuple(float(v) for v in stair_limits),
+            }
+    return {
+        "in_stairwell": False,
+        "active_zone_id": "",
+        "active_zone_name": "",
+        "profile": "flat",
+        "target_gait": parse_gait_code(flat_gait, GAIT_AGILE_STAIR),
+        "limits": tuple(float(v) for v in flat_limits),
+    }
 
 
 def apply_deadzone(value, deadzone, stop_epsilon, max_abs, mode="lift"):
@@ -126,6 +307,22 @@ def _extract_motion_info_state_gait(msg):
     return state_val, gait_val
 
 
+def _extract_motion_info_velocities(msg):
+    """读取 MotionInfo 中上报的实测底盘速度 (vel_x, vel_y, vel_yaw)。"""
+    data = getattr(msg, "data", None)
+    if data is None:
+        return None
+    try:
+        vx = float(getattr(data, "vel_x", 0.0))
+        vy = float(getattr(data, "vel_y", 0.0))
+        vyaw = float(getattr(data, "vel_yaw", 0.0))
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vyaw)):
+        return None
+    return (vx, vy, vyaw)
+
+
 class TwistToNavCmdBridge(Node):
     """将 closed_loop_controller 的 /cmd_vel 安全桥接至 M20 /NAV_CMD 的 ROS 2 节点。"""
 
@@ -134,23 +331,58 @@ class TwistToNavCmdBridge(Node):
 
         self.cmd_vel_topic = str(self.declare_parameter("cmd_vel_topic", "/cmd_vel").value)
         self.nav_cmd_topic = str(self.declare_parameter("nav_cmd_topic", "/NAV_CMD").value)
+        self.gait_cmd_topic = str(self.declare_parameter("gait_cmd_topic", "/GAIT").value)
         self.dryrun_topic = str(self.declare_parameter("dryrun_topic", "/cmd_vel_dryrun").value)
         self.motion_info_topic = str(self.declare_parameter("motion_info_topic", "/MOTION_INFO").value)
         self.motion_state_topic = str(self.declare_parameter("motion_state_topic", "/MOTION_STATE").value)
         self.hes_status_topic = str(self.declare_parameter("hes_status_topic", "/HES_STATUS").value)
+        self.editor_estop_topic = str(self.declare_parameter("editor_estop_topic", "/m20/editor_estop").value)
+        self.bridge_status_topic = str(self.declare_parameter("bridge_status_topic", "/m20/bridge_status").value)
+        self.odom_topic = str(self.declare_parameter("odom_topic", "/lio/odom").value)
+        self.stairwell_zones_topic = str(
+            self.declare_parameter("stairwell_zones_topic", "/m20/stairwell_zones").value
+        )
 
         self.dryrun = bool(self.declare_parameter("dryrun", True).value)
         self.publish_rate_hz = float(self.declare_parameter("publish_rate_hz", 20.0).value)
         self.cmd_timeout_sec = float(self.declare_parameter("cmd_timeout_sec", 0.40).value)
         self.default_gait = str(self.declare_parameter("default_gait", "stair").value)
+        self.auto_set_gait = bool(self.declare_parameter("auto_set_gait", True).value)
+        self.target_gait_str = str(self.declare_parameter("target_gait", self.default_gait).value)
+        self.gait_reset_via_basic = bool(self.declare_parameter("gait_reset_via_basic", True).value)
+        self.gait_retry_interval_sec = float(self.declare_parameter("gait_retry_interval_sec", 1.0).value)
+        self.require_gait_confirmed = bool(self.declare_parameter("require_gait_confirmed", True).value)
+
+        # 楼梯间三维坐标框自适应爬楼模式参数
+        self.zone_adaptive_mode = bool(self.declare_parameter("zone_adaptive_mode", True).value)
+        self.flat_zone_gait_code = parse_gait_code(
+            str(self.declare_parameter("flat_zone_gait", self.target_gait_str or self.default_gait).value),
+            GAIT_AGILE_STAIR,
+        )
+        self.stair_zone_margin_xy = float(self.declare_parameter("stair_zone_margin_xy", 0.25).value)
+        self.stair_zone_margin_z = float(self.declare_parameter("stair_zone_margin_z", 0.35).value)
+        self.stair_max_vx = float(self.declare_parameter("stair_max_vx", 0.38).value)
+        self.stair_max_vy = float(self.declare_parameter("stair_max_vy", 0.35).value)
+        self.stair_max_vyaw = float(self.declare_parameter("stair_max_vyaw", 0.55).value)
+        raw_zones_json = str(self.declare_parameter("stairwell_zones_json", "[]").value)
+        self.stairwell_zones = []
+        try:
+            parsed_zones = json.loads(raw_zones_json)
+            if isinstance(parsed_zones, list):
+                self.stairwell_zones = [normalize_stairwell_zone(z) for z in parsed_zones if isinstance(z, dict)]
+        except Exception:
+            self.stairwell_zones = []
+
         self.deadzone_mode = str(self.declare_parameter("deadzone_mode", "lift").value)
-        self.stop_epsilon_xy = float(self.declare_parameter("stop_epsilon_xy", 0.03).value)
-        self.stop_epsilon_yaw = float(self.declare_parameter("stop_epsilon_yaw", 0.05).value)
+        self.stop_epsilon_xy = float(self.declare_parameter("stop_epsilon_xy", 0.06).value)
+        self.stop_epsilon_x = float(self.declare_parameter("stop_epsilon_x", self.stop_epsilon_xy).value)
+        self.stop_epsilon_y = float(self.declare_parameter("stop_epsilon_y", 0.12).value)
+        self.stop_epsilon_yaw = float(self.declare_parameter("stop_epsilon_yaw", 0.12).value)
         self.require_rl_state = bool(self.declare_parameter("require_rl_state", True).value)
 
-        # 安全速度上限（注意需 >= 目标步态死区，否则该轴永远无法起动）
+        # 保守安全速度上限（敏捷-楼梯 0x3003 有效区间: vx>=0.15, vy>=0.30, vyaw>=0.40）
         self.max_vx = float(self.declare_parameter("max_vx", 0.45).value)
-        self.max_vy = float(self.declare_parameter("max_vy", 0.35).value)
+        self.max_vy = float(self.declare_parameter("max_vy", 0.40).value)
         self.max_vyaw = float(self.declare_parameter("max_vyaw", 0.65).value)
 
         # 变化率上限 (m/s^2, rad/s^2)
@@ -158,29 +390,66 @@ class TwistToNavCmdBridge(Node):
         self.max_acc_y = float(self.declare_parameter("max_acc_y", 0.8).value)
         self.max_acc_yaw = float(self.declare_parameter("max_acc_yaw", 1.5).value)
 
+        self.gait_sm = GaitSwitchStateMachine(
+            target_gait=self.target_gait_str or self.default_gait,
+            enabled=self.auto_set_gait,
+            reset_via_basic=self.gait_reset_via_basic,
+            retry_interval_sec=self.gait_retry_interval_sec,
+        )
+
         self.latest_cmd = (0.0, 0.0, 0.0)
         self.last_cmd_mono = 0.0
         self.has_cmd = False
 
         self.current_out = (0.0, 0.0, 0.0)
         self.last_tick_mono = time.monotonic()
+        self.last_status_mono = 0.0
         self.frame_seq = 0
+        self.gait_seq = 0
 
         self.motion_state = None
+        self.prev_motion_state = None
         self.active_gait = None
+        self.measured_vel = (0.0, 0.0, 0.0)
+        self.has_motion_info = False
         self.soft_estop_active = False
         self.hard_estop_active = False
+        self.editor_estop_active = False
+        self.latest_odom_xyz = None
+        self.in_stairwell = False
+        self.active_stairwell_zone_id = ""
+        self.active_stairwell_zone_name = ""
+        self.active_speed_profile = "flat"
+        self.active_limits = (self.max_vx, self.max_vy, self.max_vyaw)
 
         self.cmd_sub = self.create_subscription(
             Twist, self.cmd_vel_topic, self._cmd_callback, 10
         )
+        self.editor_estop_sub = self.create_subscription(
+            Bool, self.editor_estop_topic, self._editor_estop_callback, 10
+        )
+        self.odom_sub = self.create_subscription(
+            Odometry, self.odom_topic, self._odom_callback, qos_profile_sensor_data
+        )
+        zone_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.stairwell_zones_sub = self.create_subscription(
+            String, self.stairwell_zones_topic, self._stairwell_zones_callback, zone_qos
+        )
         self.dryrun_pub = self.create_publisher(Twist, self.dryrun_topic, 10)
+        self.status_pub = self.create_publisher(String, self.bridge_status_topic, 10)
 
         self.nav_cmd_pub = None
+        self.gait_cmd_pub = None
         if DRDDS_AVAILABLE:
             reliable_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
             if not self.dryrun:
                 self.nav_cmd_pub = self.create_publisher(NavCmd, self.nav_cmd_topic, reliable_qos)
+                if self.auto_set_gait and Gait is not None:
+                    self.gait_cmd_pub = self.create_publisher(Gait, self.gait_cmd_topic, reliable_qos)
             self.motion_info_sub = self.create_subscription(
                 MotionInfo, self.motion_info_topic, self._motion_info_callback, qos_profile_sensor_data
             )
@@ -202,7 +471,10 @@ class TwistToNavCmdBridge(Node):
             f"TwistToNavCmdBridge ready: in='{self.cmd_vel_topic}', "
             f"out='{'DRYRUN:' + self.dryrun_topic if self.dryrun else self.nav_cmd_topic}', "
             f"rate={self.publish_rate_hz:.1f}Hz, timeout={self.cmd_timeout_sec:.2f}s, "
-            f"default_gait={self.default_gait}, limits=({self.max_vx:.2f}, {self.max_vy:.2f}, {self.max_vyaw:.2f})"
+            f"target_gait={GAIT_NAMES.get(self.gait_sm.target_gait, hex(self.gait_sm.target_gait))} "
+            f"(auto_set={self.auto_set_gait}), "
+            f"limits=(vx<={self.max_vx:.2f}, vy<={self.max_vy:.2f}, vyaw<={self.max_vyaw:.2f}), "
+            f"eps=({self.stop_epsilon_x:.2f}, {self.stop_epsilon_y:.2f}, {self.stop_epsilon_yaw:.2f})"
         )
 
     def _cmd_callback(self, msg):
@@ -215,9 +487,43 @@ class TwistToNavCmdBridge(Node):
         self.last_cmd_mono = time.monotonic()
         self.has_cmd = True
 
+    def _editor_estop_callback(self, msg):
+        triggered = bool(msg.data)
+        if triggered and not self.editor_estop_active:
+            self.get_logger().error("Web editor software E-stop triggered! Zeroing /NAV_CMD.")
+        elif not triggered and self.editor_estop_active:
+            self.get_logger().info("Web editor software E-stop cleared.")
+        self.editor_estop_active = triggered
+
+    def _odom_callback(self, msg):
+        p = msg.pose.pose.position
+        if math.isfinite(p.x) and math.isfinite(p.y) and math.isfinite(p.z):
+            self.latest_odom_xyz = (float(p.x), float(p.y), float(p.z))
+
+    def _stairwell_zones_callback(self, msg):
+        try:
+            payload = json.loads(msg.data)
+            raw_list = payload.get("zones", []) if isinstance(payload, dict) else payload
+            if isinstance(raw_list, list):
+                self.stairwell_zones = [
+                    normalize_stairwell_zone(z) for z in raw_list if isinstance(z, dict)
+                ]
+                self.get_logger().info(
+                    f"Updated {len(self.stairwell_zones)} stairwell zone(s) from {self.stairwell_zones_topic}"
+                )
+        except Exception as exc:
+            self.get_logger().warning(f"Failed to parse stairwell zones JSON: {exc}")
+
     def _motion_info_callback(self, msg):
+        self.has_motion_info = True
         state_val, gait_val = _extract_motion_info_state_gait(msg)
+        vel = _extract_motion_info_velocities(msg)
+        if vel is not None:
+            self.measured_vel = vel
         if state_val is not None:
+            if self.prev_motion_state != STATE_RL_CONTROL and state_val == STATE_RL_CONTROL:
+                self.gait_sm.reset_for_new_rl_session()
+            self.prev_motion_state = state_val
             self.motion_state = state_val
             if state_val == STATE_SOFT_ESTOP:
                 self.soft_estop_active = True
@@ -231,6 +537,9 @@ class TwistToNavCmdBridge(Node):
         if data is None or not hasattr(data, "state"):
             return
         state_val = int(data.state)
+        if self.prev_motion_state != STATE_RL_CONTROL and state_val == STATE_RL_CONTROL:
+            self.gait_sm.reset_for_new_rl_session()
+        self.prev_motion_state = state_val
         self.motion_state = state_val
         if state_val == STATE_SOFT_ESTOP:
             self.soft_estop_active = True
@@ -247,16 +556,45 @@ class TwistToNavCmdBridge(Node):
             self.get_logger().error("Hardware E-stop (/HES_STATUS=1) triggered! Zeroing /NAV_CMD.")
         self.hard_estop_active = triggered
 
+    def _is_robot_stationary(self):
+        out_still = (
+            abs(self.current_out[0]) < 1e-3
+            and abs(self.current_out[1]) < 1e-3
+            and abs(self.current_out[2]) < 1e-3
+        )
+        meas_still = (
+            abs(self.measured_vel[0]) < 0.05
+            and abs(self.measured_vel[1]) < 0.05
+            and abs(self.measured_vel[2]) < 0.08
+        )
+        return out_still and meas_still
+
+    def _publish_gait(self, gait_code):
+        if self.dryrun or self.gait_cmd_pub is None or Gait is None:
+            return
+        self.gait_seq += 1
+        now_msg = self.get_clock().now().to_msg()
+        msg = Gait()
+        msg.header.frame_id = self.gait_seq
+        msg.header.timestamp.sec = int(now_msg.sec)
+        msg.header.timestamp.nsec = int(now_msg.nanosec)
+        msg.data.gait = int(gait_code)
+        self.gait_cmd_pub.publish(msg)
+        self.get_logger().info(
+            f"Published /GAIT request: {GAIT_NAMES.get(gait_code, hex(gait_code))} "
+            f"(current={GAIT_NAMES.get(self.active_gait, str(self.active_gait))})"
+        )
+
     def _compute_safe_command(self, now_mono):
         dt = max(0.0, min(0.5, now_mono - self.last_tick_mono))
         self.last_tick_mono = now_mono
 
-        # 1. 硬/软急停或非 RL 控制状态：立即归零（不走斜坡）
-        if self.hard_estop_active or self.soft_estop_active:
+        # 1. 硬/软急停或编辑器软件急停：立即归零（不走斜坡）
+        if self.hard_estop_active or self.soft_estop_active or self.editor_estop_active:
             self.current_out = (0.0, 0.0, 0.0)
             self.get_logger().warning(
-                "E-stop active (hard=%s, soft=%s); publishing zero velocity"
-                % (self.hard_estop_active, self.soft_estop_active),
+                "E-stop active (hard=%s, soft=%s, editor=%s); publishing zero velocity"
+                % (self.hard_estop_active, self.soft_estop_active, self.editor_estop_active),
                 throttle_duration_sec=2.0,
             )
             return self.current_out
@@ -269,19 +607,86 @@ class TwistToNavCmdBridge(Node):
             )
             return self.current_out
 
-        # 2. 输入超时看门狗：立即归零
+        # 1.5 楼梯间坐标范围自适应判断（进入楼梯间时强制切/保持 0x3003 楼梯步态并收紧爬楼速度上限）
+        eff_max_vx, eff_max_vy, eff_max_vyaw = self.max_vx, self.max_vy, self.max_vyaw
+        if self.zone_adaptive_mode and self.stairwell_zones:
+            zone_eval = evaluate_zone_motion_profile(
+                robot_xyz=self.latest_odom_xyz,
+                stairwell_zones=self.stairwell_zones,
+                flat_limits=(self.max_vx, self.max_vy, self.max_vyaw),
+                stair_limits=(
+                    min(self.max_vx, self.stair_max_vx),
+                    min(self.max_vy, self.stair_max_vy),
+                    min(self.max_vyaw, self.stair_max_vyaw),
+                ),
+                flat_gait=self.flat_zone_gait_code,
+                margin_xy=self.stair_zone_margin_xy,
+                margin_z=self.stair_zone_margin_z,
+            )
+            prev_in_stair = self.in_stairwell
+            self.in_stairwell = zone_eval["in_stairwell"]
+            self.active_stairwell_zone_id = zone_eval["active_zone_id"]
+            self.active_stairwell_zone_name = zone_eval["active_zone_name"]
+            self.active_speed_profile = zone_eval["profile"]
+            eff_max_vx, eff_max_vy, eff_max_vyaw = zone_eval["limits"]
+            self.active_limits = zone_eval["limits"]
+            if self.auto_set_gait:
+                self.gait_sm.set_target_gait(zone_eval["target_gait"])
+            if self.in_stairwell and not prev_in_stair:
+                self.get_logger().info(
+                    f"Entered stairwell zone '{self.active_stairwell_zone_name}' -> "
+                    f"enforcing 0x3003 stair gait & limits=({eff_max_vx:.2f}, {eff_max_vy:.2f}, {eff_max_vyaw:.2f})"
+                )
+            elif not self.in_stairwell and prev_in_stair:
+                self.get_logger().info(
+                    f"Exited stairwell zone -> restored flat limits=({eff_max_vx:.2f}, {eff_max_vy:.2f}, {eff_max_vyaw:.2f})"
+                )
+        else:
+            self.in_stairwell = False
+            self.active_stairwell_zone_id = ""
+            self.active_stairwell_zone_name = ""
+            self.active_speed_profile = "flat"
+            self.active_limits = (eff_max_vx, eff_max_vy, eff_max_vyaw)
+
+        # 2. 自动步态切换（敏捷-楼梯 0x3003）：仅在非 dryrun、RL(17) 且静止时下发 /GAIT
+        if self.auto_set_gait and not self.dryrun:
+            # 若在进入楼梯间瞬间尚处于非目标步态，先停稳归零再安全发 /GAIT
+            if self.active_gait is not None and self.active_gait != self.gait_sm.target_gait:
+                if not self._is_robot_stationary():
+                    self.current_out = (0.0, 0.0, 0.0)
+                    return self.current_out
+            gait_to_send, gait_ready = self.gait_sm.step(
+                now_mono=now_mono,
+                motion_state=self.motion_state,
+                active_gait=self.active_gait,
+                is_stationary=self._is_robot_stationary(),
+                dryrun=self.dryrun,
+            )
+            if gait_to_send is not None:
+                self._publish_gait(gait_to_send)
+            if self.require_gait_confirmed and self.has_motion_info and not gait_ready:
+                self.current_out = (0.0, 0.0, 0.0)
+                self.get_logger().info(
+                    f"Waiting for gait {GAIT_NAMES.get(self.gait_sm.target_gait, hex(self.gait_sm.target_gait))} "
+                    f"(current={GAIT_NAMES.get(self.active_gait, str(self.active_gait))}, state={self.motion_state}); "
+                    "holding zero /NAV_CMD",
+                    throttle_duration_sec=2.0,
+                )
+                return self.current_out
+
+        # 3. 输入超时看门狗：立即归零
         if not self.has_cmd or (now_mono - self.last_cmd_mono) > self.cmd_timeout_sec:
             self.current_out = (0.0, 0.0, 0.0)
             return self.current_out
 
-        # 3. 步态死区适配 + 安全限幅
+        # 4. 步态死区适配 + 安全限幅（分轴 stop_epsilon 防止微小横向/偏航误差触发死区抖动）
         dz_x, dz_y, dz_yaw = select_gait_deadzones(self.active_gait, self.default_gait)
         raw_x, raw_y, raw_yaw = self.latest_cmd
-        tgt_x = apply_deadzone(raw_x, dz_x, self.stop_epsilon_xy, self.max_vx, self.deadzone_mode)
-        tgt_y = apply_deadzone(raw_y, dz_y, self.stop_epsilon_xy, self.max_vy, self.deadzone_mode)
-        tgt_yaw = apply_deadzone(raw_yaw, dz_yaw, self.stop_epsilon_yaw, self.max_vyaw, self.deadzone_mode)
+        tgt_x = apply_deadzone(raw_x, dz_x, self.stop_epsilon_x, eff_max_vx, self.deadzone_mode)
+        tgt_y = apply_deadzone(raw_y, dz_y, self.stop_epsilon_y, eff_max_vy, self.deadzone_mode)
+        tgt_yaw = apply_deadzone(raw_yaw, dz_yaw, self.stop_epsilon_yaw, eff_max_vyaw, self.deadzone_mode)
 
-        # 4. 变化率限制（目标为 0 时直接归零保证迅速制动）
+        # 5. 变化率限制（目标为 0 时直接归零保证迅速制动）
         out_x = 0.0 if tgt_x == 0.0 else apply_rate_limit(self.current_out[0], tgt_x, self.max_acc_x, dt)
         out_y = 0.0 if tgt_y == 0.0 else apply_rate_limit(self.current_out[1], tgt_y, self.max_acc_y, dt)
         out_yaw = 0.0 if tgt_yaw == 0.0 else apply_rate_limit(self.current_out[2], tgt_yaw, self.max_acc_yaw, dt)
@@ -289,8 +694,41 @@ class TwistToNavCmdBridge(Node):
         self.current_out = (out_x, out_y, out_yaw)
         return self.current_out
 
+    def _maybe_publish_status(self, now_mono):
+        if (now_mono - self.last_status_mono) < 0.5:
+            return
+        self.last_status_mono = now_mono
+        dz_x, dz_y, dz_yaw = select_gait_deadzones(self.active_gait, self.default_gait)
+        payload = {
+            "dryrun": self.dryrun,
+            "motion_state": self.motion_state,
+            "has_motion_info": self.has_motion_info,
+            "active_gait": self.active_gait,
+            "active_gait_name": GAIT_NAMES.get(self.active_gait, "unknown"),
+            "target_gait": self.gait_sm.target_gait,
+            "target_gait_name": GAIT_NAMES.get(self.gait_sm.target_gait, hex(self.gait_sm.target_gait)),
+            "auto_set_gait": self.auto_set_gait,
+            "gait_confirmed": self.gait_sm.confirmed,
+            "hard_estop": self.hard_estop_active,
+            "soft_estop": self.soft_estop_active,
+            "editor_estop": self.editor_estop_active,
+            "deadzone": [dz_x, dz_y, dz_yaw],
+            "limits": [round(v, 3) for v in self.active_limits],
+            "cmd_out": [round(v, 3) for v in self.current_out],
+            "in_stairwell": self.in_stairwell,
+            "active_stairwell_zone_id": self.active_stairwell_zone_id,
+            "active_stairwell_zone_name": self.active_stairwell_zone_name,
+            "stairwell_zone_count": len(self.stairwell_zones),
+            "active_speed_profile": self.active_speed_profile,
+        }
+        msg = String()
+        msg.data = json.dumps(payload, ensure_ascii=False)
+        self.status_pub.publish(msg)
+
     def _on_timer(self):
-        vx, vy, vyaw = self._compute_safe_command(time.monotonic())
+        now_mono = time.monotonic()
+        vx, vy, vyaw = self._compute_safe_command(now_mono)
+        self._maybe_publish_status(now_mono)
 
         if self.dryrun:
             twist = Twist()

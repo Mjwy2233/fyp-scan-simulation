@@ -1,0 +1,147 @@
+================================================================================
+山猫 M20 Pro · 多楼层 Super-LIO + Mode 3 楼梯自动导航标准化命令手册
+Lynx M20 Pro Standardized Workflow Commands (A -> B -> C -> D)
+================================================================================
+约定路径 / Hosts:
+  - GOS 机载主板 (运行本仓库 Docker 容器):  10.21.31.104  (代码: /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2)
+  - NOS 导航主板 (需在 D 阶段停原厂规划):   10.21.31.106
+  - GOS 持久化数据目录 (容器内映射为 /ws/data):
+      地图: /ws/data/maps/*.pcd
+      路线: /ws/data/routes/*.yaml
+      楼梯框: /ws/data/routes/<map_stem>.stairwell_zones.json
+      日志: /ws/data/logs/*.log
+  - 电脑 WSL 本地仓库路径:
+      /mnt/c/Users/MJWY2/Desktop/FYP/scan2/SCAN-Planner-Ros2
+
+================================================================================
+A. map recording  (GOS 机载建图 · 防断网后台运行)
+================================================================================
+[建图前现场必检]
+  1) 把 1F / 2F / 3F 楼梯间防火门全部用门挡撑到全开，切勿在扫图过程中开关门！
+  2) 操作员站在狗正后方 >= 1.5 m 跟随（避免遮挡后雷达并在原点留下残影）。
+  3) 先在 1F 宽阔大厅/走廊静止站立 5 秒完成重力对齐，再匀速缓慢行走（建议 <= 0.35 m/s）。
+
+[A1. SSH 登录 GOS 并启动持久容器 + /m20/imu 转发]
+ssh user@10.21.31.104
+cd /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2
+./scripts/m20_gos.sh up
+
+[A2. (仅在改过配置/代码后执行) 容器内增量编译]
+./scripts/m20_gos.sh build
+
+[A3. 传感器门禁体检 (确认 /LIDAR/POINTS ~10Hz、/m20/imu ~200Hz)]
+./scripts/m20_gos.sh check 5
+
+[A4. 开始后台建图 + rosbag2 录包 (示例图名: building_1f_3f)]
+./scripts/m20_gos.sh map-start building_1f_3f
+# 观察日志确认 Super-LIO 已初始化完成、静止 5 秒后再遥控走 1F大厅 -> 楼梯 -> 2F -> 楼梯 -> 3F走廊
+./scripts/m20_gos.sh logs step0
+
+[A5. 走完路线后优雅存图 + 自动跑 validate_map.py 校验]
+./scripts/m20_gos.sh map-stop building_1f_3f
+./scripts/m20_gos.sh status
+
+[A6. (可选) 将新录地图拉回电脑 WSL 做离线选点与仿真验证]
+scp user@10.21.31.104:/var/opt/robot/data/fyp_nav_ws/data/maps/building_1f_3f.pcd \
+    /mnt/c/Users/MJWY2/Desktop/FYP/scan2/maps/runs_1209/
+
+
+================================================================================
+B. waypoints select  (Web 地图分层选点 + 自动生成楼梯间 3D 路径)
+================================================================================
+[方式 1: 电脑端 WSL 离线选点 (推荐，最流畅，浏览器打开 http://127.0.0.1:8088)]
+python3 /mnt/c/Users/MJWY2/Desktop/FYP/scan2/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/map_route_editor.py \
+  --pcd /mnt/c/Users/MJWY2/Desktop/FYP/scan2/maps/runs_1209/stair_new2_204719.pcd \
+  --maps-dir /mnt/c/Users/MJWY2/Desktop/FYP/scan2/maps/runs_1209 \
+  --routes-dir /mnt/c/Users/MJWY2/Desktop/FYP/scan2/routes \
+  --body-height 0.45 --offline --port 8088
+
+[方式 2: 直接在 GOS 机载端启动 Web 选点器 (连狗 WiFi 后打开 http://10.21.31.104:8088)]
+./scripts/m20_gos.sh editor building_1f_3f.pcd 8088
+
+[网页内 4 步标准化选点操作]
+  1) 核对自动识别的楼层数 (1F/2F/3F...) 与层高 ΔH；
+  2) 检查各相邻楼层的楼梯间范围框 + 标定各层楼梯口 stair1 / stair2 / stair3 -> 点击“自动生成楼梯路径”；
+  3) 点顶部 “✏️ 选平层路径”：在 1F 点击起点/途经点，再切到 3F 点击途经点/终点 -> 点击“🔗 一键联通各楼层路径”；
+  4) 核对底部 S-Z 高程剖面与校验结果 -> 点击 “💾 保存 YAML” (或 “⇄ 双保存” 同时生成返程路线)。
+     * 离线选完后把 YAML 和 .stairwell_zones.json 传回 GOS:
+scp /mnt/c/Users/MJWY2/Desktop/FYP/scan2/routes/route_1f_3f.yaml \
+    /mnt/c/Users/MJWY2/Desktop/FYP/scan2/routes/*.stairwell_zones.json \
+    user@10.21.31.104:/var/opt/robot/data/fyp_nav_ws/data/routes/
+
+
+================================================================================
+C. waypoints validate  (静态路线校验 + 真实 Mode 3 质点闭环仿真验证)
+================================================================================
+[C1. 静态几何/坡度/包围盒校验 (validate_route.py)]
+source /opt/ros/humble/setup.bash
+source /mnt/c/Users/MJWY2/Desktop/FYP/scan2/SCAN-Planner-Ros2/install/setup.bash
+
+python3 /mnt/c/Users/MJWY2/Desktop/FYP/scan2/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/validate_route.py \
+  --route /mnt/c/Users/MJWY2/Desktop/FYP/scan2/routes/route_1f_3f.yaml \
+  --pcd /mnt/c/Users/MJWY2/Desktop/FYP/scan2/maps/runs_1209/stair_new2_204719.pcd \
+  --expected-frame world
+
+[C2. 真实 C++ SCAN-Planner Mode 3 + closed_loop_controller 质点闭环仿真 + 录 GIF]
+# 检验: 实时局部 B-spline 重规划次数、楼梯转角原地转向冻结、3D 跟踪 RMSE、是否到达 3F 终点
+python3 /mnt/c/Users/MJWY2/Desktop/FYP/scan2/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/sim_mode3_route.py \
+  --pcd /mnt/c/Users/MJWY2/Desktop/FYP/scan2/maps/runs_1209/stair_new2_204719.pcd \
+  --route /mnt/c/Users/MJWY2/Desktop/FYP/scan2/routes/route_1f_3f.yaml \
+  --body-height 0.50 --max-vx 0.45 --max-vy 0.35 --max-vyaw 0.65 \
+  --planning-horizon 2.0 --z-up 0.10 \
+  --output-gif /mnt/c/Users/MJWY2/Desktop/FYP/scan2/routes/mode3_1f_3f_sim.gif \
+  --output-png /mnt/c/Users/MJWY2/Desktop/FYP/scan2/routes/mode3_1f_3f_sim.png
+# 注: 若对旧图(建图时未撑开防火门导致门洞残影封死)做纯路线跟踪验证，可追加 --clear-door-radius 0.50
+
+[C3. 单元测试回归 (23 项核心单元测试)]
+python3 -m pytest -q \
+  /mnt/c/Users/MJWY2/Desktop/FYP/scan2/SCAN-Planner-Ros2/src/planner/plan_manage/test/test_m20_pipeline_unit.py \
+  /mnt/c/Users/MJWY2/Desktop/FYP/scan2/SCAN-Planner-Ros2/src/planner/plan_manage/test/test_reference_path_publisher_unit.py
+
+
+================================================================================
+D. auto mode3  (M20 真机全自动 Mode 3 · 敏捷-楼梯步态 0x3003)
+================================================================================
+[D0. 实车安全前提 (发车前逐条确认)]
+  1) 停止 NOS 主板 (10.21.31.106) 原厂导航规划服务，防止与我们的 /NAV_CMD 冲突:
+     ssh user@10.21.31.106 "sudo systemctl stop planner.service"
+  2) 机器狗放在先验地图起点附近，遥控器切入【导航模式 + RL(17)】并保持静止。
+  3) 安全员全程手持遥控器随时准备拍急停 / 切回手动接管。
+  4) 确认楼梯间防火门已完全敞开。
+
+[D1. S1b 空跑验证 (先不发 /NAV_CMD，仅发 /cmd_vel_dryrun，检查重定位与轨迹)]
+cd /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2
+./scripts/m20_gos.sh nav-dryrun \
+  --pcd building_1f_3f.pcd \
+  --route route_1f_3f.yaml \
+  --gait stair --auto-gait true --port 8088
+# 浏览器打开 http://10.21.31.104:8088 查看 /lio/odom 重定位位姿 & 蓝色 /planning/bspline 曲线
+# 若起跑点不在建图原点，可在网页点“🧭 设起点/重定位”下发 3D /initialpose
+./scripts/m20_gos.sh logs step1
+
+[D2. S2-S5 真机闭环上路 (默认敏捷-楼梯 0x3003; 进楼梯框自动锁低速 vx<=0.32/vy<=0.25/vyaw<=0.45)]
+# 方式 2a: 加载预先验证好的完整 1F->3F YAML 自动发车:
+./scripts/m20_gos.sh nav-live \
+  --pcd building_1f_3f.pcd \
+  --route route_1f_3f.yaml \
+  --gait stair --auto-gait true --port 8088
+
+# 方式 2b: 不预传 --route，机器狗原地待命，通过网页 http://10.21.31.104:8088 实时选点下发 /initial_path:
+./scripts/m20_gos.sh nav-live \
+  --pcd building_1f_3f.pcd \
+  --gait stair --auto-gait true --port 8088
+
+[D3. 运行中监控与急停]
+./scripts/m20_gos.sh logs step1          # 查看规划/桥接/步态切换日志
+./scripts/m20_gos.sh status              # 查看所有活跃节点状态
+# 急停三选一: 1) 网页右上角红色“⛔ 急停”按钮  2) 手持遥控器急停  3) ./scripts/m20_gos.sh stop
+
+
+================================================================================
+E. 收尾 / 清理命令
+================================================================================
+./scripts/m20_gos.sh stop                # 优雅停止建图/重定位/导航 (保留容器与 /m20/imu)
+./scripts/m20_gos.sh down                # 停止全部节点和 IMU 转发
+# 恢复 NOS 原厂导航服务 (如需用回原厂 App 导航):
+ssh user@10.21.31.106 "sudo systemctl start planner.service"
+================================================================================

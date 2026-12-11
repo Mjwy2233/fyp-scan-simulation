@@ -27,6 +27,7 @@ import argparse
 import math
 import os
 import select
+import signal
 import sys
 import termios
 import tty
@@ -138,15 +139,17 @@ def run_interactive_recorder(args, ros_argv):
                     return
                 if not self.waypoints:
                     self.waypoints.append(pt)
-                    self.get_logger().info(f"[AUTO] #1: {pt}")
+                    self.save(quiet=True)
+                    self.get_logger().info(f"[AUTO] #1: {pt} (auto-saved)")
                 else:
                     prev = self.waypoints[-1]
                     dist = math.dist(prev, pt)
                     if dist >= self.auto_dist:
                         self.waypoints.append(pt)
+                        self.save(quiet=True)
                         self.get_logger().info(
                             f"[AUTO] #{len(self.waypoints)}: ({pt[0]:.3f}, {pt[1]:.3f}, {pt[2]:.3f}) "
-                            f"[d={dist:.2f}m, dz={pt[2]-prev[2]:+.3f}m]"
+                            f"[d={dist:.2f}m, dz={pt[2]-prev[2]:+.3f}m] (auto-saved)"
                         )
 
         def _current_ground_point(self):
@@ -179,6 +182,8 @@ def run_interactive_recorder(args, ros_argv):
                     f"Recorded #1 (start): ({pt[0]:.3f}, {pt[1]:.3f}, {pt[2]:.3f})"
                 )
             self.waypoints.append(pt)
+            # 每打一点立即原子落盘，彻底防止楼梯间 WiFi/SSH 闪断丢点
+            self.save(quiet=True)
 
         def toggle_flat_lock(self):
             if self.flat_z_lock is not None:
@@ -207,7 +212,7 @@ def run_interactive_recorder(args, ros_argv):
                     extra = f"  d={d:.2f}m dz={dz:+.3f}m slope={slope:.1f}deg"
                 print(f"  {i+1:2d}: ({pt[0]:+.3f}, {pt[1]:+.3f}, {pt[2]:+.3f}){extra}")
 
-        def save(self):
+        def save(self, quiet=False):
             content = build_reference_path_yaml(
                 self.waypoints,
                 frame_id=self.frame_id,
@@ -215,16 +220,40 @@ def run_interactive_recorder(args, ros_argv):
                 body_height=self.body_height,
             )
             atomic_write(self.output_path, content)
-            self.get_logger().info(f"Saved {len(self.waypoints)} point(s) to {self.output_path}")
+            if not quiet:
+                self.get_logger().info(f"Saved {len(self.waypoints)} point(s) to {self.output_path}")
 
         def run(self):
+            # 收到 SIGHUP / SIGTERM（如楼梯间 SSH 断线）时确保最后状态落盘退出
+            def _save_on_signal(_signum, _frame):
+                raise KeyboardInterrupt()
+
+            for sig_name in ("SIGHUP", "SIGTERM"):
+                sig = getattr(signal, sig_name, None)
+                if sig is not None:
+                    signal.signal(sig, _save_on_signal)
+
             if not sys.stdin.isatty():
-                raise RuntimeError("Interactive route recorder requires a TTY")
+                if self.auto_dist > 0.0:
+                    self.get_logger().info(
+                        f"[Mode 3 Auto Route Recorder] headless auto_dist={self.auto_dist:.2f}m -> {self.output_path}"
+                    )
+                    try:
+                        while rclpy.ok():
+                            rclpy.spin_once(self, timeout_sec=0.1)
+                    except KeyboardInterrupt:
+                        pass
+                    finally:
+                        if self.waypoints:
+                            self.save()
+                    return
+                raise RuntimeError("Interactive route recorder requires a TTY (or pass --auto-dist > 0)")
+
             print(
                 f"[Mode 3 Route Recorder] odom={self.odom_topic} | body_height={self.body_height:.3f}m | "
-                f"frame={self.frame_id} | out={self.output_path}"
+                f"frame={self.frame_id} | auto_dist={self.auto_dist:.2f}m | out={self.output_path}"
             )
-            print("Keys: Enter/Space/a=add, f=toggle flat-Z lock, u=undo, l=list, s=save, q=save+quit")
+            print("Keys: Enter/Space/a=add (auto-saved), f=toggle flat-Z lock, u=undo, l=list, s=save, q=save+quit")
             settings = termios.tcgetattr(sys.stdin)
             tty.setcbreak(sys.stdin.fileno())
             try:
@@ -240,7 +269,8 @@ def run_interactive_recorder(args, ros_argv):
                         self.toggle_flat_lock()
                     elif key == "u" and self.waypoints:
                         removed = self.waypoints.pop()
-                        self.get_logger().info(f"Undid point: {removed}")
+                        self.save(quiet=True)
+                        self.get_logger().info(f"Undid point: {removed} (auto-saved)")
                     elif key == "l":
                         self.list_points()
                     elif key == "s":
@@ -248,6 +278,9 @@ def run_interactive_recorder(args, ros_argv):
                     elif key in ("q", "\x03"):
                         self.save()
                         break
+            except KeyboardInterrupt:
+                if self.waypoints:
+                    self.save()
             finally:
                 termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
 

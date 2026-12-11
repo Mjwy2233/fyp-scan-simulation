@@ -36,7 +36,10 @@
     lio.sensor.maxrange: 60.0
     lio.sensor.filter_rate: 2
     lio.sensor.enable_downsample: true
-    lio.sensor.voxel_fliter_size: 0.3
+    # [调优批注 2026-12-06] 由 0.30 降至 0.15 m：楼梯单段净宽仅 ~1.45 m、踢面 ~0.15 m、踏面 ~0.28 m，
+    #   原 0.30 m 降采样过粗会丢失台阶与墙角配准约束导致层间错位；已同步在 super_lio.h/.cpp 将
+    #   20,000 点硬上限改为动态扩容防越界，0.15 m 在室内楼梯约 3k-6k 点/帧，兼顾精度与 RK3588 实时性。
+    lio.sensor.voxel_fliter_size: 0.15
     lio.sensor.gravity_norm: 9.81
     lio.sensor.imu_type: 1
     lio.sensor.imu_na: 0.1
@@ -56,9 +59,14 @@
     lio.extrinsic.odom_robo: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
     lio.hash_map.hash_capacity: 20000000
-    lio.hash_map.vox_resolution: 0.3
+    # [调优批注 2026-12-06] 由 0.30 降至 0.20 m：OctVoxMap 内部八等分为 0.10 m 子体素（与子体素内部
+    #   0.10 m 融合阈值对齐），更贴合楼梯台阶尺度；已同步在 OctVoxMap.hpp 按 resolution_/0.5 缩放
+    #   HKNN 早停距离表 orders_min_dis2，避免近邻搜索提前截断。不宜继续低于 0.15 m 以免搜索半径过窄。
+    lio.hash_map.vox_resolution: 0.20
 
     lio.kf.kf_type: 0
+    # [批注 2026-12-06] 保持 4 次：ESKF.cpp 在 iter > 2 时写死冻结 KNN 近邻与平面重拟合，
+    #   且在增量 < kf_quit_eps (0.001) 时提前退出；200 Hz IMU 先验下 2-3 轮即可收敛，盲目调大无额外重匹配收益。
     lio.kf.kf_max_iterations: 4
     lio.kf.kf_align_gravity: true
     lio.kf.kf_quit_eps: 0.001

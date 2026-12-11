@@ -40,10 +40,16 @@ step1_navigation:
     # 启用 Twist -> /NAV_CMD 桥接节点；首次上机默认 bridge_dryrun=true（仅发 /cmd_vel_dryrun）
     enable_nav_cmd_bridge: true
     bridge_dryrun: true
+    # Mode 3 统一默认使用敏捷-楼梯步态 (0x3003)，并在非 dryrun RL 静止时自动通过 /GAIT 切换
+    default_gait: "stair"
+    auto_set_gait: true
+    # 真机默认启用 Web 地图选点编辑器（浏览器打开 http://10.21.31.104:8088 选 x,y 定目标/编路线/急停）
+    enable_map_editor: true
+    editor_port: 8088
     # GOS 跨版本 DDS 适配：
     #   - enable_imu_relay=true 时以轻量 rmw_fastrtps_cpp 进程将 AOS /IMU 转为本机 /m20/imu
-    #   - bridge_rmw=rmw_fastrtps_cpp 让底盘桥接节点直连 AOS /MOTION_INFO,/HES_STATUS,/NAV_CMD，
-    #     同时跨 RMW 接收本机 CycloneDDS 规划器的 /cmd_vel
+    #   - bridge_rmw=rmw_fastrtps_cpp 让底盘桥接节点直连 AOS /MOTION_INFO,/HES_STATUS,/GAIT,/NAV_CMD，
+    #     同时跨 RMW 接收本机 CycloneDDS 规划器的 /cmd_vel 与编辑器 /m20/editor_estop
     enable_imu_relay: true
     bridge_rmw: "rmw_fastrtps_cpp"
 
@@ -74,10 +80,10 @@ step1_navigation:
     cloud_is_world: false
     need_extrinsic: false
 
-    # 控制器安全限幅（max_vy=0.35 > 楼梯死区 0.30；max_vyaw=0.65 > 楼梯死区 0.40）
+    # 保守安全速度上限（敏捷-楼梯 0x3003 区间: vx 0.15~0.45, vy 0.30~0.40, vyaw 0.40~0.65）
     safety_limits:
       max_vx: 0.45
-      max_vy: 0.35
+      max_vy: 0.40
       max_vyaw: 0.65
 
   # --------------------------------------------------------------------------

@@ -942,9 +942,12 @@ void ROSWrapper::set_initial_data(BASIC::SE3& init_pose, bool& flg_get_init_gues
           const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg) 
         {
           V3 init_translation;
+          const double init_z = std::isfinite(msg->pose.pose.position.z)
+                                    ? msg->pose.pose.position.z
+                                    : 0.0;
           init_translation << msg->pose.pose.position.x,
                               msg->pose.pose.position.y,
-                              0.2;
+                              init_z;
 
           double x = msg->pose.pose.orientation.x;
           double y = msg->pose.pose.orientation.y;

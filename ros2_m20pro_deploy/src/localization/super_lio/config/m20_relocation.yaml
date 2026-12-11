@@ -29,7 +29,8 @@
     lio.sensor.maxrange: 60.0
     lio.sensor.filter_rate: 2
     lio.sensor.enable_downsample: true
-    lio.sensor.voxel_fliter_size: 0.3
+    # [调优批注 2026-12-06] 由 0.30 降至 0.15 m，与 m20_mapping.yaml 保持一致，保留室内楼梯台阶与墙角配准特征。
+    lio.sensor.voxel_fliter_size: 0.15
     lio.sensor.gravity_norm: 9.81
     lio.sensor.imu_type: 1
     lio.sensor.imu_na: 0.1
@@ -45,9 +46,12 @@
     lio.extrinsic.odom_robo: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
     lio.hash_map.hash_capacity: 20000000
-    lio.hash_map.vox_resolution: 0.3
+    # [调优批注 2026-12-06] 由 0.30 降至 0.20 m（子体素 0.10 m），与先验图 0.10 m 存图分辨率精确匹配，
+    #   避免加载 0.10 m 先验 PCD 到 OctVoxMap 时发生二次粗化；已同步在 OctVoxMap.hpp 缩放 HKNN 早停阈值。
+    lio.hash_map.vox_resolution: 0.20
 
     lio.kf.kf_type: 0
+    # [批注 2026-12-06] 保持 4 次（ESKF.cpp 在 iter > 2 时冻结 KNN 重匹配，并在 < 0.001 时提前收敛退出）。
     lio.kf.kf_max_iterations: 4
     lio.kf.kf_align_gravity: true
     lio.kf.kf_quit_eps: 0.001

@@ -221,7 +221,28 @@ def _setup(context):
             if dryrun_arg != ""
             else bool(real_cfg.get("bridge_dryrun", True))
         )
-        default_gait = LaunchConfiguration("default_gait").perform(context) or "stair"
+        default_gait = (
+            LaunchConfiguration("default_gait").perform(context)
+            or str(real_cfg.get("default_gait", "stair"))
+        )
+        auto_gait_arg = LaunchConfiguration("auto_set_gait").perform(context)
+        auto_set_gait = (
+            _as_bool(auto_gait_arg)
+            if auto_gait_arg != ""
+            else bool(real_cfg.get("auto_set_gait", True))
+        )
+        editor_arg = LaunchConfiguration("enable_map_editor").perform(context)
+        enable_map_editor = (
+            _as_bool(editor_arg)
+            if editor_arg != ""
+            else bool(real_cfg.get("enable_map_editor", True))
+        )
+        editor_port = int(
+            LaunchConfiguration("editor_port").perform(context)
+            or real_cfg.get("editor_port", 8088)
+        )
+        routes_dir = LaunchConfiguration("routes_dir").perform(context) or "/ws/data/routes"
+        stair_skeleton_file = LaunchConfiguration("stair_skeleton_file").perform(context)
 
         if enable_fusion:
             lio_cloud_topic = fused_topic
@@ -280,7 +301,7 @@ def _setup(context):
         )
         safety = real_cfg.get("safety_limits", {})
         max_vx = float(safety.get("max_vx", 0.45))
-        max_vy = float(safety.get("max_vy", 0.35))
+        max_vy = float(safety.get("max_vy", 0.40))
         max_vyaw = float(safety.get("max_vyaw", 0.65))
         controller_overrides = {
             **common,
@@ -371,7 +392,7 @@ def _setup(context):
                 )
             )
 
-        # Twist -> /NAV_CMD 底盘协议桥接节点（默认 dryrun=true，仅发 /cmd_vel_dryrun）
+        # Twist -> /NAV_CMD 底盘协议桥接节点（默认 dryrun=true；live 时自动发 /GAIT 切 0x3003 楼梯步态）
         if enable_bridge:
             bridge_env = {"RMW_IMPLEMENTATION": bridge_rmw} if bridge_rmw else None
             actions.append(
@@ -386,13 +407,48 @@ def _setup(context):
                         {
                             "use_sim_time": use_sim_time,
                             "cmd_vel_topic": cmd_vel_topic,
+                            "odom_topic": body_pose_topic,
                             "dryrun": bridge_dryrun,
                             "default_gait": default_gait,
+                            "target_gait": default_gait,
+                            "auto_set_gait": auto_set_gait,
                             "max_vx": max_vx,
                             "max_vy": max_vy,
                             "max_vyaw": max_vyaw,
                         },
                     ],
+                )
+            )
+
+        # Web 俯视地图选点编辑器（浏览器打开 http://10.21.31.104:<port> 选 x,y 下发 /initial_path 与急停）
+        if enable_map_editor:
+            editor_args = [
+                "--pcd",
+                pcd_map_file,
+                "--maps-dir",
+                os.path.dirname(os.path.abspath(pcd_map_file)),
+                "--routes-dir",
+                routes_dir,
+                "--body-height",
+                f"{body_height:.4f}",
+                "--frame-id",
+                map_frame_id,
+                "--odom",
+                body_pose_topic,
+                "--port",
+                str(editor_port),
+            ]
+            if reference_path_file and os.path.isfile(reference_path_file):
+                editor_args.extend(["--route", reference_path_file])
+            if stair_skeleton_file and os.path.isfile(stair_skeleton_file):
+                editor_args.extend(["--stair-skeleton", stair_skeleton_file])
+            actions.append(
+                Node(
+                    package="scan_planner",
+                    executable="map_route_editor.py",
+                    name="map_route_editor",
+                    output="screen",
+                    arguments=editor_args,
                 )
             )
     else:
@@ -725,7 +781,17 @@ def generate_launch_description():
             DeclareLaunchArgument("bridge_dryrun", default_value="",
                                   description="桥接空跑开关 (true=仅发 /cmd_vel_dryrun, false=实发 /NAV_CMD)"),
             DeclareLaunchArgument("default_gait", default_value="stair",
-                                  description="桥接默认步态死区回退: flat (0x3002) 或 stair (0x3003)"),
+                                  description="桥接目标与默认步态: stair (0x3003 敏捷楼梯) 或 flat (0x3002 敏捷平地)"),
+            DeclareLaunchArgument("auto_set_gait", default_value="",
+                                  description="实车非 dryrun 下进入 RL 静止时是否自动发 /GAIT 切至目标步态 (默认 true)"),
+            DeclareLaunchArgument("enable_map_editor", default_value="",
+                                  description="是否启动 Web 地图选点编辑器 (真机默认 true)"),
+            DeclareLaunchArgument("editor_port", default_value="",
+                                  description="Web 地图选点编辑器监听端口 (默认 8088)"),
+            DeclareLaunchArgument("routes_dir", default_value="",
+                                  description="Mode 3 路线 YAML 目录 (默认 /ws/data/routes)"),
+            DeclareLaunchArgument("stair_skeleton_file", default_value="",
+                                  description="可选跨楼层楼梯中轴骨架 YAML 路径"),
             DeclareLaunchArgument("enable_rviz", default_value="true",
                                   description="是否启动 RViz2 (RK3588 真机建议 false)"),
             DeclareLaunchArgument("rviz_config", default_value="navigation.rviz",

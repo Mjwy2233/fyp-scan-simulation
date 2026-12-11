@@ -16,30 +16,57 @@ twist_to_nav_cmd_bridge:
     use_sim_time: false
     cmd_vel_topic: "/cmd_vel"
     nav_cmd_topic: "/NAV_CMD"
+    gait_cmd_topic: "/GAIT"
     dryrun_topic: "/cmd_vel_dryrun"
     motion_info_topic: "/MOTION_INFO"
     motion_state_topic: "/MOTION_STATE"
     hes_status_topic: "/HES_STATUS"
+    editor_estop_topic: "/m20/editor_estop"
+    bridge_status_topic: "/m20/bridge_status"
+    odom_topic: "/lio/odom"
+    stairwell_zones_topic: "/m20/stairwell_zones"
 
-    # 首次上机默认 dryrun=true（仅输出至 /cmd_vel_dryrun，不驱动底盘）；
+    # 楼梯间坐标范围自适应爬楼控制：
+    # 当 /lio/odom 进入编辑器框定的 stairwell_zone（外扩 0.25m 预进入缓冲）时，
+    # 强制切换/保持敏捷-楼梯步态 0x3003 并启用更稳健的楼梯速度上限。
+    zone_adaptive_mode: true
+    flat_zone_gait: "stair"
+    stair_zone_margin_xy: 0.25
+    stair_zone_margin_z: 0.35
+    stair_max_vx: 0.38
+    stair_max_vy: 0.35
+    stair_max_vyaw: 0.55
+
+    # 首次上机默认 dryrun=true（仅输出至 /cmd_vel_dryrun，不驱动底盘也不发 /GAIT）；
     # 确认 S1b 静态验收通过后由 launch 参数或 deploy.sh 关闭 dryrun
     dryrun: true
     publish_rate_hz: 20.0
     cmd_timeout_sec: 0.40
 
-    # 当尚未收到 /MOTION_INFO 时的默认步态死区 ("flat"=0x3002 或 "stair"=0x3003)
+    # Mode 3 统一默认步态：敏捷-楼梯 0x3003 (12291)
     default_gait: "stair"
+    # 实车非 dryrun 下进入 RL(17) 且静止时自动通过 /GAIT 切至 target_gait，确认前保持零速
+    auto_set_gait: true
+    target_gait: "stair"
+    # 按官方《运动控制(ROS2)》建议：从非 0x3003 切入时先重置为基础步态 0x1001 再切 0x3003
+    gait_reset_via_basic: true
+    gait_retry_interval_sec: 1.0
+    require_gait_confirmed: true
+
     # "lift": 将大于 stop_epsilon 且低于步态死区的非零指令抬升至死区，防止慢速纠偏被底盘忽略
     # "zero": 死区内直接清零
     deadzone_mode: "lift"
-    stop_epsilon_xy: 0.03
-    stop_epsilon_yaw: 0.05
+    # 分轴起振阈值：抑制微小横向/偏航误差被死区抬升引发左右横跳 (0x3003 死区: 0.15 / 0.30 / 0.40)
+    stop_epsilon_xy: 0.06
+    stop_epsilon_x: 0.06
+    stop_epsilon_y: 0.12
+    stop_epsilon_yaw: 0.12
     # 收到 /MOTION_INFO 后要求 state==17 (RL 控制) 才允许非零输出
     require_rl_state: true
 
-    # 首测保守限幅（max_vy=0.35 > 楼梯死区 0.30；max_vyaw=0.65 > 楼梯死区 0.40）
+    # 保守安全速度范围（vx: 0.15~0.45 m/s, vy: 0.30~0.40 m/s, vyaw: 0.40~0.65 rad/s）
     max_vx: 0.45
-    max_vy: 0.35
+    max_vy: 0.40
     max_vyaw: 0.65
 
     # 加速度 / 变化率限制 (m/s^2, rad/s^2)

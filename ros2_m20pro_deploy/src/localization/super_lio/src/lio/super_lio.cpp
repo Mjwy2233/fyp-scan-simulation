@@ -1,6 +1,7 @@
 
 #include "lio/super_lio.h"
 
+#include <algorithm>
 #include <sys/resource.h>
 #include <tbb/parallel_for.h>
 #include <tbb/blocked_range.h>
@@ -79,6 +80,10 @@ void SuperLIO::init(){
   points_world_v3_.reserve(21000);
   abcd_vec_.resize(20000);
   effect_knn_idxs_.resize(20000);
+  // [调优批注 2026-12-06] 初始化动态观测掩码与历史轨迹滑窗，支持 voxel_fliter_size 调小至 0.15 m 不越界
+  effect_mask_.assign(20000, 0);
+  effect_knn_mask_.assign(20000, 0);
+  state_history_.clear();
   voxel_grid_fliter_.setLeafSize(g_voxel_fliter_size);
 
   state_fn_ = &SuperLIO::stateWaitKFInit;
@@ -123,8 +128,10 @@ bool SuperLIO::kf_init(){
     mean_acce += (imu.acc - mean_acce) / imu_cout;
   }
 
-  /// 100 Hz for 1 second.
-  if(imu_cout < 50){
+  // [调优批注 2026-12-06] 原阈值 50 帧在 M20 的 200 Hz IMU 下仅静止采样 0.25 s，易受四足站立伺服微抖
+  // 影响导致初始重力对齐偏差 ~1°（跨楼层放大为 10+ cm 横向错位）；提升至 400 帧（200 Hz 下约 2.0 s），
+  // 契合操作规范“原地静止 5 秒”，显著稳定初始水平与陀螺零偏估计。
+  if(imu_cout < 400){
     return false;
   }
 
@@ -197,11 +204,15 @@ void SuperLIO::stateProcess(){
     time_record_.Evaluate([this](){Propagation_Undistort();}, "[Undistort]");
     time_record_.Evaluate([this]() { DownSample(); }, "[DownSample]");
     time_record_.Evaluate([this]() { Observe(); }, "[Observe]");
+    // [调优批注 2026-12-06] 每次 IESKF 更新后同步缓存后验对齐轨迹，供下一帧双雷达重叠区插值去畸变
+    cacheStateHistory();
     time_record_.Evaluate([this]() { UpdateMap(); }, "[UpdateMap]");
   }else{
     Propagation_Undistort();
     DownSample();
     Observe();
+    // [调优批注 2026-12-06] 每次 IESKF 更新后同步缓存后验对齐轨迹，供下一帧双雷达重叠区插值去畸变
+    cacheStateHistory();
     UpdateMap();
   }
   Output();
@@ -359,21 +370,90 @@ inline double get_cpu_time_seconds() {
 }
 
 
+void SuperLIO::cacheStateHistory() {
+  // [调优批注 2026-12-06] 在 IESKF Observe() 完成后，用帧末后验与先验的刚性修正量 (T_post * T_pred^-1)
+  // 对齐本帧前向传播轨迹并写入滑动历史队列 state_history_（保留 0.6 s）。当下一帧 M20 双雷达合并点云
+  // 存在帧间时间重叠 (curr_start_time < prev_end_time) 时，可无跳变地拼接出完整覆盖 [start_time, end_time]
+  // 的连续运动轨迹，根治前半段点云跳过纠偏导致的 ±5°~10° 旋转重影。
+  if (propagate_states_.empty() || cur_frame_state_begin_ >= propagate_states_.size()) {
+    return;
+  }
+
+  const SE3 T_post = kf_->GetSE3();
+  const M3 R_corr = T_post.R_ * pred_end_pose_.R_.transpose();
+  const V3 t_corr = T_post.t_ - R_corr * pred_end_pose_.t_;
+
+  for (auto& s : state_history_) {
+    s.R = R_corr * s.R;
+    s.p = R_corr * s.p + t_corr;
+    s.v = R_corr * s.v;
+    s.a = R_corr * s.a;
+  }
+
+  for (std::size_t i = cur_frame_state_begin_; i < propagate_states_.size(); ++i) {
+    DynamicState aligned = propagate_states_[i];
+    if (aligned.time <= 0.0) continue;
+    aligned.R = R_corr * aligned.R;
+    aligned.p = R_corr * aligned.p + t_corr;
+    aligned.v = R_corr * aligned.v;
+    aligned.a = R_corr * aligned.a;
+    if (state_history_.empty() || aligned.time > state_history_.back().time) {
+      state_history_.push_back(aligned);
+    }
+  }
+
+  constexpr double kHistoryWindowSec = 0.6;
+  if (!state_history_.empty()) {
+    const double latest_t = state_history_.back().time;
+    while (state_history_.size() > 2 &&
+           (latest_t - state_history_.front().time) > kHistoryWindowSec) {
+      state_history_.pop_front();
+    }
+  }
+}
+
+
 void SuperLIO::Propagation_Undistort(){
+  const double start_time = measures_.lidar.start_time;
+  const DynamicState init_state = kf_->GetDynamicState();
+
   propagate_states_.clear();
-  propagate_states_.emplace_back(kf_->GetDynamicState());
+  // [调优批注 2026-12-06] 拼接上一帧留存的历史轨迹尾部，覆盖 [start_time - 0.02, init_state.time)，
+  // 解决双雷达合并帧时间跨度 0.10-0.20 s > 帧周期 0.10 s 造成的重叠区无 IMU 姿态可查问题。
+  if (init_state.time > 0.0) {
+    for (const auto& hist : state_history_) {
+      if (hist.time >= start_time - 0.02 && hist.time < init_state.time) {
+        if (propagate_states_.empty() || hist.time > propagate_states_.back().time) {
+          propagate_states_.emplace_back(hist);
+        }
+      }
+    }
+  }
+
+  cur_frame_state_begin_ = propagate_states_.size();
+  if (init_state.time > 0.0 &&
+      (propagate_states_.empty() || init_state.time > propagate_states_.back().time)) {
+    propagate_states_.emplace_back(init_state);
+  }
+
   kf_->SetObsTime(measures_.lidar.end_time);
   for (auto &imu : measures_.imu) {
-    kf_->Predict(imu);
-    propagate_states_.emplace_back(kf_->GetDynamicState());
+    if (kf_->Predict(imu)) {
+      const DynamicState ds = kf_->GetDynamicState();
+      // [调优批注 2026-12-06] 仅推入严格递增的有效时间戳状态，确保后续二分查找无重复时间区间
+      if (ds.time > 0.0 &&
+          (propagate_states_.empty() || ds.time > propagate_states_.back().time)) {
+        propagate_states_.emplace_back(ds);
+      }
+    }
   }
 
   static const M3 TLI_R = g_lidar_imu.R_;
   static const V3 TLI_t = g_lidar_imu.t_;
   const SE3 T_end = kf_->GetSE3();
+  pred_end_pose_ = T_end;
   const M3  R_inv = T_end.R_.transpose();
   const V3  T_end_t = T_end.t_;
-  const double start_time = measures_.lidar.start_time;
   auto& raw_pc = measures_.lidar.pc;
 
   std::size_t ptsize = raw_pc->points.size();
@@ -388,8 +468,7 @@ void SuperLIO::Propagation_Undistort(){
       const auto& pt = raw_pc->points[idx];
       pt_full.intensity = pt.intensity;
       double query_time = start_time + pt.offset_time;
-      if (propagate_states_.size() < 2 || query_time >= propagate_states_.back().time ||
-          query_time <= propagate_states_.front().time) {
+      if (propagate_states_.size() < 2 || query_time >= propagate_states_.back().time) {
         V3 raw(pt.x, pt.y, pt.z);
         V3 eigen_point = TLI_R * raw + TLI_t;
         pt_full.x = eigen_point[0];
@@ -397,15 +476,27 @@ void SuperLIO::Propagation_Undistort(){
         pt_full.z = eigen_point[2];
         continue;
       }
-      auto match_iter = propagate_states_.begin();
-      for (auto iter = propagate_states_.begin(); std::next(iter) != propagate_states_.end(); ++iter) {
-        auto next_iter = std::next(iter);
-        if (iter->time < query_time && next_iter->time >= query_time) {
-          match_iter = iter;
-          break;
-        }
+      if (query_time <= propagate_states_.front().time) {
+        // [调优批注 2026-12-06] 原逻辑遇到 query_time <= front.time 会直接跳过纠偏当作帧末点投影，
+        // 导致最老点误差最大化；改为钳位到最早可用姿态 front 变换至帧末（首帧兜底，正常帧已由滑窗覆盖）。
+        const auto& front = propagate_states_.front();
+        V3 raw(pt.x, pt.y, pt.z);
+        V3 eigen_point = R_inv * (front.R * (TLI_R * raw + TLI_t) + (front.p - T_end_t));
+        pt_full.x = eigen_point[0];
+        pt_full.y = eigen_point[1];
+        pt_full.z = eigen_point[2];
+        continue;
       }
-      auto match_iter_n = std::next(match_iter);
+      // [调优批注 2026-12-06] 改用 O(log N) 二分查找替代原 O(N) 线性遍历，弥补滑窗变长开销并提升 RK3588 速度
+      auto match_iter_n = std::lower_bound(
+          propagate_states_.begin() + 1,
+          propagate_states_.end(),
+          query_time,
+          [](const DynamicState& st, double t) { return st.time < t; });
+      if (match_iter_n == propagate_states_.end()) {
+        match_iter_n = std::prev(propagate_states_.end());
+      }
+      auto match_iter = std::prev(match_iter_n);
       double dt = match_iter_n->time - match_iter->time;
       if (dt < 1e-9) {
         V3 raw(pt.x, pt.y, pt.z);
@@ -451,6 +542,15 @@ struct ThreadACC{
 
 void SuperLIO::Observe(){
   size_t ptsize = ds_undistort_->size();
+  // [调优批注 2026-12-06] 当 voxel_fliter_size 降至 0.15 m 后，开阔区域单帧点数可能超过 20,000；
+  // 动态扩容观测缓存与掩码数组，彻底消除原静态数组越界崩溃风险。
+  if (ptsize > abcd_vec_.size()) {
+    const size_t new_cap = std::max(ptsize, abcd_vec_.size() * 2);
+    abcd_vec_.resize(new_cap);
+    effect_knn_idxs_.resize(new_cap);
+    effect_mask_.resize(new_cap, 0);
+    effect_knn_mask_.resize(new_cap, 0);
+  }
   
   static std::vector<float> _lengths;
   points_body_v3_.resize(ptsize);

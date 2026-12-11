@@ -4,6 +4,8 @@
 #define SUPER_LIO_H_
 
 #include <queue>
+#include <deque>
+#include <cstdint>
 #include <vector>
 #include <iostream>
 #include <cassert>
@@ -44,6 +46,8 @@ protected:
   virtual bool kf_init();
   virtual bool map_init();
   void Propagation_Undistort();
+  // [调优批注 2026-12-06] 在 Observe() 后将本帧轨迹对齐到后验位姿并写入滑窗历史，供下一帧双雷达重叠区去畸变
+  void cacheStateHistory();
   void DownSample();
   void Observe();
   virtual void UpdateMap();
@@ -64,6 +68,11 @@ protected:
   bool flg_init_ = false;
   bool flg_first_scan_ = true;
   std::vector<DynamicState> propagate_states_;
+  // [调优批注 2026-12-06] 滚动缓存最近 ~0.6 s 轨迹状态，解决 M20 双雷达合并帧跨度 0.10-0.20 s 导致
+  // 前半段点云 (query_time <= prev_end_time) 跳过运动纠偏而产生 ±5°~10° 旋转重影的问题
+  std::deque<DynamicState> state_history_;
+  BASIC::SE3 pred_end_pose_;
+  std::size_t cur_frame_state_begin_ = 0;
   BASIC::CloudPtr scan_undistort_full_;
   BASIC::CloudPtr ds_undistort_;
   BASIC::CloudPtr point_map_, world_pc_, ds_world_;
@@ -73,8 +82,10 @@ protected:
 
   std::size_t effect_knn_num_ = 0;
   BASIC::VV3 points_world_v3_, points_body_v3_;
-  alignas(64) bool effect_mask_[20000] = {false};
-  alignas(64) bool effect_knn_mask_[20000] = {false};
+  // [调优批注 2026-12-06] 原静态数组 effect_mask_[20000] 存在固定点数上限；改为 std::vector<uint8_t>
+  // （不采用 vector<bool> 以确保 tbb::parallel_for 多线程写不同下标安全），在 Observe() 中动态扩容防越界
+  std::vector<uint8_t> effect_mask_;
+  std::vector<uint8_t> effect_knn_mask_;
   std::vector<int> effect_knn_idxs_;
   std::vector<std::pair<BASIC::M6, BASIC::V6>> H_R_;
   std::vector<std::array<double, 4>> abcd_vec_;
