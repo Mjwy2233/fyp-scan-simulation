@@ -47,6 +47,9 @@ void LoadParamFromRos(rclcpp::Node& node)
   node.declare_parameter<std::string>("lio.ros.imu_topic", "/imu");
   node.get_parameter("lio.ros.imu_topic", g_imu_topic);
 
+  node.declare_parameter<int>("lio.ros.max_lidar_buffer", 0);
+  node.get_parameter("lio.ros.max_lidar_buffer", g_max_lidar_buffer);
+
   node.declare_parameter<int>("lio.sensor.lidar_type", 0);
   node.get_parameter("lio.sensor.lidar_type", g_lidar_type);
 
@@ -305,7 +308,9 @@ void ROSWrapper::setupIO(){
                  .best_effort()
                  .durability_volatile();
 
-  auto lidar_qos = rclcpp::QoS(rclcpp::KeepLast(20))
+  const int lidar_qos_depth =
+      (g_max_lidar_buffer > 0) ? std::max(2, g_max_lidar_buffer + 1) : 20;
+  auto lidar_qos = rclcpp::QoS(rclcpp::KeepLast(lidar_qos_depth))
                    .best_effort()
                    .durability_volatile();
 
@@ -464,6 +469,30 @@ void ROSWrapper::livoxHandler(const livox_ros_driver2::msg::CustomMsg::SharedPtr
   lidar_data.start_time = stampToSec(msg->header.stamp);
   lidar_data.end_time   = lidar_data.start_time + offset_time;
   lidar_buffer_.push_back(lidar_data);
+  if (g_max_lidar_buffer > 0 &&
+      static_cast<int>(lidar_buffer_.size()) > g_max_lidar_buffer) {
+    static std::size_t dropped_total = 0;
+    std::size_t dropped_now = 0;
+    while (static_cast<int>(lidar_buffer_.size()) > g_max_lidar_buffer) {
+      lidar_buffer_.pop_front();
+      lidar_pushed_ = false;
+      ++dropped_now;
+      ++dropped_total;
+    }
+    if (!lidar_buffer_.empty()) {
+      const double min_imu_t = lidar_buffer_.front().start_time - 0.5;
+      while (imu_buffer_.size() > 2 && imu_buffer_.front().secs < min_imu_t) {
+        imu_buffer_.pop_front();
+      }
+    }
+    if (dropped_total == dropped_now || dropped_total % 20 == 0) {
+      LOG(WARNING) << YELLOW
+                   << " ---> [SuperLIO] Dropped " << dropped_now
+                   << " stale lidar frame(s) (total=" << dropped_total
+                   << ", cap=" << g_max_lidar_buffer
+                   << ") to prevent odom backlog latency." << RESET;
+    }
+  }
 }
 #endif
 
@@ -708,6 +737,30 @@ void ROSWrapper::stdMsgHandler(const sensor_msgs::msg::PointCloud2::SharedPtr ms
   }
   
   lidar_buffer_.push_back(lidar_data);
+  if (g_max_lidar_buffer > 0 &&
+      static_cast<int>(lidar_buffer_.size()) > g_max_lidar_buffer) {
+    static std::size_t dropped_total = 0;
+    std::size_t dropped_now = 0;
+    while (static_cast<int>(lidar_buffer_.size()) > g_max_lidar_buffer) {
+      lidar_buffer_.pop_front();
+      lidar_pushed_ = false;
+      ++dropped_now;
+      ++dropped_total;
+    }
+    if (!lidar_buffer_.empty()) {
+      const double min_imu_t = lidar_buffer_.front().start_time - 0.5;
+      while (imu_buffer_.size() > 2 && imu_buffer_.front().secs < min_imu_t) {
+        imu_buffer_.pop_front();
+      }
+    }
+    if (dropped_total == dropped_now || dropped_total % 20 == 0) {
+      LOG(WARNING) << YELLOW
+                   << " ---> [SuperLIO] Dropped " << dropped_now
+                   << " stale lidar frame(s) (total=" << dropped_total
+                   << ", cap=" << g_max_lidar_buffer
+                   << ") to prevent odom backlog latency." << RESET;
+    }
+  }
 }
 
 

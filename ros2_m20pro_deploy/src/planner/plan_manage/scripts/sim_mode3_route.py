@@ -254,11 +254,21 @@ def run_ros2_mode3_simulation(args):
     max_vyaw = float(args.max_vyaw)
     max_sim_time = float(args.max_time) if args.max_time > 0 else max(110.0, env.total_ref_len / 0.18 + 30.0)
 
-    # Locate config files inside SCAN-Planner-Ros2
-    pkg_dir = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
-    planner_yaml = os.path.join(pkg_dir, "config", "planner.yaml")
-    planner_m20_yaml = os.path.join(pkg_dir, "config", "planner_m20.yaml")
-    controllers_yaml = os.path.join(pkg_dir, "config", "controllers.yaml")
+    # Locate config files inside SCAN-Planner-Ros2 (works both with and without --symlink-install)
+    config_dir = ""
+    try:
+        from ament_index_python.packages import get_package_share_directory
+
+        cand = os.path.join(get_package_share_directory("scan_planner"), "config")
+        if os.path.isfile(os.path.join(cand, "planner.yaml")):
+            config_dir = cand
+    except Exception:
+        pass
+    if not config_dir:
+        config_dir = os.path.join(os.path.abspath(os.path.join(SCRIPT_DIR, "..")), "config")
+    planner_yaml = os.path.join(config_dir, "planner.yaml")
+    planner_m20_yaml = os.path.join(config_dir, "planner_m20.yaml")
+    controllers_yaml = os.path.join(config_dir, "controllers.yaml")
 
     # Isolated topic prefix so simulation never interferes with any other ROS 2 stack
     ns = "/sim_m20"
@@ -857,7 +867,13 @@ def main():
     )
     parser.add_argument("--fps", type=int, default=10, help="GIF frames per second")
     parser.add_argument("--max-frames", type=int, default=120, help="Max GIF frames")
-    args = parser.parse_args()
+    try:
+        from rclpy.utilities import remove_ros_args
+
+        cli_args = remove_ros_args(args=sys.argv)[1:]
+    except ImportError:
+        cli_args = sys.argv[1:]
+    args = parser.parse_args(cli_args)
 
     summary, history, env, waypoints, zones = run_ros2_mode3_simulation(args)
     print("\n================ Mode 3 Point-Mass Simulation Summary ================")

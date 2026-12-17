@@ -6,11 +6,21 @@
 /.colcon/
 /compile_commands.json
 
-# ROS runtime state
+# ROS runtime state & recorded bags / logs / sim renders
 /.ros/
 *.bag
 *.db3
 *.mcap
+/data/bags/
+/data/logs/
+/data/sim_outputs/
+
+# Offline Docker image tarballs & local archives
+*.tar.gz
+*.tgz
+
+# Local tutorial video authoring workspace & rendered media
+/tutorial_video/
 
 # Python cache and test output
 __pycache__/

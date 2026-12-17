@@ -39,6 +39,7 @@ REF_PUB = _load_module("reference_path_publisher", "reference_path_publisher.py"
 IMU_RELAY = _load_module("m20_imu_relay", "m20_imu_relay.py")
 STAIR_PLANNER = _load_module("stairwell_planner", "stairwell_planner.py")
 MAP_EDITOR = _load_module("map_route_editor", "map_route_editor.py")
+FIELD_DIAG = _load_module("m20_field_diag", "m20_field_diag.py")
 
 
 # ------------------------------------------------------------------------------
@@ -277,6 +278,14 @@ def test_gos_onboard_dds_and_mapping_configs():
     assert s0["real_topics"]["imu"] == "/m20/imu"
     assert "/m20/imu" in s0["output"]["bag_topics"]
 
+    m20_reloc_yaml = os.path.join(
+        repo_root, "src", "localization", "super_lio", "config", "m20_relocation.yaml"
+    )
+    reloc_cfg = yaml.safe_load(open(m20_reloc_yaml, "r", encoding="utf-8"))["/**"]["ros__parameters"]
+    assert reloc_cfg["lio.ros.max_lidar_buffer"] == 2
+    assert reloc_cfg["lio.hash_map.vox_resolution"] == pytest.approx(0.30)
+    assert reloc_cfg["lio.output.map"] is False
+
     step1_cfg = yaml.safe_load(open(os.path.join(CONFIG_DIR, "step1_navigation.yaml"), "r", encoding="utf-8"))
     s1_real = step1_cfg["step1_navigation"]["real_robot"]
     assert s1_real["enable_imu_relay"] is True
@@ -285,9 +294,13 @@ def test_gos_onboard_dds_and_mapping_configs():
     assert s1_real["default_gait"] == "stair"
     assert s1_real["auto_set_gait"] is True
     assert s1_real["enable_map_editor"] is True
-    assert s1_real["safety_limits"]["max_vx"] == pytest.approx(0.45)
-    assert s1_real["safety_limits"]["max_vy"] == pytest.approx(0.40)
-    assert s1_real["safety_limits"]["max_vyaw"] == pytest.approx(0.65)
+    assert s1_real["body_height"] == pytest.approx(0.50)
+    assert s1_real["safety_limits"]["max_vx"] == pytest.approx(0.55)
+    assert s1_real["safety_limits"]["max_vy"] == pytest.approx(0.35)
+    assert s1_real["safety_limits"]["max_vyaw"] == pytest.approx(0.55)
+    assert s1_real["safety_limits"]["heading_error_threshold"] == pytest.approx(0.35)
+    assert s1_real["safety_limits"]["allow_reverse"] is True
+    assert s1_real["safety_limits"]["max_vx_reverse"] == pytest.approx(0.50)
 
     bridge_cfg = yaml.safe_load(
         open(os.path.join(CONFIG_DIR, "nav_cmd_bridge.yaml"), "r", encoding="utf-8")
@@ -295,11 +308,36 @@ def test_gos_onboard_dds_and_mapping_configs():
     assert bridge_cfg["default_gait"] == "stair"
     assert bridge_cfg["target_gait"] == "stair"
     assert bridge_cfg["auto_set_gait"] is True
-    assert bridge_cfg["max_vx"] == pytest.approx(0.45)
-    assert bridge_cfg["max_vy"] == pytest.approx(0.40)
-    assert bridge_cfg["max_vyaw"] == pytest.approx(0.65)
-    assert bridge_cfg["stop_epsilon_y"] >= 0.10
-    assert bridge_cfg["stop_epsilon_yaw"] >= 0.10
+    assert bridge_cfg["max_vx"] == pytest.approx(0.55)
+    assert bridge_cfg["max_vy"] == pytest.approx(0.35)
+    assert bridge_cfg["max_vyaw"] == pytest.approx(0.55)
+    assert bridge_cfg["stair_max_vx"] == pytest.approx(0.45)
+    assert bridge_cfg["stop_epsilon_y"] >= 0.22
+    assert bridge_cfg["stop_epsilon_yaw"] >= 0.20
+    assert bridge_cfg["odom_max_jump_m"] <= 0.50
+    assert bridge_cfg["odom_max_stamp_lag_sec"] <= 1.0
+
+    planner_m20_cfg = yaml.safe_load(
+        open(os.path.join(CONFIG_DIR, "planner_m20.yaml"), "r", encoding="utf-8")
+    )["scan_planner_node"]["ros__parameters"]
+    assert planner_m20_cfg["manager.max_vel"] == pytest.approx(0.55)
+    assert planner_m20_cfg["optimization.max_vel"] == pytest.approx(0.55)
+    assert planner_m20_cfg["fsm.thresh_replan"] <= 0.50
+    assert planner_m20_cfg["grid_map.sliding_map_size_x"] <= 6.5
+    assert planner_m20_cfg["grid_map.p_hit"] >= 0.85
+    assert planner_m20_cfg["grid_map.p_miss"] <= 0.25
+    assert planner_m20_cfg["grid_map.p_max"] <= 0.94
+
+    cloud_filter_cfg = yaml.safe_load(
+        open(os.path.join(CONFIG_DIR, "m20_cloud_filter.yaml"), "r", encoding="utf-8")
+    )["base_link_cloud_filter"]["ros__parameters"]
+    assert 0.0 < cloud_filter_cfg["voxel_leaf_size"] <= 0.08
+    assert cloud_filter_cfg["far_ray_clamp_range"] > 5.0
+    assert cloud_filter_cfg["pub_queue_depth"] <= 3
+
+    import inspect
+    occ_default = inspect.signature(MAP_EDITOR.Ros2EditorBridge.__init__).parameters["occ_inflate_topic"].default
+    assert occ_default == "/grid_map/occupancy"
 
 
 # ------------------------------------------------------------------------------
@@ -714,3 +752,279 @@ def test_bridge_stairwell_zone_adaptive_profile_and_gait_switch():
         False,
     )
     assert sm.step(1.4, motion_state=17, active_gait=BRIDGE.GAIT_AGILE_STAIR, is_stationary=True) == (None, True)
+
+
+def test_bridge_load_stairwell_zones_file_and_field_diag_gates(tmp_path):
+    import json
+
+    zfile = tmp_path / "demo.stairwell_zones.json"
+    zfile.write_text(
+        json.dumps(
+            {
+                "stairwell_zones": [
+                    {
+                        "id": "stair_1_2",
+                        "name": "楼梯间 1F→2F",
+                        "x_min": 3.5,
+                        "x_max": 7.5,
+                        "y_min": -10.5,
+                        "y_max": -2.8,
+                        "z_min": -0.74,
+                        "z_max": 4.98,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = BRIDGE.load_stairwell_zones_file(str(zfile))
+    assert len(loaded) == 1
+    assert loaded[0]["id"] == "stair_1_2"
+    assert BRIDGE.load_stairwell_zones_file(str(tmp_path / "missing.json")) == []
+
+    # Chassis pre-flight gate checks
+    ok, reasons = FIELD_DIAG.evaluate_chassis_gate(motion_info_count=10, motion_state=17, hard_estop=False)
+    assert ok and not reasons
+    ok_bad, reasons_bad = FIELD_DIAG.evaluate_chassis_gate(motion_info_count=10, motion_state=1, hard_estop=False)
+    assert not ok_bad and any("RL(17)" in r for r in reasons_bad)
+    ok_hes, reasons_hes = FIELD_DIAG.evaluate_chassis_gate(motion_info_count=10, motion_state=17, hard_estop=True)
+    assert not ok_hes and any("急停" in r for r in reasons_hes)
+
+    # Planning pipeline gate checks
+    ok_p, reasons_p = FIELD_DIAG.evaluate_plan_gate(
+        odom_count=50,
+        max_odom_jump_m=0.05,
+        cloud_count=20,
+        cloud_frame="base_link",
+        bspline_count=4,
+        cmd_vel_count=50,
+        require_bspline=True,
+    )
+    assert ok_p and not reasons_p
+    ok_fail, reasons_fail = FIELD_DIAG.evaluate_plan_gate(
+        odom_count=50,
+        max_odom_jump_m=0.50,
+        cloud_count=20,
+        cloud_frame="lidar_link",
+        bspline_count=0,
+        cmd_vel_count=0,
+        require_bspline=True,
+    )
+    assert not ok_fail
+    assert len(reasons_fail) == 4
+
+
+def test_reloc_ground_cluster_and_stationary_drift_interlock():
+    import numpy as np
+
+    # 1. Wide Voronoi band [6.69..12.44] containing lower-floor ceiling sliver at z~7.0m
+    #    AND true sloped upper-floor corridor (floor z~10.2m + walls up to 12.2m)
+    lower_ceiling = np.column_stack([
+        np.random.default_rng(1).uniform(23.2, 23.7, 25),
+        np.random.default_rng(2).uniform(-53.3, -52.8, 25),
+        np.random.default_rng(3).uniform(6.75, 7.15, 25),
+    ])
+    upper_floor = np.column_stack([
+        np.random.default_rng(4).uniform(23.2, 23.7, 45),
+        np.random.default_rng(5).uniform(-53.3, -52.8, 45),
+        np.random.default_rng(6).uniform(10.15, 10.30, 45),
+    ])
+    upper_walls = np.column_stack([
+        np.random.default_rng(7).uniform(23.2, 23.7, 40),
+        np.random.default_rng(8).uniform(-53.3, -52.8, 40),
+        np.random.default_rng(9).uniform(10.40, 12.10, 40),
+    ])
+    pts = np.vstack([lower_ceiling, upper_floor, upper_walls]).astype(np.float32)
+
+    probe = MAP_EDITOR.estimate_ground_z_and_clearance(
+        pts, x=23.46, y=-53.05, z_min=6.69, z_max=12.44, z_hint=8.94, flat_lock_z=None
+    )
+    # Must pick true upper floor (~10.20m), NOT lower-floor ceiling (~6.99m)!
+    assert probe["z"] == pytest.approx(10.20, abs=0.15)
+
+    # 2. Stationary drift interlock blocks launch when cmd_out==0 but odom drifts
+    drifting, msg = MAP_EDITOR._check_pose_drift(
+        {
+            "odom_alive": True,
+            "odom_speed_mps": 0.34,
+            "odom_drift_1s_m": 0.05,
+            "bridge_status": {"cmd_out": [0.0, 0.0, 0.0]},
+        }
+    )
+    assert drifting is True and "漂移" in msg
+
+    # Moving robot with non-zero cmd_out must NOT false-trigger drift alarm
+    moving, _ = MAP_EDITOR._check_pose_drift(
+        {
+            "odom_alive": True,
+            "odom_speed_mps": 0.65,
+            "odom_drift_1s_m": 0.60,
+            "bridge_status": {"cmd_out": [0.65, 0.0, 0.0]},
+        }
+    )
+    assert moving is False
+
+    # Calm stationary robot passes cleanly
+    calm, _ = MAP_EDITOR._check_pose_drift(
+        {
+            "odom_alive": True,
+            "odom_speed_mps": 0.02,
+            "odom_drift_1s_m": 0.01,
+            "bridge_status": {"cmd_out": [0.0, 0.0, 0.0]},
+        }
+    )
+    assert calm is False
+
+
+def test_bridge_odom_safety_watchdog():
+    # 1. Fresh live odom passes
+    ok, reason = BRIDGE.evaluate_odom_safety(
+        now_mono=10.2,
+        latest_odom_mono=10.1,
+        timeout_sec=0.60,
+        jump_fault=False,
+        require_live_odom=True,
+        has_active_motion=True,
+    )
+    assert ok is True and reason == ""
+
+    # 2. Stale /lio/odom (>0.60s) kills motion
+    ok_stale, reason_stale = BRIDGE.evaluate_odom_safety(
+        now_mono=10.9,
+        latest_odom_mono=10.1,
+        timeout_sec=0.60,
+        jump_fault=False,
+        require_live_odom=True,
+        has_active_motion=True,
+    )
+    assert ok_stale is False and "odom_timeout" in reason_stale
+
+    # 3. Sudden odom jump fault always trips kill-switch
+    ok_jump, reason_jump = BRIDGE.evaluate_odom_safety(
+        now_mono=10.2,
+        latest_odom_mono=10.1,
+        timeout_sec=0.60,
+        jump_fault=True,
+        require_live_odom=False,
+        has_active_motion=False,
+    )
+    assert ok_jump is False and reason_jump == "odom_jump_fault"
+
+    # 4. No odom yet: allowed while stationary idle, blocked once motion is commanded
+    ok_idle, _ = BRIDGE.evaluate_odom_safety(
+        now_mono=5.0,
+        latest_odom_mono=0.0,
+        timeout_sec=0.60,
+        jump_fault=False,
+        require_live_odom=True,
+        has_active_motion=False,
+    )
+    assert ok_idle is True
+    ok_no_odom, reason_no_odom = BRIDGE.evaluate_odom_safety(
+        now_mono=5.0,
+        latest_odom_mono=0.0,
+        timeout_sec=0.60,
+        jump_fault=False,
+        require_live_odom=True,
+        has_active_motion=True,
+    )
+    assert ok_no_odom is False and reason_no_odom == "no_odom"
+
+    # 5. Dryrun (require_live_odom=False) does not block on timeout
+    ok_dry, _ = BRIDGE.evaluate_odom_safety(
+        now_mono=20.0,
+        latest_odom_mono=1.0,
+        timeout_sec=0.60,
+        jump_fault=False,
+        require_live_odom=False,
+        has_active_motion=True,
+    )
+    assert ok_dry is True
+
+    # 6. Stale /lio/odom queue backlog (e.g. 4.2s timestamp lag) trips immediately!
+    ok_lag, reason_lag = BRIDGE.evaluate_odom_safety(
+        now_mono=10.2,
+        latest_odom_mono=10.1,
+        timeout_sec=0.60,
+        jump_fault=False,
+        require_live_odom=True,
+        has_active_motion=True,
+        stamp_lag_sec=4.2,
+        max_stamp_lag_sec=0.80,
+    )
+    assert ok_lag is False and "odom_stamp_lag" in reason_lag
+
+    # Unsynced wall clock (>60s offset) does not false-trip; small lag (<0.8s) passes
+    ok_small_lag, _ = BRIDGE.evaluate_odom_safety(
+        now_mono=10.2,
+        latest_odom_mono=10.1,
+        timeout_sec=0.60,
+        jump_fault=False,
+        require_live_odom=True,
+        has_active_motion=True,
+        stamp_lag_sec=0.18,
+        max_stamp_lag_sec=0.80,
+    )
+    assert ok_small_lag is True
+
+    # Editor preflight also blocks launch when /lio/odom queue lag > 0.80s
+    lag_blk, lag_msg = MAP_EDITOR._check_pose_drift(
+        {"odom_alive": True, "odom_stamp_lag_sec": 3.5, "bridge_status": {"cmd_out": [0.0, 0.0, 0.0]}}
+    )
+    assert lag_blk is True and "延迟" in lag_msg
+
+
+def test_route_start_proximity_hard_block():
+    rp = {"x": 25.0, "y": -58.4, "z": 11.16}  # ground_z = 10.66 with body_height = 0.50
+
+    # 1. Start anchored near robot passes cleanly
+    blk, msg, dist, dz = MAP_EDITOR._check_route_start_proximity(
+        rp, [[25.05, -58.42, 10.66], [23.0, -56.0, 10.66]], body_height=0.50
+    )
+    assert blk is False and msg == ""
+    assert dist < 0.1 and dz == pytest.approx(0.0, abs=0.02)
+
+    # 2. Wrong floor (start at 4F z=4.44 vs dog on 5F ground z=10.66) hard-blocks
+    blk_z, msg_z, _, dz_z = MAP_EDITOR._check_route_start_proximity(
+        rp, [[25.0, -58.4, 4.44], [24.0, -57.0, 4.44]], body_height=0.50
+    )
+    assert blk_z is True and "跨错楼层" in msg_z
+    assert dz_z > 6.0
+
+    # 3. Same floor but stale route starting 4.8m away hard-blocks
+    blk_d, msg_d, dist_d, _ = MAP_EDITOR._check_route_start_proximity(
+        rp, [[25.0, -53.6, 10.66], [25.0, -51.0, 10.66]], body_height=0.50
+    )
+    assert blk_d is True and "忘记清空旧路线" in msg_d
+    assert dist_d == pytest.approx(4.8, abs=0.05)
+
+    # 4. Missing robot pose or waypoints safely returns no-op
+    assert MAP_EDITOR._check_route_start_proximity(None, [[0.0, 0.0, 0.0]], 0.50) == (False, "", None, None)
+    assert MAP_EDITOR._check_route_start_proximity(rp, [], 0.50) == (False, "", None, None)
+
+
+def test_occ_inflate_slice_keeps_both_sides_of_robot():
+    import numpy as np
+
+    # Two corridor walls spanning x in [-2.0, +4.4] around robot at rx=1.2 (both behind and ahead)
+    xs_grid = np.arange(-2.0, 4.41, 0.12, dtype=np.float32)
+    ys_walls = np.concatenate([
+        np.arange(-2.6, -2.0, 0.12, dtype=np.float32),
+        np.arange(-0.6, 0.0, 0.12, dtype=np.float32),
+    ])
+    gx, gy = np.meshgrid(xs_grid, ys_walls)
+    xs = gx.ravel()
+    ys = gy.ravel()
+    zs = np.full_like(xs, 0.50)
+
+    # Even with an aggressive cap (e.g., 300 < len(xs)), linspace must span both behind & ahead of robot
+    out_xy = MAP_EDITOR._extract_occ_xy_slice(xs, ys, zs, rx=1.2, ry=-1.3, rz=0.50, max_pts=300)
+    out_x = np.asarray(out_xy[0::2], dtype=np.float32)
+    assert len(out_x) == 300
+    assert float(out_x.min()) < 0.0  # behind robot preserved
+    assert float(out_x.max()) > 4.0  # ahead of robot preserved (no +X vertical truncation)
+    assert int(np.sum(out_x > 1.2)) > 100
+
+    # Default cap (1200) retains all ~540 corridor cells without dropping any
+    out_full = MAP_EDITOR._extract_occ_xy_slice(xs, ys, zs, rx=1.2, ry=-1.3, rz=0.50)
+    assert len(out_full) // 2 == len(xs)

@@ -1,3 +1,12 @@
+> **【山猫 M20 Pro + Super-LIO + SCAN-Planner ROS 2 全链路实机部署 (`ros2-m20pro-deploy` 分支)】**  
+> 本分支的完整 ROS 2 Humble 真机/仿真部署代码位于目录 **[`ros2_m20pro_deploy/`](ros2_m20pro_deploy/)**：
+> - **导师接手与工程交接总览（目录结构 / 全链路 DDS 框图 / 实机调优记录 / 端到端步骤）**：**[ros2_m20pro_deploy/SUPERVISOR_HANDOVER.md](ros2_m20pro_deploy/SUPERVISOR_HANDOVER.md)**
+> - **新手标准化纯操作手册（分终端完整命令 / 录图 / 拉包 / 网页控制台 / 仿真 / 重定位 / 实机）**：**[ros2_m20pro_deploy/OPERATION_MANUAL.md](ros2_m20pro_deploy/OPERATION_MANUAL.md)**
+> - **实地三阶段安全验收执行清单**：**[ros2_m20pro_deploy/FIELD_TEST_3STAGE_PLAN.md](ros2_m20pro_deploy/FIELD_TEST_3STAGE_PLAN.md)**
+> - 下方为早期 ROS 1 地形仿真基线说明（保留供追溯）。
+
+---
+
 # SCAN-Planner 地形规划仿真
 
 本仓库整理了毕业设计中用于复现 SCAN-Planner 规划与开环轨迹跟踪的脚本、合成地图、补丁和结果摘要。完整规划器及 ROS 环境需单独安装。上游使用 Unitree Go2 默认参数，实验尚未验证 M20 的足端接触、步态稳定性或爬楼能力。

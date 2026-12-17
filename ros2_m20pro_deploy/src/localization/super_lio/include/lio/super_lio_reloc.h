@@ -24,6 +24,7 @@ public:
   ~SuperLIOReLoc(){};
 
   void init() override;
+  void process() override;
 
 private:
   bool kf_init() override;
@@ -33,6 +34,12 @@ private:
 
 private:
   BASIC::CloudPtr init_obs_data_;
+  BASIC::CloudPtr target_map_ds_;
+  bool pcd_loaded_ = false;
+  int init_imu_count_ = 0;
+  int init_frame_count_ = 0;
+  BASIC::V3 init_mean_gyro_ = BASIC::V3::Zero();
+  BASIC::V3 init_mean_acce_ = BASIC::V3::Zero();
   bool flg_get_init_guess_ = false;
   BASIC::SE3 re_init_pose_;
 };

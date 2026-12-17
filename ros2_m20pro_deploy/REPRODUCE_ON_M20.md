@@ -1,7 +1,9 @@
 # 山猫 M20 Pro 机载 GOS（`10.21.31.104`）复现手册 (`REPRODUCE_ON_M20.md`)
 
-> **核心说明**：本工程所有建图、重定位、路线录制、规划避障与底盘桥接脚本**全部部署并运行在机器狗 GOS 计算板（`10.21.31.104`，RK3588 ARM64 持久化 Docker 容器内）**。
+> **核心说明**：本工程所有建图、重定位、路线规划、避障与底盘桥接脚本**全部部署并运行在机器狗 GOS 计算板（`10.21.31.104`，RK3588 ARM64 持久化 Docker 容器内）**。
 > 复现时**无需特定开发电脑、无需外网、无需在本地运行任何算法**：任意电脑连上狗的 WiFi 后 SSH 登进 GOS，敲固定子命令即可完整复现；且所有建图/导航进程均由 `scripts/m20_gos.sh` 挂入持久后台容器运行，**爬混凝土楼梯途中 WiFi 断线也不会中断任务或丢图**。
+>
+> **完整标准化手册**（含新环境从 GitHub 下载编译、拉取录包/PCD、离线/在线 Web 控制台使用、仿真与实机全流程）：请查看 **[OPERATION_MANUAL.md](OPERATION_MANUAL.md)**。
 
 ---
 
@@ -52,12 +54,10 @@ GOS 独立数据盘 `/var/opt/robot/data`（59 GB 空闲）上的工作区目录
 若 GOS 上尚未加载含 `ros-humble-cv-bridge` 的最新镜像，在有网电脑打包一次并传到 GOS：
 
 ```bash
-# [有网电脑] 构建并打包 ARM64 镜像
-docker buildx build --platform linux/arm64 \
-  -f docker/Dockerfile.m20_humble \
-  -t m20-scan-planner:humble-arm64 --load .
-docker save m20-scan-planner:humble-arm64 | gzip > m20-scan-planner-arm64.tar.gz
-scp m20-scan-planner-arm64.tar.gz user@10.21.31.104:/var/opt/robot/data/fyp_nav_ws/
+# [有网电脑] 一键构建 ARM64 离线镜像并上传到 GOS（详见 OPERATION_MANUAL.md §1.3）
+./scripts/m20_pc.sh build-arm64-image
+./scripts/m20_pc.sh push-arm64-image
+./scripts/m20_pc.sh sync-code
 ```
 
 然后在 **GOS 终端** 导入镜像并一键编译 10 个真机包（此后完全离线，不再需要外网）：

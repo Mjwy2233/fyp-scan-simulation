@@ -35,7 +35,7 @@ public:
     data_wrapper_ = wrapper;
   }
   virtual void init();
-  void process();
+  virtual void process();
   void saveMap();
   void printTimeRecord();
 

@@ -29,6 +29,7 @@ def _setup(context):
     save_map_dir = LaunchConfiguration("save_map_dir").perform(context)
     map_name = LaunchConfiguration("map_name").perform(context)
     lidar_type = LaunchConfiguration("lidar_type").perform(context)
+    init_pose_arg = LaunchConfiguration("init_pose").perform(context).strip()
     use_sim_time = _as_bool(LaunchConfiguration("use_sim_time").perform(context))
 
     overrides["use_sim_time"] = use_sim_time
@@ -43,6 +44,13 @@ def _setup(context):
         overrides["lio.map.map_name"] = map_name
     if lidar_type != "":
         overrides["lio.sensor.lidar_type"] = int(lidar_type)
+    if init_pose_arg:
+        parts = [float(v.strip()) for v in init_pose_arg.replace(" ", ",").split(",") if v.strip()]
+        if len(parts) != 6:
+            raise RuntimeError(
+                f"init_pose must have 6 values 'x,y,z,roll_deg,pitch_deg,yaw_deg', got: '{init_pose_arg}'"
+            )
+        overrides["lio.relocation.init_pose"] = parts
 
     actions = [
         Node(
@@ -83,6 +91,8 @@ def generate_launch_description():
                                   description="先验地图所在目录绝对路径"),
             DeclareLaunchArgument("map_name", default_value="",
                                   description="先验地图文件名 (含 .pcd)"),
+            DeclareLaunchArgument("init_pose", default_value="",
+                                  description="可选重定位初始位姿 'x,y,z,roll_deg,pitch_deg,yaw_deg'（非原点起跑如楼梯口时必填）"),
             DeclareLaunchArgument("rviz", default_value="false",
                                   description="是否同时启动 Super-LIO 自带 RViz2"),
             DeclareLaunchArgument("use_sim_time", default_value="false",

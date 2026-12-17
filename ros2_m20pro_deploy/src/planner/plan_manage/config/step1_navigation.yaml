@@ -60,8 +60,8 @@ step1_navigation:
         package: "super_lio"
         launch_file: "m20_relocation.launch.py"
 
-    # M20 站立时机身 base_link 原点离地高度 (m)：与 route_recorder.py、planner_m20.yaml 严格保持一致！
-    body_height: 0.45
+    # M20 站立时机身 base_link 原点离地高度 (m)：stair_new2 实测 1F 地面 z=-0.492m，与 planner_m20.yaml / stairwell_planner 严格保持 0.50 m 一致！
+    body_height: 0.50
 
     topics:
       front_lidar: "/lidar_front/points"
@@ -80,11 +80,16 @@ step1_navigation:
     cloud_is_world: false
     need_extrinsic: false
 
-    # 保守安全速度上限（敏捷-楼梯 0x3003 区间: vx 0.15~0.45, vy 0.30~0.40, vyaw 0.40~0.65）
+    # 安全速度与双向行驶控制（平地 vx<=0.55, 楼梯由 nav_cmd_bridge 自动收紧至 vx<=0.45；
+    # M20 Pro 双雷达 360° 感知支持双向行走：目标在后方 >110° 时直接倒退 vx<0，无需窄走廊强行 180° 掉头；
+    # 偏离当前前进/倒退轴线 >20° 时先原地对齐再起步）
     safety_limits:
-      max_vx: 0.45
-      max_vy: 0.40
-      max_vyaw: 0.65
+      max_vx: 0.55
+      max_vx_reverse: 0.50
+      max_vy: 0.35
+      max_vyaw: 0.55
+      heading_error_threshold: 0.35
+      allow_reverse: true
 
   # --------------------------------------------------------------------------
   # PC 仿真基线配置 (mode:=sim；仅用于软件链路演练，不代表真机爬楼能力)

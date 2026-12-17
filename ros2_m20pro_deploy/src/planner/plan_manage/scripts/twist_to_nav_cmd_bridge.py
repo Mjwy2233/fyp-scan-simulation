@@ -27,7 +27,7 @@ import time
 
 import rclpy
 from geometry_msgs.msg import Twist
-from nav_msgs.msg import Odometry
+from nav_msgs.msg import Odometry, Path
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from std_msgs.msg import Bool, String
@@ -209,6 +209,22 @@ class GaitSwitchStateMachine:
         return None, False
 
 
+def load_stairwell_zones_file(zones_file):
+    """从磁盘 JSON（<map>.stairwell_zones.json）加载楼梯间包围盒列表，失败时返回空列表。"""
+    if not zones_file or not os.path.isfile(zones_file):
+        return []
+    with open(zones_file, "r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    raw_list = (
+        payload.get("stairwell_zones", payload.get("zones", []))
+        if isinstance(payload, dict)
+        else payload
+    )
+    if not isinstance(raw_list, list):
+        return []
+    return [normalize_stairwell_zone(z) for z in raw_list if isinstance(z, dict)]
+
+
 def evaluate_zone_motion_profile(
     robot_xyz,
     stairwell_zones,
@@ -245,6 +261,38 @@ def evaluate_zone_motion_profile(
         "target_gait": parse_gait_code(flat_gait, GAIT_AGILE_STAIR),
         "limits": tuple(float(v) for v in flat_limits),
     }
+
+
+def evaluate_odom_safety(
+    now_mono,
+    latest_odom_mono,
+    timeout_sec,
+    jump_fault,
+    require_live_odom=True,
+    has_active_motion=False,
+    stamp_lag_sec=None,
+    max_stamp_lag_sec=0.80,
+):
+    """评估运行期 /lio/odom 活性、队列时间戳延迟与跳变状态，返回 (safe: bool, reason: str)。"""
+    if jump_fault:
+        return False, "odom_jump_fault"
+    if not require_live_odom:
+        return True, ""
+    if latest_odom_mono <= 0.0:
+        if has_active_motion:
+            return False, "no_odom"
+        return True, ""
+    age = now_mono - latest_odom_mono
+    if age > max(0.15, float(timeout_sec)):
+        return False, f"odom_timeout({age:.2f}s)"
+    if (
+        stamp_lag_sec is not None
+        and math.isfinite(stamp_lag_sec)
+        and 0.0 < float(stamp_lag_sec) < 60.0
+        and float(stamp_lag_sec) > max(0.25, float(max_stamp_lag_sec))
+    ):
+        return False, f"odom_stamp_lag({float(stamp_lag_sec):.2f}s)"
+    return True, ""
 
 
 def apply_deadzone(value, deadzone, stop_epsilon, max_abs, mode="lift"):
@@ -361,29 +409,51 @@ class TwistToNavCmdBridge(Node):
         )
         self.stair_zone_margin_xy = float(self.declare_parameter("stair_zone_margin_xy", 0.25).value)
         self.stair_zone_margin_z = float(self.declare_parameter("stair_zone_margin_z", 0.35).value)
-        self.stair_max_vx = float(self.declare_parameter("stair_max_vx", 0.38).value)
+        self.stair_max_vx = float(self.declare_parameter("stair_max_vx", 0.50).value)
         self.stair_max_vy = float(self.declare_parameter("stair_max_vy", 0.35).value)
         self.stair_max_vyaw = float(self.declare_parameter("stair_max_vyaw", 0.55).value)
         raw_zones_json = str(self.declare_parameter("stairwell_zones_json", "[]").value)
+        self.stairwell_zones_file = str(self.declare_parameter("stairwell_zones_file", "").value).strip()
         self.stairwell_zones = []
-        try:
-            parsed_zones = json.loads(raw_zones_json)
-            if isinstance(parsed_zones, list):
-                self.stairwell_zones = [normalize_stairwell_zone(z) for z in parsed_zones if isinstance(z, dict)]
-        except Exception:
-            self.stairwell_zones = []
+        if self.stairwell_zones_file:
+            try:
+                self.stairwell_zones = load_stairwell_zones_file(self.stairwell_zones_file)
+                if self.stairwell_zones:
+                    self.get_logger().info(
+                        f"Loaded {len(self.stairwell_zones)} stairwell zone(s) from '{self.stairwell_zones_file}'"
+                    )
+            except Exception as exc:
+                self.get_logger().warning(
+                    f"Failed to load stairwell_zones_file '{self.stairwell_zones_file}': {exc}"
+                )
+        if not self.stairwell_zones:
+            try:
+                parsed_zones = json.loads(raw_zones_json)
+                if isinstance(parsed_zones, list):
+                    self.stairwell_zones = [
+                        normalize_stairwell_zone(z) for z in parsed_zones if isinstance(z, dict)
+                    ]
+            except Exception:
+                self.stairwell_zones = []
 
         self.deadzone_mode = str(self.declare_parameter("deadzone_mode", "lift").value)
         self.stop_epsilon_xy = float(self.declare_parameter("stop_epsilon_xy", 0.06).value)
         self.stop_epsilon_x = float(self.declare_parameter("stop_epsilon_x", self.stop_epsilon_xy).value)
-        self.stop_epsilon_y = float(self.declare_parameter("stop_epsilon_y", 0.12).value)
-        self.stop_epsilon_yaw = float(self.declare_parameter("stop_epsilon_yaw", 0.12).value)
+        self.stop_epsilon_y = float(self.declare_parameter("stop_epsilon_y", 0.24).value)
+        self.stop_epsilon_yaw = float(self.declare_parameter("stop_epsilon_yaw", 0.22).value)
         self.require_rl_state = bool(self.declare_parameter("require_rl_state", True).value)
+        self.require_live_odom = bool(self.declare_parameter("require_live_odom", not self.dryrun).value)
+        self.odom_timeout_sec = float(self.declare_parameter("odom_timeout_sec", 0.60).value)
+        self.odom_max_jump_m = float(self.declare_parameter("odom_max_jump_m", 0.45).value)
+        self.odom_max_speed_mps = float(self.declare_parameter("odom_max_speed_mps", 2.50).value)
+        self.odom_max_vz_mps = float(self.declare_parameter("odom_max_vz_mps", 1.20).value)
+        self.odom_max_stamp_lag_sec = float(self.declare_parameter("odom_max_stamp_lag_sec", 0.80).value)
+        self.odom_max_abs_coord_m = float(self.declare_parameter("odom_max_abs_coord_m", 250.0).value)
 
-        # 保守安全速度上限（敏捷-楼梯 0x3003 有效区间: vx>=0.15, vy>=0.30, vyaw>=0.40）
-        self.max_vx = float(self.declare_parameter("max_vx", 0.45).value)
-        self.max_vy = float(self.declare_parameter("max_vy", 0.40).value)
-        self.max_vyaw = float(self.declare_parameter("max_vyaw", 0.65).value)
+        # 安全速度上限（平地 <=0.55 m/s，进入楼梯间自动收紧至 stair_max_vx <=0.45 m/s）
+        self.max_vx = float(self.declare_parameter("max_vx", 0.55).value)
+        self.max_vy = float(self.declare_parameter("max_vy", 0.35).value)
+        self.max_vyaw = float(self.declare_parameter("max_vyaw", 0.55).value)
 
         # 变化率上限 (m/s^2, rad/s^2)
         self.max_acc_x = float(self.declare_parameter("max_acc_x", 1.0).value)
@@ -404,6 +474,8 @@ class TwistToNavCmdBridge(Node):
         self.current_out = (0.0, 0.0, 0.0)
         self.last_tick_mono = time.monotonic()
         self.last_status_mono = 0.0
+        self._last_cmd_log_mono = 0.0
+        self._was_nonzero_cmd = False
         self.frame_seq = 0
         self.gait_seq = 0
 
@@ -415,7 +487,13 @@ class TwistToNavCmdBridge(Node):
         self.soft_estop_active = False
         self.hard_estop_active = False
         self.editor_estop_active = False
+        self.estop_wait_new_path = False
+        self._path_seq = 0
         self.latest_odom_xyz = None
+        self.latest_odom_mono = 0.0
+        self.latest_odom_stamp_lag = None
+        self.odom_jump_fault = False
+        self.odom_fault_reason = ""
         self.in_stairwell = False
         self.active_stairwell_zone_id = ""
         self.active_stairwell_zone_name = ""
@@ -425,16 +503,19 @@ class TwistToNavCmdBridge(Node):
         self.cmd_sub = self.create_subscription(
             Twist, self.cmd_vel_topic, self._cmd_callback, 10
         )
-        self.editor_estop_sub = self.create_subscription(
-            Bool, self.editor_estop_topic, self._editor_estop_callback, 10
-        )
-        self.odom_sub = self.create_subscription(
-            Odometry, self.odom_topic, self._odom_callback, qos_profile_sensor_data
-        )
         zone_qos = QoSProfile(
             depth=1,
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.editor_estop_sub = self.create_subscription(
+            Bool, self.editor_estop_topic, self._editor_estop_callback, zone_qos
+        )
+        self.initial_path_sub = self.create_subscription(
+            Path, "/initial_path", self._initial_path_callback, zone_qos
+        )
+        self.odom_sub = self.create_subscription(
+            Odometry, self.odom_topic, self._odom_callback, qos_profile_sensor_data
         )
         self.stairwell_zones_sub = self.create_subscription(
             String, self.stairwell_zones_topic, self._stairwell_zones_callback, zone_qos
@@ -491,14 +572,102 @@ class TwistToNavCmdBridge(Node):
         triggered = bool(msg.data)
         if triggered and not self.editor_estop_active:
             self.get_logger().error("Web editor software E-stop triggered! Zeroing /NAV_CMD.")
+            self.current_out = (0.0, 0.0, 0.0)
+            self.latest_cmd = (0.0, 0.0, 0.0)
+            self.has_cmd = False
+            if self._path_seq > 0:
+                self.estop_wait_new_path = True
         elif not triggered and self.editor_estop_active:
-            self.get_logger().info("Web editor software E-stop cleared.")
+            self.get_logger().info(
+                "Web editor software E-stop cleared"
+                + (" (holding zero until next /initial_path to prevent stale-trajectory lurch)." if self.estop_wait_new_path else ".")
+            )
+            self.latest_cmd = (0.0, 0.0, 0.0)
+            self.has_cmd = False
         self.editor_estop_active = triggered
+
+    def _initial_path_callback(self, msg):
+        if msg is not None and len(getattr(msg, "poses", [])) >= 2:
+            self._path_seq += 1
+            if self.estop_wait_new_path or self.odom_jump_fault:
+                self.estop_wait_new_path = False
+                self.odom_jump_fault = False
+                self.odom_fault_reason = ""
+                self.get_logger().info(
+                    f"Received fresh /initial_path (#{self._path_seq}); releasing post-E-stop/odom-fault latch."
+                )
 
     def _odom_callback(self, msg):
         p = msg.pose.pose.position
-        if math.isfinite(p.x) and math.isfinite(p.y) and math.isfinite(p.z):
-            self.latest_odom_xyz = (float(p.x), float(p.y), float(p.z))
+        tw = msg.twist.twist.linear
+        now_m = time.monotonic()
+        if not (
+            math.isfinite(p.x)
+            and math.isfinite(p.y)
+            and math.isfinite(p.z)
+            and math.isfinite(tw.x)
+            and math.isfinite(tw.y)
+            and math.isfinite(tw.z)
+        ):
+            self.odom_jump_fault = True
+            self.odom_fault_reason = "non_finite_odom"
+            self.estop_wait_new_path = True
+            self.current_out = (0.0, 0.0, 0.0)
+            self.get_logger().error("Non-finite /lio/odom received! Zeroing /NAV_CMD & latching stop.")
+            return
+        stamp_sec = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+        if stamp_sec > 1.0:
+            now_ros_sec = self.get_clock().now().nanoseconds * 1e-9
+            lag = now_ros_sec - stamp_sec
+            self.latest_odom_stamp_lag = round(lag, 3) if abs(lag) < 60.0 else None
+        else:
+            self.latest_odom_stamp_lag = None
+        cur_xyz = (float(p.x), float(p.y), float(p.z))
+        if max(abs(cur_xyz[0]), abs(cur_xyz[1]), abs(cur_xyz[2])) > self.odom_max_abs_coord_m:
+            self.odom_jump_fault = True
+            self.odom_fault_reason = "odom_diverged_bounds"
+            self.estop_wait_new_path = True
+            self.current_out = (0.0, 0.0, 0.0)
+            self.get_logger().error(
+                f"Diverged /lio/odom {cur_xyz} > {self.odom_max_abs_coord_m:.0f}m! Zeroing /NAV_CMD & latching stop.",
+                throttle_duration_sec=1.0,
+            )
+            return
+        speed_3d = math.sqrt(float(tw.x) ** 2 + float(tw.y) ** 2 + float(tw.z) ** 2)
+        if (speed_3d > self.odom_max_speed_mps or abs(float(tw.z)) > self.odom_max_vz_mps) and (
+            self._was_nonzero_cmd or self._path_seq > 0
+        ):
+            self.odom_jump_fault = True
+            self.odom_fault_reason = f"odom_speed_{speed_3d:.2f}mps"
+            self.estop_wait_new_path = True
+            self.current_out = (0.0, 0.0, 0.0)
+            self.latest_cmd = (0.0, 0.0, 0.0)
+            self.has_cmd = False
+            self.get_logger().error(
+                f"Abnormal /lio/odom velocity |v|={speed_3d:.2f}m/s (vz={float(tw.z):+.2f})! "
+                "Zeroing /NAV_CMD & latching stop until next /initial_path.",
+                throttle_duration_sec=1.0,
+            )
+        elif self.latest_odom_xyz is not None and 0.0 < (now_m - self.latest_odom_mono) <= 1.0:
+            dt_odom = max(0.05, now_m - self.latest_odom_mono)
+            jump = math.dist(cur_xyz, self.latest_odom_xyz)
+            implied_v = jump / dt_odom
+            if (jump > self.odom_max_jump_m or implied_v > self.odom_max_speed_mps) and (
+                self._was_nonzero_cmd or self._path_seq > 0
+            ):
+                self.odom_jump_fault = True
+                self.odom_fault_reason = f"odom_jump_{jump:.2f}m({implied_v:.1f}mps)"
+                self.estop_wait_new_path = True
+                self.current_out = (0.0, 0.0, 0.0)
+                self.latest_cmd = (0.0, 0.0, 0.0)
+                self.has_cmd = False
+                self.get_logger().error(
+                    f"Sudden /lio/odom jump {jump:.2f}m ({implied_v:.1f}m/s)! "
+                    "Zeroing /NAV_CMD & latching stop until next /initial_path.",
+                    throttle_duration_sec=1.0,
+                )
+        self.latest_odom_xyz = cur_xyz
+        self.latest_odom_mono = now_m
 
     def _stairwell_zones_callback(self, msg):
         try:
@@ -526,6 +695,14 @@ class TwistToNavCmdBridge(Node):
             self.prev_motion_state = state_val
             self.motion_state = state_val
             if state_val == STATE_SOFT_ESTOP:
+                if not self.soft_estop_active and (self._path_seq > 0 or self._was_nonzero_cmd):
+                    self.estop_wait_new_path = True
+                    self.current_out = (0.0, 0.0, 0.0)
+                    self.latest_cmd = (0.0, 0.0, 0.0)
+                    self.has_cmd = False
+                    self.get_logger().error(
+                        "Soft E-stop (state=2) observed -> latched post-E-stop hold until next /initial_path."
+                    )
                 self.soft_estop_active = True
             elif state_val == STATE_RL_CONTROL:
                 self.soft_estop_active = False
@@ -542,9 +719,14 @@ class TwistToNavCmdBridge(Node):
         self.prev_motion_state = state_val
         self.motion_state = state_val
         if state_val == STATE_SOFT_ESTOP:
+            if not self.soft_estop_active and (self._path_seq > 0 or self._was_nonzero_cmd):
+                self.estop_wait_new_path = True
+                self.current_out = (0.0, 0.0, 0.0)
+                self.latest_cmd = (0.0, 0.0, 0.0)
+                self.has_cmd = False
             self.soft_estop_active = True
             self.get_logger().error(
-                "Soft E-stop (state=2) observed on /MOTION_STATE! Zeroing /NAV_CMD.",
+                "Soft E-stop (state=2) observed on /MOTION_STATE! Zeroing /NAV_CMD & latching stop.",
                 throttle_duration_sec=1.0,
             )
         elif state_val == STATE_RL_CONTROL:
@@ -553,7 +735,14 @@ class TwistToNavCmdBridge(Node):
     def _hes_callback(self, msg):
         triggered = int(msg.data) != 0
         if triggered and not self.hard_estop_active:
-            self.get_logger().error("Hardware E-stop (/HES_STATUS=1) triggered! Zeroing /NAV_CMD.")
+            if self._path_seq > 0 or self._was_nonzero_cmd:
+                self.estop_wait_new_path = True
+            self.current_out = (0.0, 0.0, 0.0)
+            self.latest_cmd = (0.0, 0.0, 0.0)
+            self.has_cmd = False
+            self.get_logger().error(
+                "Hardware E-stop (/HES_STATUS=1) triggered! Zeroing /NAV_CMD & latching stop."
+            )
         self.hard_estop_active = triggered
 
     def _is_robot_stationary(self):
@@ -599,11 +788,46 @@ class TwistToNavCmdBridge(Node):
             )
             return self.current_out
 
+        # 1.2 解除急停防窜车保护：旧轨迹未重新下发前保持零速，避免 closed_loop_controller 残留速度突然起步
+        if self.estop_wait_new_path:
+            self.current_out = (0.0, 0.0, 0.0)
+            self.get_logger().info(
+                "Post-E-stop safety latch active: waiting for new /initial_path before resuming motion",
+                throttle_duration_sec=2.0,
+            )
+            return self.current_out
+
         if self.require_rl_state and self.motion_state is not None and self.motion_state != STATE_RL_CONTROL:
             self.current_out = (0.0, 0.0, 0.0)
             self.get_logger().warning(
                 f"Robot motion_state={self.motion_state} != RL(17); holding zero velocity",
                 throttle_duration_sec=2.0,
+            )
+            return self.current_out
+
+        # 1.3 运行期 /lio/odom 活性与跳变保护：定位断流或突然跳飞时立即归零并锁止防盲跑
+        raw_nonzero = (
+            self.has_cmd
+            and (now_mono - self.last_cmd_mono) <= self.cmd_timeout_sec
+            and max(abs(self.latest_cmd[0]), abs(self.latest_cmd[1]), abs(self.latest_cmd[2])) > 1e-3
+        )
+        odom_safe, odom_reason = evaluate_odom_safety(
+            now_mono=now_mono,
+            latest_odom_mono=self.latest_odom_mono,
+            timeout_sec=self.odom_timeout_sec,
+            jump_fault=self.odom_jump_fault,
+            require_live_odom=(self.require_live_odom and not self.dryrun),
+            has_active_motion=(raw_nonzero or self._was_nonzero_cmd),
+            stamp_lag_sec=self.latest_odom_stamp_lag,
+            max_stamp_lag_sec=self.odom_max_stamp_lag_sec,
+        )
+        if not odom_safe:
+            if self._was_nonzero_cmd or raw_nonzero:
+                self.estop_wait_new_path = True
+            self.current_out = (0.0, 0.0, 0.0)
+            self.get_logger().error(
+                f"Runtime /lio/odom safety trip ({odom_reason}); holding zero /NAV_CMD!",
+                throttle_duration_sec=1.0,
             )
             return self.current_out
 
@@ -712,6 +936,11 @@ class TwistToNavCmdBridge(Node):
             "hard_estop": self.hard_estop_active,
             "soft_estop": self.soft_estop_active,
             "editor_estop": self.editor_estop_active,
+            "estop_wait_new_path": self.estop_wait_new_path,
+            "odom_jump_fault": self.odom_jump_fault,
+            "odom_fault_reason": self.odom_fault_reason,
+            "odom_stamp_lag_sec": self.latest_odom_stamp_lag,
+            "path_seq": self._path_seq,
             "deadzone": [dz_x, dz_y, dz_yaw],
             "limits": [round(v, 3) for v in self.active_limits],
             "cmd_out": [round(v, 3) for v in self.current_out],
@@ -729,6 +958,24 @@ class TwistToNavCmdBridge(Node):
         now_mono = time.monotonic()
         vx, vy, vyaw = self._compute_safe_command(now_mono)
         self._maybe_publish_status(now_mono)
+
+        nonzero = (abs(vx) > 1e-3) or (abs(vy) > 1e-3) or (abs(vyaw) > 1e-3)
+        if nonzero and (not self._was_nonzero_cmd or (now_mono - self._last_cmd_log_mono) >= 0.5):
+            self._last_cmd_log_mono = now_mono
+            rx, ry, raw_yaw = self.latest_cmd
+            odom_s = (
+                f"({self.latest_odom_xyz[0]:.2f},{self.latest_odom_xyz[1]:.2f},{self.latest_odom_xyz[2]:.2f})"
+                if self.latest_odom_xyz
+                else "none"
+            )
+            self.get_logger().info(
+                f"[NAV_CMD] raw=({rx:+.2f},{ry:+.2f},{raw_yaw:+.2f}) -> "
+                f"out=({vx:+.2f},{vy:+.2f},{vyaw:+.2f}) odom={odom_s} profile={self.active_speed_profile}"
+            )
+        elif not nonzero and self._was_nonzero_cmd:
+            self._last_cmd_log_mono = now_mono
+            self.get_logger().info("[NAV_CMD] -> ZERO (0.00, 0.00, 0.00)")
+        self._was_nonzero_cmd = nonzero
 
         if self.dryrun:
             twist = Twist()

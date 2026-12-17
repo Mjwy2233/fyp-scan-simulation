@@ -28,6 +28,8 @@ closed_loop_controller:
     max_vyaw: 1.0
     # 到达终点容差半径(m)，进入后速度归零 / Goal arrival tolerance radius (m)
     finish_dist: 0.15
+    # 是否允许双向行驶（目标在车身后方 >110° 时直接后退 vx<0，默认 false 保持原版仿真基线，真机在 step1_navigation.yaml 开启）
+    allow_reverse: false
 
 open_loop_controller:
   ros__parameters:

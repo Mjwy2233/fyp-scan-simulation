@@ -26,43 +26,56 @@
 
 ---
 
-## 2. 机器狗 GOS 机载一键复现（导师复现入口）
+## 2. 统一入口脚本与标准化操作手册
 
-所有建图、重定位、路线录制、规划与底盘桥接脚本均**直接运行在机器狗 GOS (`10.21.31.104`) 的持久后台容器内**，电脑仅作 SSH 终端（楼梯间断网不中断任务）。完整逐步复现手册见 **[REPRODUCE_ON_M20.md](REPRODUCE_ON_M20.md)**：
+全部零散命令已整理为 3 个标准化入口脚本，无个人本机硬编码路径，完整分步操作请直接阅读 **[OPERATION_MANUAL.md](OPERATION_MANUAL.md)**：
 
-```bash
-# SSH 登进 GOS (10.21.31.104) 并进入 /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2 后:
-./scripts/m20_gos.sh up                                  # 启动持久容器 + /IMU->/m20/imu 转发
-./scripts/m20_gos.sh build                               # 隔离编译 10 个真机包
-./scripts/m20_gos.sh check                               # S1 传感器门禁体检
-./scripts/m20_gos.sh map-start && ./scripts/m20_gos.sh map-stop   # Step 0 防断网建图与校验
-./scripts/m20_gos.sh reloc-start && ./scripts/m20_gos.sh route-record  # S1b 重定位与录路线
-./scripts/m20_gos.sh nav-dryrun                          # S1b 空跑 (/cmd_vel_dryrun)
-./scripts/m20_gos.sh nav-live --gait stair               # S2-S5 实车闭环 (/NAV_CMD)
-./scripts/m20_gos.sh stop                                # 一键安全停机
-```
+- **电脑端 / 新环境入口 (`scripts/m20_pc.sh` & `scripts/setup_env.sh`)**：
+  ```bash
+  ./scripts/m20_pc.sh setup --sim                         # 新环境一键安装 ROS 2 / C++ / Python 依赖
+  ./scripts/m20_pc.sh build sim                           # 隔离编译完整 16 个 ROS 2 包
+  ./scripts/m20_pc.sh test --colcon                       # 24 项单元测试 + C++/Launch 集成测试
+  ./scripts/m20_pc.sh editor stair_new2_204719.pcd 8088   # 启动电脑端离线 Web 控制台 (http://127.0.0.1:8088)
+  ./scripts/m20_pc.sh sim-route --pcd stair_new2_204719.pcd --route stage3_1f_to_2f_full.yaml --gif out.gif
+  ./scripts/m20_pc.sh gos-list                            # 查看 GOS 上已录地图与 rosbag
+  ./scripts/m20_pc.sh pull-map --latest                   # 拉取最新 PCD 地图并自动校验
+  ./scripts/m20_pc.sh pull-bag --latest                   # 拉取最新 rosbag2 数据包
+  ./scripts/m20_pc.sh push-routes --all                   # 推送编辑好的路线 YAML 与楼梯间 JSON 到 GOS
+  ./scripts/m20_pc.sh sync-code                           # 增量同步本仓库至 GOS
+  ```
+- **机器狗 GOS (`10.21.31.104`) 机载防断网入口 (`scripts/m20_gos.sh`)**：
+  ```bash
+  ./scripts/m20_gos.sh up                                 # 启动持久容器 (CPUs 4-7) + /IMU->/m20/imu 转发
+  ./scripts/m20_gos.sh build                              # 隔离编译 10 个真机包
+  ./scripts/m20_gos.sh check 5 && ./scripts/m20_gos.sh check-chassis 5
+  ./scripts/m20_gos.sh map-start building_1f_3f           # Step 0 防断网建图 + rosbag2
+  ./scripts/m20_gos.sh map-stop                           # 优雅落盘 + rosbag2 收尾 + 自动校验
+  ./scripts/m20_gos.sh reloc-start --pcd stair_new2_204719.pcd [--init-pose x,y,z,r,p,yaw]
+  ./scripts/m20_gos.sh editor stair_new2_204719.pcd 8088  # 启动在线 Web 控制台 (http://10.21.31.104:8088)
+  ./scripts/m20_gos.sh nav-dryrun --pcd stair_new2_204719.pcd --route stage3_1f_to_2f_full.yaml --gait stair
+  ./scripts/m20_gos.sh nav-live   --pcd stair_new2_204719.pcd --route stage3_1f_to_2f_full.yaml --gait stair
+  ./scripts/m20_gos.sh stop                               # 一键安全停机
+  ```
 
 ---
 
 ## 3. 电脑端一键编译与仿真链路验证（Ubuntu 22.04 / ROS 2 Humble）
 
-> 说明：PC 仿真仅用于验证软件链路与配置完整性，不作为真机爬楼能力证明。
+> 说明：PC 仿真仅用于验证软件链路、Mode 3 局部避障重规划与路线可行性，不替代真机足端爬楼验收。
 
 ```bash
-# 1. 全量隔离编译（含 drdds, basic, super_lio, scan_planner, simulator）
-./deploy.sh --mode sim --build --build-only
+# 1. 新环境依赖检查与全量隔离编译（含 drdds, basic, super_lio, scan_planner, simulator）
+./scripts/m20_pc.sh setup --sim --check
+./scripts/m20_pc.sh build sim
 
-# 2. 运行全部单元测试与 Launch 测试（含新增 test_m20_pipeline_unit）
-source /opt/ros/humble/setup.bash && source install/local_setup.bash
-colcon test --packages-select scan_planner --event-handlers console_direct+
-colcon test-result --verbose
+# 2. 运行全部单元测试、C++ 测试与 Launch 测试
+./scripts/m20_pc.sh test --colcon
 
-# 3. 运行 Mode 3 跨层 3D 仿真演练（无显示器可追加 --no-rviz）
-./deploy.sh --mode sim --step demo3d
+# 3. 运行真实 C++ Mode 3 质点闭环仿真（stair_new2_204719.pcd 实测多楼层点云）
+./scripts/m20_pc.sh sim-route --pcd stair_new2_204719.pcd --route stage1_1f_short.yaml
 
-# 4. 校验 Mode 3 示例路线
-ros2 run scan_planner validate_route.py \
-  --route src/planner/plan_manage/config/route_1f_2f.example.yaml
+# 4. 运行 Mode 3 跨层 3D 坡道 RViz 仿真演练（无显示器可追加 --no-rviz）
+./scripts/m20_pc.sh sim-demo3d
 ```
 
 ---
@@ -87,6 +100,8 @@ git diff main.. -- \
 
 ## 5. 详细部署方案与上游声明
 
-- **导师机载一键复现手册（全流程在狗上执行）**：**[REPRODUCE_ON_M20.md](REPRODUCE_ON_M20.md)**
+- **标准化全流程操作手册（新环境编译/录图/拉包/控制台/仿真/实机/重定位/Mode 3）**：**[OPERATION_MANUAL.md](OPERATION_MANUAL.md)**
+- **实地三阶段安全验收执行清单**：**[FIELD_TEST_3STAGE_PLAN.md](FIELD_TEST_3STAGE_PLAN.md)**
+- **导师机载一键复现精简手册（全流程在狗上执行）**：**[REPRODUCE_ON_M20.md](REPRODUCE_ON_M20.md)**
 - 完整的 **山猫 M20 Pro 网络隔离、GOS 离线 Docker、`base_link` 对齐规范与 S0–S5 分级验收流程** 见：**[DEPLOYMENT_PLAN.md](DEPLOYMENT_PLAN.md)**。
 - 单包说明见 [src/planner/plan_manage/README.md](src/planner/plan_manage/README.md)；Super-LIO 上游版本锁定与 GPL-3.0 说明见 [src/localization/UPSTREAM_PIN.md](src/localization/UPSTREAM_PIN.md)；原版说明保留于 [README.md](README.md) 与 [NOTICE](NOTICE)。

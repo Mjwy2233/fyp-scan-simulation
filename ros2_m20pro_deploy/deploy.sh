@@ -54,6 +54,8 @@ AUTO_SET_GAIT=""
 ENABLE_MAP_EDITOR=""
 EDITOR_PORT=""
 STAIR_SKELETON=""
+INIT_POSE=""
+ZONES_FILE=""
 ENABLE_IMU_RELAY=""       # "" -> follow YAML (real default: true); false when managed by m20_gos.sh
 IMU_TOPIC=""
 REAL_CONFIRM=false
@@ -80,7 +82,9 @@ Options:
   --pcd <path>                指定先验 PCD 地图绝对路径 (仅给重定位与 RViz)
   --route <path>              指定 Mode 3 连续 3D 地面路线 YAML 路径 (同 --reference-path)
   --reference-path <path>     同 --route，透传至 reference_path_file
-  --body-height <m>           覆盖机身原点离地高度 (M20 默认 0.45，需与路线录制一致)
+  --body-height <m>           覆盖机身原点离地高度 (M20 默认 0.50，需与路线录制一致)
+  --init-pose <x,y,z,r,p,y>   Super-LIO 重定位初值 'x,y,z,roll_deg,pitch_deg,yaw_deg' (非原点起跑如楼梯口时用)
+  --zones <path>              楼梯间范围 JSON 路径 (默认自动匹配 <routes_dir>/<pcd_stem>.stairwell_zones.json)
   --navi-mode <1|3>           覆盖导航模式 (真机主线默认 3)
   --controller <closed_loop|open_loop>  覆盖仿真控制器模式 (真机固定 closed_loop)
   --cmd-vel <topic>           覆盖控制器输出话题 (默认 /cmd_vel)
@@ -124,6 +128,8 @@ while [[ $# -gt 0 ]]; do
     --no-editor)              ENABLE_MAP_EDITOR="false"; shift ;;
     --editor-port)            EDITOR_PORT="$2"; shift 2 ;;
     --stair-skeleton)         STAIR_SKELETON="$2"; shift 2 ;;
+    --init-pose)              INIT_POSE="$2"; shift 2 ;;
+    --zones)                  ZONES_FILE="$2"; shift 2 ;;
     --slam-backend)           SLAM_BACKEND="$2"; shift 2 ;;
     --enable-fusion)          ENABLE_FUSION="$2"; shift 2 ;;
     --no-imu-relay)           ENABLE_IMU_RELAY="false"; shift ;;
@@ -172,9 +178,18 @@ if [[ -n "${RMW_IMPL_USER}" ]]; then
   export RMW_IMPLEMENTATION="${RMW_IMPL_USER}"
 elif [[ "${MODE}" == "real" ]]; then
   # GOS 真机主线默认 CycloneDDS (实测直收宿主机 DrDDS /LIDAR/POINTS 10Hz + 转发 /m20/imu 200Hz)
-  export RMW_IMPLEMENTATION="rmw_cyclonedds_cpp"
-  if [[ -z "${CYCLONEDDS_URI:-}" && -f "${WS_ROOT}/docker/cyclonedds_m20.xml" ]]; then
-    export CYCLONEDDS_URI="file://${WS_ROOT}/docker/cyclonedds_m20.xml"
+  if [[ -d "/opt/ros/${ROS_DISTRO_PREF}/share/rmw_cyclonedds_cpp" ]]; then
+    export RMW_IMPLEMENTATION="rmw_cyclonedds_cpp"
+    if [[ -z "${CYCLONEDDS_URI:-}" && -f "${WS_ROOT}/docker/cyclonedds_m20.xml" ]]; then
+      export CYCLONEDDS_URI="file://${WS_ROOT}/docker/cyclonedds_m20.xml"
+    fi
+  elif [[ "${BUILD_ONLY}" == "true" || "${CHECK_ENV_ONLY}" == "true" ]]; then
+    echo "[WARN] ros-${ROS_DISTRO_PREF}-rmw-cyclonedds-cpp not installed on this host; falling back to rmw_fastrtps_cpp for build/check." >&2
+    export RMW_IMPLEMENTATION="rmw_fastrtps_cpp"
+  else
+    echo "[ERROR] Real-robot mode requires ros-${ROS_DISTRO_PREF}-rmw-cyclonedds-cpp." >&2
+    echo "        Install via './scripts/setup_env.sh --real' or run inside the GOS Docker container ('./scripts/m20_gos.sh up')." >&2
+    exit 1
   fi
 else
   export RMW_IMPLEMENTATION="rmw_fastrtps_cpp"
@@ -227,25 +242,31 @@ build_workspace() {
     symlink_flag=""
   fi
 
+  # Ensure all Python node scripts & shell entrypoints are executable (protects against zip downloads + --symlink-install)
+  chmod +x "${WS_ROOT}/deploy.sh" "${WS_ROOT}/scripts"/*.sh \
+    "${WS_ROOT}/src/planner/plan_manage/scripts"/*.py 2>/dev/null || true
+
   cd "${WS_ROOT}"
   if [[ "${scope}" == "fast" ]]; then
     echo "[BUILD] Incrementally building package 'scan_planner'..."
+    local test_flag="-DBUILD_TESTING=ON"
+    [[ "${MODE}" == "real" ]] && test_flag="-DBUILD_TESTING=OFF"
     # shellcheck disable=SC2086
     colcon build ${symlink_flag} \
       --packages-select scan_planner \
-      --cmake-args -DCMAKE_BUILD_TYPE=Release
+      --cmake-args -DCMAKE_BUILD_TYPE=Release "${test_flag}" "-DRMW_IMPLEMENTATION=${RMW_IMPLEMENTATION}"
   elif [[ "${MODE}" == "real" ]]; then
     echo "[BUILD] Building real-robot packages (drdds, basic, super_lio, planner, map_generator)..."
     # shellcheck disable=SC2086
     colcon build ${symlink_flag} \
       --packages-select drdds basic super_lio scan_planner_msgs plan_env \
         path_searching bspline_opt traj_utils scan_planner map_generator \
-      --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+      --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF "-DRMW_IMPLEMENTATION=${RMW_IMPLEMENTATION}"
   else
     echo "[BUILD] Building full isolated workspace (drdds, basic, super_lio, planner, simulator)..."
     # shellcheck disable=SC2086
     colcon build ${symlink_flag} \
-      --cmake-args -DCMAKE_BUILD_TYPE=Release
+      --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON "-DRMW_IMPLEMENTATION=${RMW_IMPLEMENTATION}"
   fi
 }
 
@@ -350,6 +371,8 @@ else
   [[ -n "${ENABLE_MAP_EDITOR}" ]] && LAUNCH_ARGS+=("enable_map_editor:=${ENABLE_MAP_EDITOR}")
   [[ -n "${EDITOR_PORT}" ]] && LAUNCH_ARGS+=("editor_port:=${EDITOR_PORT}")
   [[ -n "${STAIR_SKELETON}" ]] && LAUNCH_ARGS+=("stair_skeleton_file:=${STAIR_SKELETON}")
+  [[ -n "${INIT_POSE}" ]] && LAUNCH_ARGS+=("init_pose:=${INIT_POSE}")
+  [[ -n "${ZONES_FILE}" ]] && LAUNCH_ARGS+=("stairwell_zones_file:=${ZONES_FILE}")
   echo "[LAUNCH] ros2 launch scan_planner step1_navigation.launch.py ${LAUNCH_ARGS[*]}"
   exec ros2 launch scan_planner step1_navigation.launch.py "${LAUNCH_ARGS[@]}"
 fi

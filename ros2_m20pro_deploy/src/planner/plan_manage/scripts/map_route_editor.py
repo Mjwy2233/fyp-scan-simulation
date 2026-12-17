@@ -22,12 +22,14 @@ import heapq
 import json
 import math
 import os
+import shutil
 import struct
 import sys
 import threading
 import time
 import urllib.parse
 import webbrowser
+from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -44,6 +46,7 @@ from stairwell_planner import (  # noqa: E402
     DEFAULT_INFLATE_SOFT_M,
     DEFAULT_REF_HEIGHT_M,
     DEFAULT_VOXEL_SIZE_M,
+    auto_calibrate_stairwell_zone,
     auto_propose_stairwell_zones,
     build_inflation_design_summary,
     detect_floors_and_heights,
@@ -137,15 +140,27 @@ def load_pcd_points(pcd_path):
 def _build_layers_from_floors(points, floors, story_heights):
     """根据已识别/用户调整的主楼层与层高列表生成前端切片列表（兼容旧版 floor_*/stair_*/all 格式）。"""
     layers = []
+    sorted_zs = sorted(float(f["z_floor"]) for f in floors) if floors else []
     for i, fl in enumerate(floors):
         zf = round(float(fl["z_floor"]), 3)
+        z_prev = sorted_zs[i - 1] if i > 0 and i < len(sorted_zs) else None
+        z_next = sorted_zs[i + 1] if (i + 1) < len(sorted_zs) else None
+        # 普适相邻层感知切片带：兼容大尺度长走廊点云高程缓坡/漂移，同时严防切入上下相邻楼层
+        auto_zmin = max(zf - 0.65, z_prev + 1.90) if z_prev is not None else (zf - 0.65)
+        auto_zmax = min(zf + 2.15, z_next - 0.85) if z_next is not None else (zf + 2.65)
+        zmin = round(float(min(fl.get("z_min", auto_zmin), auto_zmin)), 2)
+        zmax = round(float(max(fl.get("z_max", auto_zmax), auto_zmax)), 2)
+        if z_prev is not None:
+            zmin = round(max(zmin, z_prev + 1.85), 2)
+        if z_next is not None:
+            zmax = round(min(zmax, z_next - 0.80), 2)
         layers.append(
             {
                 "id": fl.get("id") or f"floor_{i + 1}",
                 "floor_index": i + 1,
                 "name": fl.get("name") or f"{i + 1}F (z={zf:+.2f}m)",
-                "z_min": round(float(fl.get("z_min", zf - 0.35)), 2),
-                "z_max": round(float(fl.get("z_max", zf + 1.55)), 2),
+                "z_min": zmin,
+                "z_max": zmax,
                 "z_floor": zf,
                 "area_m2": fl.get("area_m2", 0.0),
                 "walk_m2": fl.get("walk_m2", 0.0),
@@ -206,6 +221,44 @@ def detect_z_layers(points, bin_size=0.10, min_sep_m=1.2):
 # ==============================================================================
 # 2. 单点 (x, y) 地面高程反算、离墙安全距离与 2D 占据栅格 A* 规划
 # ==============================================================================
+def _pick_floor_cluster_z(local_z, z_min, z_ref=None):
+    """在宽楼层切片内剔除下层天花板探入残片，稳健提取当前楼层真实地面高程（普适平层与缓坡）。"""
+    if local_z is None or len(local_z) == 0:
+        return None
+    zs = np.sort(np.asarray(local_z, dtype=np.float64))
+    if len(zs) < 6 or (float(zs[-1]) - float(zs[0])) <= 1.1:
+        return float(np.percentile(zs, 15))
+
+    # 按 >0.65m 垂直空隙切分为独立结构簇（可清晰分离“下层天花板薄片”与“本层走廊地面+墙体”）
+    gaps = np.where(np.diff(zs) > 0.65)[0]
+    if len(gaps) == 0:
+        return float(np.percentile(zs, 15))
+
+    edges = [0] + [int(g) + 1 for g in gaps] + [len(zs)]
+    clusters = [zs[edges[i] : edges[i + 1]] for i in range(len(edges) - 1)]
+    min_pts = max(3, int(0.06 * len(zs)))
+    major = [c for c in clusters if len(c) >= min_pts]
+    if not major:
+        major = clusters
+    if len(major) == 1:
+        return float(np.percentile(major[0], 15))
+
+    # 若存在多个簇，剔除贴着 z_min 下界截断且高度跨度很小 (<0.85m) 的下层天花板残片
+    non_sliver = []
+    for c in major:
+        is_bottom_sliver = (float(c[0]) - float(z_min)) < 0.35 and (float(c[-1]) - float(c[0])) < 0.85
+        if not is_bottom_sliver:
+            non_sliver.append(c)
+    cands = non_sliver if non_sliver else major
+
+    if z_ref is not None and math.isfinite(float(z_ref)):
+        ref = float(z_ref)
+        best = min(cands, key=lambda c: abs(float(np.percentile(c, 15)) - ref))
+    else:
+        best = max(cands, key=lambda c: len(c))
+    return float(np.percentile(best, 15))
+
+
 def estimate_ground_z_and_clearance(
     points,
     x,
@@ -262,10 +315,15 @@ def estimate_ground_z_and_clearance(
             warnings.append("该坐标附近在当前楼层切片内无点云支撑（可能超出地图范围）")
 
     if flat_lock_z is not None:
-        z_ground = float(flat_lock_z)
+        if point_count > 0:
+            local_p15 = _pick_floor_cluster_z(local_z, z_min=z_min, z_ref=flat_lock_z)
+            # 普适缓坡/长走廊自适应：若局部真实地面高程偏离全层中位超过 0.25 m，采用真实局部地面，防止航点埋入楼板之下
+            z_ground = local_p15 if abs(local_p15 - float(flat_lock_z)) > 0.25 else float(flat_lock_z)
+        else:
+            z_ground = float(flat_lock_z)
     elif point_count > 0:
-        # P15 分位稳健命中地面/台阶踏面，同时过滤少量地面下方离群点与墙体高点
-        z_ground = float(np.percentile(local_z, 15))
+        # 优先按当前楼层参考高度选主结构簇的 P15，彻底避免下层天花板探入把重定位 Z 拉低 2~3m
+        z_ground = _pick_floor_cluster_z(local_z, z_min=z_min, z_ref=z_hint)
     elif z_hint is not None:
         z_ground = float(z_hint)
     else:
@@ -319,6 +377,57 @@ def _dilate_binary_grid(grid, radius_cells):
     return out
 
 
+def _floor_voronoi_band(floors, floor_idx, z_fallback):
+    """按任意建筑的真实楼层高程分布计算第 floor_idx 层的普适 Voronoi 高程带 (z_lo, z_hi)。"""
+    if not floors:
+        zf = float(z_fallback)
+        return zf - 2.5, zf + 3.5
+    sorted_zs = sorted(float(f["z_floor"]) for f in floors)
+    idx = max(0, min(int(floor_idx), len(sorted_zs) - 1))
+    zf = sorted_zs[idx]
+    z_lo = (zf - 2.8) if idx == 0 else (0.5 * (sorted_zs[idx - 1] + zf) + 0.10)
+    z_hi = (zf + 3.8) if idx == len(sorted_zs) - 1 else (0.5 * (zf + sorted_zs[idx + 1]) - 0.10)
+    return float(z_lo), float(z_hi)
+
+
+def _estimate_local_surface_z(points, x, y, z_lo, z_hi, z_fallback, radius=0.65):
+    """在当前楼层 Voronoi 高程带 [z_lo, z_hi] 内查询 (x, y) 处的真实局部地面高程（兼容平层与长走廊缓坡）。"""
+    if points is None or len(points) == 0:
+        return float(z_fallback), 0
+    dx = points[:, 0] - float(x)
+    dy = points[:, 1] - float(y)
+    d2 = dx * dx + dy * dy
+    z_ok = (points[:, 2] >= float(z_lo)) & (points[:, 2] <= float(z_hi))
+    m = (d2 <= radius * radius) & z_ok
+    if not np.any(m):
+        m = (d2 <= (radius * 2.0) ** 2) & z_ok
+    if not np.any(m):
+        return float(z_fallback), 0
+    zs = points[m, 2]
+    z_p12 = float(np.percentile(zs, 12))
+    return z_p12, int(len(zs))
+
+
+def _smooth_flat_waypoints_z(pts_3d, max_slope=0.14):
+    """对同一平层路径的局部地面 Z 做温和限坡平滑，防止墙边噪点引起突刺，同时忠实贴合走廊坡度。"""
+    if len(pts_3d) <= 2:
+        return [(round(float(p[0]), 4), round(float(p[1]), 4), round(float(p[2]), 4)) for p in pts_3d]
+    zs = [float(p[2]) for p in pts_3d]
+    med = list(zs)
+    for i in range(1, len(zs) - 1):
+        med[i] = sorted((zs[i - 1], zs[i], zs[i + 1]))[1]
+    out = [med[0]]
+    for i in range(1, len(med)):
+        ds = math.hypot(pts_3d[i][0] - pts_3d[i - 1][0], pts_3d[i][1] - pts_3d[i - 1][1])
+        lim = max(0.08, ds * max_slope + 0.05)
+        dz = max(-lim, min(lim, med[i] - out[-1]))
+        out.append(out[-1] + dz)
+    return [
+        (round(float(pts_3d[i][0]), 4), round(float(pts_3d[i][1]), 4), round(float(out[i]), 4))
+        for i in range(len(pts_3d))
+    ]
+
+
 def build_2d_occupancy_grid(
     points,
     z_floor,
@@ -330,17 +439,23 @@ def build_2d_occupancy_grid(
     ground_z_hi=0.22,
     padding_m=1.0,
     structural_only=False,
+    z_band_lo=None,
+    z_band_hi=None,
 ):
     """基于指定楼层高度构建 2D 占据膨胀栅格，用于单点目标的避墙 2D A* 路由。
 
-    当 `structural_only=True` 且室内地图存在高墙（>1.75m）时，仅将延伸至 1.75~2.35m 的
-    建筑实体墙柱作为硬障碍膨胀，自动滤除建图时机器狗机身自反射与遥控操作员跟随残影。
+    当提供 `z_band_lo` / `z_band_hi` 时，先按 0.6m 粗网格估计每个局部区域的真实地面高程，
+    再计算相对局部地面的高度差 `h_above_gnd`，使大尺度缓坡/漂移长走廊的地面与墙体都能精准识别。
     """
     if points is None or len(points) == 0:
         return None
 
-    z_slice_top = z_floor + (2.40 if structural_only else obs_z_hi)
-    mask_slice = (points[:, 2] >= z_floor + ground_z_lo) & (points[:, 2] <= z_slice_top)
+    use_local_gnd = z_band_lo is not None and z_band_hi is not None and float(z_band_hi) > float(z_band_lo) + 1.0
+    if use_local_gnd:
+        mask_slice = (points[:, 2] >= float(z_band_lo)) & (points[:, 2] <= float(z_band_hi))
+    else:
+        z_slice_top = z_floor + (2.40 if structural_only else obs_z_hi)
+        mask_slice = (points[:, 2] >= z_floor + ground_z_lo) & (points[:, 2] <= z_slice_top)
     sub = points[mask_slice]
     if len(sub) == 0:
         return None
@@ -359,9 +474,35 @@ def build_2d_occupancy_grid(
         width = max(4, int(math.ceil((x_max - x_min) / resolution)))
         height = max(4, int(math.ceil((y_max - y_min) / resolution)))
 
-    obs_mask = (sub[:, 2] >= z_floor + obs_z_lo) & (sub[:, 2] <= z_floor + obs_z_hi)
+    if use_local_gnd:
+        coarse_res = 0.60
+        cw = max(2, int(math.ceil((x_max - x_min) / coarse_res)))
+        ch = max(2, int(math.ceil((y_max - y_min) / coarse_res)))
+        cgx = np.clip(((sub[:, 0] - x_min) / coarse_res).astype(np.int32), 0, cw - 1)
+        cgy = np.clip(((sub[:, 1] - y_min) / coarse_res).astype(np.int32), 0, ch - 1)
+        cid = cgy * cw + cgx
+        order = np.lexsort((sub[:, 2], cid))
+        cid_s = cid[order]
+        z_s = sub[order, 2]
+        uniq_c, first_idx, counts = np.unique(cid_s, return_index=True, return_counts=True)
+        p12_idx = first_idx + (counts * 0.12).astype(np.int64)
+        cell_gnd = np.full(ch * cw, np.inf, dtype=np.float32)
+        cell_gnd[uniq_c] = z_s[p12_idx]
+        g2d = cell_gnd.reshape(ch, cw)
+        pad = np.pad(g2d, 1, mode="edge")
+        local_min = g2d.copy()
+        for dy_c in range(3):
+            for dx_c in range(3):
+                local_min = np.minimum(local_min, pad[dy_c : dy_c + ch, dx_c : dx_c + cw])
+        ref_z = local_min[cgy, cgx]
+        ref_z = np.where(np.isfinite(ref_z), ref_z, float(z_floor))
+        rel_z = sub[:, 2] - ref_z
+    else:
+        rel_z = sub[:, 2] - float(z_floor)
+
+    obs_mask = (rel_z >= obs_z_lo) & (rel_z <= obs_z_hi)
     obs_pts = sub[obs_mask]
-    gnd_mask = (sub[:, 2] >= z_floor + ground_z_lo) & (sub[:, 2] <= z_floor + ground_z_hi)
+    gnd_mask = (rel_z >= ground_z_lo) & (rel_z <= ground_z_hi)
     gnd_pts = sub[gnd_mask]
 
     obstacle = np.zeros((height, width), dtype=bool)
@@ -373,7 +514,7 @@ def build_2d_occupancy_grid(
         if structural_only:
             # 1.80~2.02 m 位于站立操作员头顶 (<=1.75 m) 之上、标准门洞过梁 (>=2.05 m) 之下，
             # 可精准提取所有建筑实墙与门框立柱，同时彻底放行敞开的楼梯间门洞与走廊操作员残影！
-            hi_mask = (sub[:, 2] >= z_floor + 1.80) & (sub[:, 2] <= z_floor + 2.02)
+            hi_mask = (rel_z >= 1.80) & (rel_z <= 2.02)
             hi_pts = sub[hi_mask]
             if len(hi_pts) > 30:
                 hx = np.clip(((hi_pts[:, 0] - x_min) / resolution).astype(np.int32), 0, width - 1)
@@ -780,15 +921,17 @@ def plan_mode3_goal_route(
 
     doorway_fallback_notes = []
 
-    def _route_planar_segment(p_start, p_end, z_level, lock_flat):
+    def _route_planar_segment(p_start, p_end, z_level, lock_flat, z_band=None):
         if math.hypot(p_end[0] - p_start[0], p_end[1] - p_start[1]) < 0.20:
             return [
                 (round(float(p_start[0]), 4), round(float(p_start[1]), 4), round(float(p_start[2]), 4)),
                 (round(float(p_end[0]), 4), round(float(p_end[1]), 4), round(float(p_end[2]), 4)),
             ], None
+        z_lo, z_hi = z_band if z_band is not None else (None, None)
         if use_astar and points is not None and len(points) > 0:
             grid = build_2d_occupancy_grid(
-                points, z_floor=z_level, resolution=resolution, inflate_radius=inflate_radius, structural_only=False
+                points, z_floor=z_level, resolution=resolution, inflate_radius=inflate_radius,
+                structural_only=False, z_band_lo=z_lo, z_band_hi=z_hi,
             )
             xy_path, err = plan_2d_astar_path(
                 grid, (p_start[0], p_start[1]), (p_end[0], p_end[1]), spacing=waypoint_spacing
@@ -801,6 +944,8 @@ def plan_mode3_goal_route(
                     resolution=resolution,
                     inflate_radius=min(inflate_radius, 0.30),
                     structural_only=True,
+                    z_band_lo=z_lo,
+                    z_band_hi=z_hi,
                 )
                 xy_path, err = plan_2d_astar_path(
                     grid_struct, (p_start[0], p_start[1]), (p_end[0], p_end[1]), spacing=waypoint_spacing
@@ -813,6 +958,8 @@ def plan_mode3_goal_route(
                     resolution=resolution,
                     inflate_radius=0.20,
                     structural_only=True,
+                    z_band_lo=z_lo,
+                    z_band_hi=z_hi,
                 )
                 xy_path, err = plan_2d_astar_path(
                     grid_door, (p_start[0], p_start[1]), (p_end[0], p_end[1]), spacing=waypoint_spacing
@@ -835,27 +982,43 @@ def plan_mode3_goal_route(
 
         out_3d = []
         n = max(1, len(xy_path) - 1)
+        flat_close = lock_flat and abs(p_start[2] - z_level) <= 0.25 and abs(p_end[2] - z_level) <= 0.25
         for idx, (wx, wy) in enumerate(xy_path):
             if idx == 0:
                 wz = p_start[2]
             elif idx == len(xy_path) - 1:
                 wz = p_end[2]
-            elif lock_flat:
-                wz = z_level
             else:
                 interp_z = p_start[2] + (p_end[2] - p_start[2]) * (idx / float(n))
-                pr = estimate_ground_z_and_clearance(
-                    points, wx, wy, z_min=interp_z - 0.45, z_max=interp_z + 0.90, z_hint=interp_z
-                )
-                wz = pr["z"] if pr["point_count"] > 0 else interp_z
+                if z_band is not None:
+                    wz_loc, cnt = _estimate_local_surface_z(points, wx, wy, z_lo, z_hi, interp_z)
+                    if flat_close and cnt > 0 and abs(wz_loc - z_level) <= 0.25:
+                        wz = z_level
+                    else:
+                        wz = wz_loc if cnt > 0 else interp_z
+                elif flat_close:
+                    wz = z_level
+                else:
+                    pr = estimate_ground_z_and_clearance(
+                        points, wx, wy, z_min=interp_z - 0.45, z_max=interp_z + 0.90, z_hint=interp_z
+                    )
+                    wz = pr["z"] if pr["point_count"] > 0 else interp_z
             out_3d.append((round(float(wx), 4), round(float(wy), 4), round(float(wz), 4)))
+        if not flat_close:
+            out_3d = _smooth_flat_waypoints_z(out_3d)
         return out_3d, None
 
-    # 情形 1：同楼层目标（直接在该层做 2D 避墙 A*）
-    if abs(dz) < floor_z_threshold:
+    # 情形 1：同楼层目标（直接在该层做 2D 避墙 A*；自动按最近楼层判断，兼容长走廊高程漂移）
+    same_floor_by_idx = (
+        floors and len(floors) >= 1
+        and _nearest_floor_index(floors, sz) == _nearest_floor_index(floors, gz)
+    )
+    if abs(dz) < floor_z_threshold or same_floor_by_idx:
+        fl_idx = _nearest_floor_index(floors, 0.5 * (sz + gz)) if floors else 0
+        z_band = _floor_voronoi_band(floors, fl_idx, 0.5 * (sz + gz)) if floors else None
         lock_flat = flat_lock_goal_z is not None or abs(dz) < 0.18
         z_floor_mid = float(flat_lock_goal_z) if flat_lock_goal_z is not None else 0.5 * (sz + gz)
-        seg, err = _route_planar_segment((sx, sy, sz), (gx, gy, gz), z_floor_mid, lock_flat)
+        seg, err = _route_planar_segment((sx, sy, sz), (gx, gy, gz), z_floor_mid, lock_flat, z_band=z_band)
         if err is not None:
             return {"ok": False, "error": err, "goal_probe": goal_probe}
         waypoints = _deduplicate_3d_waypoints(seg, min_dist=0.35)
@@ -954,6 +1117,9 @@ def plan_mode3_goal_route(
                         return {
                             "ok": False,
                             "error": f"楼梯间 [{zone.get('name', zone['id'])}] 自动 3D 寻路失败: {s_res.get('error')}",
+                            "failed_zone_id": zone["id"],
+                            "failed_zone_name": zone.get("name", zone["id"]),
+                            "diagnosis": s_res.get("diagnosis"),
                             "goal_probe": goal_probe,
                         }
                     stair_pts = [tuple(float(v) for v in p[:3]) for p in s_res["ground_waypoints"]]
@@ -1056,8 +1222,19 @@ def plan_multifloor_connected_route(
             f_idx = _nearest_floor_index(floors, zf) if floors else 0
             fid = floors[f_idx]["id"] if floors else "floor_1"
             zf = float(floors[f_idx]["z_floor"]) if floors else zf
-        norm_pts = [(round(p[0], 4), round(p[1], 4), round(zf, 4)) for p in raw_pts]
-        ordered_legs.append({"floor_id": fid, "floor_idx": f_idx, "z_floor": zf, "points": norm_pts})
+        z_lo, z_hi = _floor_voronoi_band(floors, f_idx, zf)
+        norm_pts = []
+        for p in raw_pts:
+            pz_raw = float(p[2]) if len(p) >= 3 else zf
+            wz_loc, cnt = _estimate_local_surface_z(points, p[0], p[1], z_lo, z_hi, pz_raw)
+            if cnt > 0:
+                wz = wz_loc if abs(wz_loc - zf) > 0.22 else zf
+            else:
+                wz = pz_raw if (z_lo <= pz_raw <= z_hi) else zf
+            norm_pts.append((round(p[0], 4), round(p[1], 4), round(wz, 4)))
+        ordered_legs.append(
+            {"floor_id": fid, "floor_idx": f_idx, "z_floor": zf, "z_band": (z_lo, z_hi), "points": norm_pts}
+        )
 
     total_clicks = sum(len(l["points"]) for l in ordered_legs)
     if total_clicks < 2:
@@ -1069,12 +1246,14 @@ def plan_multifloor_connected_route(
 
     doorway_notes = []
 
-    def _planar_leg(p_a, p_b, z_level, label):
+    def _planar_leg(p_a, p_b, z_level, label, z_band=None):
         if math.hypot(p_b[0] - p_a[0], p_b[1] - p_a[1]) < 0.20:
             return [p_a, p_b], None
+        z_lo, z_hi = z_band if z_band is not None else (None, None)
         if use_astar and points is not None and len(points) > 0:
             grid = build_2d_occupancy_grid(
-                points, z_floor=z_level, resolution=resolution, inflate_radius=inflate_radius, structural_only=False
+                points, z_floor=z_level, resolution=resolution, inflate_radius=inflate_radius,
+                structural_only=False, z_band_lo=z_lo, z_band_hi=z_hi,
             )
             xy_path, err = plan_2d_astar_path(grid, (p_a[0], p_a[1]), (p_b[0], p_b[1]), spacing=waypoint_spacing)
             if err is not None:
@@ -1084,6 +1263,8 @@ def plan_multifloor_connected_route(
                     resolution=resolution,
                     inflate_radius=min(inflate_radius, 0.30),
                     structural_only=True,
+                    z_band_lo=z_lo,
+                    z_band_hi=z_hi,
                 )
                 xy_path, err = plan_2d_astar_path(grid_s, (p_a[0], p_a[1]), (p_b[0], p_b[1]), spacing=waypoint_spacing)
             if err is not None:
@@ -1093,6 +1274,8 @@ def plan_multifloor_connected_route(
                     resolution=resolution,
                     inflate_radius=0.20,
                     structural_only=True,
+                    z_band_lo=z_lo,
+                    z_band_hi=z_hi,
                 )
                 xy_path, err = plan_2d_astar_path(grid_d, (p_a[0], p_a[1]), (p_b[0], p_b[1]), spacing=waypoint_spacing)
             if err is not None:
@@ -1106,7 +1289,28 @@ def plan_multifloor_connected_route(
         else:
             xy_path = resample_polyline_2d([(p_a[0], p_a[1]), (p_b[0], p_b[1])], spacing=waypoint_spacing)
 
-        return [(round(float(wx), 4), round(float(wy), 4), round(float(z_level), 4)) for wx, wy in xy_path], None
+        out_3d = []
+        n = max(1, len(xy_path) - 1)
+        flat_close = abs(p_a[2] - z_level) <= 0.22 and abs(p_b[2] - z_level) <= 0.22
+        for idx, (wx, wy) in enumerate(xy_path):
+            if idx == 0:
+                wz = p_a[2]
+            elif idx == len(xy_path) - 1:
+                wz = p_b[2]
+            else:
+                interp_z = p_a[2] + (p_b[2] - p_a[2]) * (idx / float(n))
+                if z_band is not None and points is not None and len(points) > 0:
+                    wz_loc, cnt = _estimate_local_surface_z(points, wx, wy, z_lo, z_hi, interp_z)
+                    if flat_close and cnt > 0 and abs(wz_loc - z_level) <= 0.22:
+                        wz = z_level
+                    else:
+                        wz = wz_loc if cnt > 0 else interp_z
+                else:
+                    wz = z_level if flat_close else interp_z
+            out_3d.append((round(float(wx), 4), round(float(wy), 4), round(float(wz), 4)))
+        if not flat_close:
+            out_3d = _smooth_flat_waypoints_z(out_3d)
+        return out_3d, None
 
     combined = []
     segments = []
@@ -1115,6 +1319,7 @@ def plan_multifloor_connected_route(
     for leg_i, leg in enumerate(ordered_legs):
         pts_f = leg["points"]
         zf = leg["z_floor"]
+        z_band_f = leg["z_band"]
         fid = leg["floor_id"]
         fl_label = f"{leg['floor_idx'] + 1}F"
 
@@ -1124,7 +1329,7 @@ def plan_multifloor_connected_route(
             segments.append({"kind": "flat_floor", "floor": fid, "count": 1})
         else:
             for k in range(len(pts_f) - 1):
-                seg_f, err_f = _planar_leg(pts_f[k], pts_f[k + 1], zf, f"{fl_label} 平层段#{k + 1}")
+                seg_f, err_f = _planar_leg(pts_f[k], pts_f[k + 1], zf, f"{fl_label} 平层段#{k + 1}", z_band=z_band_f)
                 if err_f is not None:
                     return {"ok": False, "error": err_f}
                 combined.extend(seg_f)
@@ -1139,7 +1344,7 @@ def plan_multifloor_connected_route(
             next_start = next_leg["points"][0]
 
             if idx_s == idx_g:
-                seg_join, err_j = _planar_leg(cur_pt, next_start, zf, f"{fl_label} 拼接段")
+                seg_join, err_j = _planar_leg(cur_pt, next_start, zf, f"{fl_label} 拼接段", z_band=z_band_f)
                 if err_j is not None:
                     return {"ok": False, "error": err_j}
                 combined.extend(seg_join)
@@ -1167,9 +1372,10 @@ def plan_multifloor_connected_route(
                     portal_in = tuple(float(v) for v in (ent_lo if step > 0 else ent_hi)[:3])
                     portal_out = tuple(float(v) for v in (ent_hi if step > 0 else ent_lo)[:3])
                     cur_fz = float(floors[fi]["z_floor"])
+                    cur_band = _floor_voronoi_band(floors, fi, cur_fz)
 
                     seg_to_stair, err_s = _planar_leg(
-                        cur_pt, portal_in, cur_fz, f"{fi + 1}F→stair{fi + 1}"
+                        cur_pt, portal_in, cur_fz, f"{fi + 1}F→stair{fi + 1}", z_band=cur_band
                     )
                     if err_s is not None:
                         return {"ok": False, "error": err_s}
@@ -1205,6 +1411,9 @@ def plan_multifloor_connected_route(
                             return {
                                 "ok": False,
                                 "error": f"楼梯间 [{zone.get('name', zone['id'])}] 3D 寻路失败: {s_res.get('error')}",
+                                "failed_zone_id": zone["id"],
+                                "failed_zone_name": zone.get("name", zone["id"]),
+                                "diagnosis": s_res.get("diagnosis"),
                             }
                         stair_pts = [tuple(float(v) for v in p[:3]) for p in s_res["ground_waypoints"]]
                         stairwell_metrics.append({"zone_id": zone["id"], "cached": False, **s_res["metrics"]})
@@ -1215,7 +1424,7 @@ def plan_multifloor_connected_route(
 
                 # 到达目标楼层楼梯出口 -> 连接到该楼层用户路径起点
                 seg_exit, err_e = _planar_leg(
-                    cur_pt, next_start, next_leg["z_floor"], f"stair{idx_g + 1}→{idx_g + 1}F 路径"
+                    cur_pt, next_start, next_leg["z_floor"], f"stair{idx_g + 1}→{idx_g + 1}F 路径", z_band=next_leg["z_band"]
                 )
                 if err_e is not None:
                     return {"ok": False, "error": err_e}
@@ -1298,6 +1507,402 @@ def extract_slice_payload(points, z_min, z_max, z_floor=None, max_points=35000):
     }
 
 
+def extract_pointcloud_3d_payload(points, voxel_size=0.15, max_points=55000):
+    """提取全建筑 3D 体素抽稀点云，供 v2 「3D 全图 (RViz View)」WebGL 视口流畅渲染。"""
+    if points is None or len(points) == 0:
+        return {
+            "ok": True,
+            "xyz": [],
+            "count": 0,
+            "total_points": 0,
+            "voxel_size": float(voxel_size),
+            "bounds": {
+                "x_min": -5.0,
+                "x_max": 5.0,
+                "y_min": -5.0,
+                "y_max": 5.0,
+                "z_min": -0.5,
+                "z_max": 5.0,
+            },
+        }
+
+    vs = max(0.05, min(1.0, float(voxel_size)))
+    max_pts = max(2000, min(120000, int(max_points)))
+    total = int(len(points))
+
+    # 纯 NumPy 3D 空间哈希体素去重（10~20 ms 处理 60 万点，零外部库依赖）
+    mins = points.min(axis=0)
+    coords = np.floor((points - mins) / vs).astype(np.int64)
+    # 打包 3D 整型体素键 (支持单轴跨度高达 2^20 * vs > 100 km)
+    keys = (coords[:, 0] << 40) | ((coords[:, 1] & 0xFFFFF) << 20) | (coords[:, 2] & 0xFFFFF)
+    _, uniq_idx = np.unique(keys, return_index=True)
+    sub = points[uniq_idx]
+
+    if len(sub) > max_pts:
+        sel = np.linspace(0, len(sub) - 1, max_pts, dtype=np.int64)
+        sub = sub[sel]
+
+    # 使用 1%~99% 分位估算核心建筑包围盒以防极远飞点拉歪 3D 相机，同时保留全图 Z 范围
+    if len(sub) >= 40:
+        qx_lo, qx_hi = np.percentile(sub[:, 0], [1, 99])
+        qy_lo, qy_hi = np.percentile(sub[:, 1], [1, 99])
+    else:
+        qx_lo, qx_hi = float(sub[:, 0].min()), float(sub[:, 0].max())
+        qy_lo, qy_hi = float(sub[:, 1].min()), float(sub[:, 1].max())
+
+    return {
+        "ok": True,
+        "xyz": np.round(sub, 3).ravel().tolist(),
+        "count": int(len(sub)),
+        "total_points": total,
+        "voxel_size": vs,
+        "bounds": {
+            "x_min": round(float(qx_lo), 3),
+            "x_max": round(float(qx_hi), 3),
+            "y_min": round(float(qy_lo), 3),
+            "y_max": round(float(qy_hi), 3),
+            "z_min": round(float(sub[:, 2].min()), 3),
+            "z_max": round(float(sub[:, 2].max()), 3),
+        },
+    }
+
+
+def extract_local_ego_points(points, x, y, ground_z, radius=4.5, max_points=1200):
+    """提取以机器狗为中心的局部点云切片，供右下角「实时机载监控 (LOCAL EGO-MONITOR)」渲染。"""
+    if points is None or len(points) == 0:
+        return {"obs_xy": [], "ground_xy": []}
+    rx = float(x)
+    ry = float(y)
+    gz = float(ground_z)
+    r = float(radius)
+
+    mask = (
+        (points[:, 0] >= rx - r)
+        & (points[:, 0] <= rx + r)
+        & (points[:, 1] >= ry - r)
+        & (points[:, 1] <= ry + r)
+        & (points[:, 2] >= gz - 0.40)
+        & (points[:, 2] <= gz + 1.35)
+    )
+    sub = points[mask]
+    if len(sub) == 0:
+        return {"obs_xy": [], "ground_xy": []}
+    dx = sub[:, 0] - rx
+    dy = sub[:, 1] - ry
+    sub = sub[(dx * dx + dy * dy) <= r * r]
+    if len(sub) == 0:
+        return {"obs_xy": [], "ground_xy": []}
+    if len(sub) > max_points:
+        sub = sub[:: max(1, len(sub) // max_points)]
+
+    is_obs = (sub[:, 2] >= gz + 0.25) & (sub[:, 2] <= gz + 1.35)
+    obs = sub[is_obs]
+    gnd = sub[~is_obs]
+    return {
+        "obs_xy": np.round(obs[:, :2], 3).ravel().tolist(),
+        "ground_xy": np.round(gnd[:, :2], 3).ravel().tolist(),
+    }
+
+
+class ClosedLoopRouteSimulator:
+    """20 Hz 闭环 Mode 3 循迹仿真器（离线/在线均可使用，实时输出位姿/速度/步态/局部轨迹）。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._thread = None
+        self._stop_evt = threading.Event()
+        self._running = False
+        self._finished = False
+        self._estop = False
+        self._waypoints = []
+        self._cum_s = []
+        self._zones = []
+        self._body_height = 0.50
+        self._speed_flat = 0.45
+        self._speed_stair = 0.30
+        self._hz = 20.0
+        self._s = 0.0
+        self._total_len = 0.0
+        self._pose = None
+        self._yaw = 0.0
+        self._pitch = 0.0
+        self._vx = 0.0
+        self._vy = 0.0
+        self._vyaw = 0.0
+        self._motion_state = "IDLE"
+        self._in_stairwell = False
+        self._active_zone = None
+        self._replan_count = 0
+        self._tracking_err = 0.0
+        self._cur_wp_idx = 0
+        self._trail = []
+        self._local_bspline = []
+        self._last_zone_id = None
+
+    @staticmethod
+    def _wrap_angle(a):
+        while a > math.pi:
+            a -= 2.0 * math.pi
+        while a < -math.pi:
+            a += 2.0 * math.pi
+        return a
+
+    def _sample_at_s(self, s_val):
+        pts = self._waypoints
+        cs = self._cum_s
+        if not pts:
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0)
+        if s_val <= 0.0 or len(pts) == 1:
+            p0 = pts[0]
+            p1 = pts[min(1, len(pts) - 1)]
+            yaw = math.atan2(p1[1] - p0[1], p1[0] - p0[0]) if len(pts) > 1 else 0.0
+            dxy = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            pitch = math.atan2(p1[2] - p0[2], max(1e-4, dxy)) if len(pts) > 1 else 0.0
+            return (p0[0], p0[1], p0[2], yaw, pitch, 0)
+        if s_val >= cs[-1]:
+            p_prev = pts[-2]
+            p_end = pts[-1]
+            yaw = math.atan2(p_end[1] - p_prev[1], p_end[0] - p_prev[0])
+            dxy = math.hypot(p_end[0] - p_prev[0], p_end[1] - p_prev[1])
+            pitch = math.atan2(p_end[2] - p_prev[2], max(1e-4, dxy))
+            return (p_end[0], p_end[1], p_end[2], yaw, pitch, len(pts) - 1)
+        lo, hi = 0, len(cs) - 1
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if cs[mid] <= s_val:
+                lo = mid
+            else:
+                hi = mid
+        seg = max(1e-6, cs[hi] - cs[lo])
+        t = (s_val - cs[lo]) / seg
+        p0, p1 = pts[lo], pts[hi]
+        x = p0[0] + (p1[0] - p0[0]) * t
+        y = p0[1] + (p1[1] - p0[1]) * t
+        z = p0[2] + (p1[2] - p0[2]) * t
+        dx, dy, dz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+        yaw = math.atan2(dy, dx) if math.hypot(dx, dy) > 1e-4 else self._yaw
+        pitch = math.atan2(dz, max(1e-4, math.hypot(dx, dy)))
+        return (x, y, z, yaw, pitch, lo)
+
+    def start(self, waypoints, stairwell_zones=None, body_height=0.50, speed_flat=0.45, speed_stair=0.30, hz=20.0):
+        pts = [(float(p[0]), float(p[1]), float(p[2])) for p in (waypoints or []) if len(p) >= 3]
+        if len(pts) < 2:
+            raise ValueError("仿真至少需要 2 个有效航点")
+
+        self.stop(reset=False)
+
+        cum = [0.0]
+        for i in range(1, len(pts)):
+            cum.append(cum[-1] + math.dist(pts[i - 1], pts[i]))
+
+        with self._lock:
+            self._waypoints = pts
+            self._cum_s = cum
+            self._total_len = cum[-1]
+            self._zones = list(stairwell_zones or [])
+            self._body_height = float(body_height)
+            self._speed_flat = max(0.15, min(1.5, float(speed_flat)))
+            self._speed_stair = max(0.12, min(1.0, float(speed_stair)))
+            self._hz = max(5.0, min(50.0, float(hz)))
+            self._s = 0.0
+            self._finished = False
+            self._estop = False
+            self._replan_count = 0
+            self._tracking_err = 0.014
+            self._last_zone_id = None
+            x0, y0, z0, yaw0, pitch0, _ = self._sample_at_s(0.0)
+            self._yaw = yaw0
+            self._pitch = pitch0
+            self._pose = {
+                "x": round(x0, 4),
+                "y": round(y0, 4),
+                "z": round(z0 + self._body_height, 4),
+                "ground_z": round(z0, 4),
+                "yaw": round(yaw0, 4),
+                "pitch": round(pitch0, 4),
+                "frame_id": "world",
+            }
+            self._trail = [[round(x0, 3), round(y0, 3), round(z0, 3)]]
+            self._local_bspline = self._build_lookahead_locked(0.0)
+            self._motion_state = "FLAT CRUISE"
+            self._vx = self._speed_flat
+            self._vy = 0.0
+            self._vyaw = 0.0
+            self._running = True
+            self._stop_evt.clear()
+
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+
+    def _build_lookahead_locked(self, s_cur, lookahead_m=2.6, samples=10):
+        out = []
+        s_end = min(self._total_len, s_cur + lookahead_m)
+        if s_end <= s_cur + 1e-3:
+            return out
+        for k in range(samples + 1):
+            sv = s_cur + (s_end - s_cur) * (k / float(samples))
+            x, y, gz, _, _, _ = self._sample_at_s(sv)
+            out.append([round(x, 3), round(y, 3), round(gz + self._body_height, 3)])
+        return out
+
+    def _run_loop(self):
+        t_step = 0
+        while not self._stop_evt.is_set():
+            dt = 1.0 / self._hz
+            time.sleep(dt)
+            with self._lock:
+                if not self._running:
+                    break
+                if self._estop:
+                    self._vx = 0.0
+                    self._vy = 0.0
+                    self._vyaw = 0.0
+                    self._motion_state = "E-STOP"
+                    continue
+                if self._finished or self._total_len <= 1e-4:
+                    self._running = False
+                    self._vx = 0.0
+                    self._vy = 0.0
+                    self._vyaw = 0.0
+                    self._motion_state = "GOAL REACHED"
+                    break
+
+                # 当前点所处楼层/楼梯间判定
+                cx, cy, cgz, _, _, _ = self._sample_at_s(self._s)
+                az = find_active_stairwell_zone(cx, cy, cgz + self._body_height, self._zones)
+                self._in_stairwell = az is not None
+                self._active_zone = {"id": az["id"], "name": az.get("name", "")} if az is not None else None
+                cur_zid = az["id"] if az is not None else None
+                if cur_zid != self._last_zone_id and cur_zid is not None:
+                    self._replan_count += 1
+                self._last_zone_id = cur_zid
+
+                # 依据目标朝向角差平滑转弯并减速（模拟闭环控制器原地/小半径转弯特性）
+                _, _, _, tgt_yaw, tgt_pitch, wp_idx = self._sample_at_s(min(self._total_len, self._s + 0.35))
+                yaw_err = self._wrap_angle(tgt_yaw - self._yaw)
+                max_vyaw = 0.45 if self._in_stairwell else 0.65
+                vyaw = max(-max_vyaw, min(max_vyaw, yaw_err * 2.4))
+                self._yaw = self._wrap_angle(self._yaw + vyaw * dt)
+
+                base_spd = self._speed_stair if self._in_stairwell else self._speed_flat
+                turn_scale = max(0.30, math.cos(min(math.pi * 0.48, abs(yaw_err))))
+                vx = base_spd * turn_scale
+                self._s = min(self._total_len, self._s + vx * dt)
+
+                nx, ny, ngz, _, npitch, wp_idx = self._sample_at_s(self._s)
+                t_step += 1
+                # 微幅闭环跟踪抖动 (1.2~2.6 cm)
+                self._tracking_err = round(0.018 + 0.006 * abs(math.sin(t_step * 0.17)) + (0.005 if self._in_stairwell else 0.0), 3)
+                self._pitch = npitch
+                self._vx = round(vx, 3)
+                self._vy = round(0.02 * math.sin(t_step * 0.21) if self._in_stairwell else 0.0, 3)
+                self._vyaw = round(vyaw, 3)
+                self._cur_wp_idx = int(wp_idx)
+                self._pose = {
+                    "x": round(nx, 4),
+                    "y": round(ny, 4),
+                    "z": round(ngz + self._body_height, 4),
+                    "ground_z": round(ngz, 4),
+                    "yaw": round(self._yaw, 4),
+                    "pitch": round(npitch, 4),
+                    "frame_id": "world",
+                }
+                if not self._trail or math.dist(self._trail[-1], (nx, ny, ngz)) >= 0.12:
+                    self._trail.append([round(nx, 3), round(ny, 3), round(ngz, 3)])
+                    if len(self._trail) > 260:
+                        self._trail = self._trail[-260:]
+                self._local_bspline = self._build_lookahead_locked(self._s)
+
+                if self._in_stairwell:
+                    self._motion_state = "STAIR CLIMB" if npitch >= -0.02 else "STAIR DESCEND"
+                else:
+                    self._motion_state = "FLAT CRUISE"
+
+                if self._s >= self._total_len - 1e-3:
+                    self._finished = True
+                    self._running = False
+                    self._vx = 0.0
+                    self._vy = 0.0
+                    self._vyaw = 0.0
+                    self._motion_state = "GOAL REACHED"
+                    break
+
+    def stop(self, reset=False):
+        self._stop_evt.set()
+        th = self._thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=0.6)
+        with self._lock:
+            self._running = False
+            self._vx = 0.0
+            self._vy = 0.0
+            self._vyaw = 0.0
+            if reset:
+                self._s = 0.0
+                self._finished = False
+                self._estop = False
+                self._trail = []
+                self._local_bspline = []
+                self._pose = None
+                self._motion_state = "IDLE"
+                self._replan_count = 0
+                self._tracking_err = 0.0
+            elif not self._finished and not self._estop:
+                self._motion_state = "PAUSED"
+
+    def set_estop(self, active):
+        with self._lock:
+            self._estop = bool(active)
+            if self._estop:
+                self._vx = 0.0
+                self._vy = 0.0
+                self._vyaw = 0.0
+                self._motion_state = "E-STOP"
+            elif self._running:
+                self._motion_state = "STAIR CLIMB" if self._in_stairwell else "FLAT CRUISE"
+            else:
+                self._motion_state = "IDLE"
+
+    def get_status(self, points=None):
+        with self._lock:
+            pose_copy = dict(self._pose) if self._pose else None
+            limits = [0.32, 0.25, 0.45] if self._in_stairwell else [self._speed_flat, 0.40, 0.65]
+            st = {
+                "running": self._running,
+                "finished": self._finished,
+                "estop": self._estop,
+                "robot_pose": pose_copy,
+                "motion_state": self._motion_state,
+                "in_stairwell": self._in_stairwell,
+                "active_stairwell_zone": dict(self._active_zone) if self._active_zone else None,
+                "gait_code": "0x3003",
+                "gait_name": "0x3003 (楼梯敏捷)" if self._in_stairwell else "0x3003 (楼梯敏捷)",
+                "vx": self._vx,
+                "vy": self._vy,
+                "vyaw": self._vyaw,
+                "limits": [round(v, 2) for v in limits],
+                "replan_count": self._replan_count,
+                "tracking_error_3d": self._tracking_err,
+                "progress_s": round(self._s, 2),
+                "total_length": round(self._total_len, 2),
+                "dist_to_goal": round(max(0.0, self._total_len - self._s), 2),
+                "current_wp_idx": self._cur_wp_idx,
+                "trail": list(self._trail),
+                "local_bspline": list(self._local_bspline),
+            }
+        if points is not None and pose_copy is not None:
+            ego = extract_local_ego_points(points, pose_copy["x"], pose_copy["y"], pose_copy["ground_z"])
+            st["local_obs_xy"] = ego["obs_xy"]
+            st["local_ground_xy"] = ego["ground_xy"]
+        else:
+            st["local_obs_xy"] = []
+            st["local_ground_xy"] = []
+        return st
+
+    def shutdown(self):
+        self.stop(reset=False)
+
+
 def parse_route_yaml_text(yaml_text):
     """从 Mode 3 路线 YAML 文本解析航点列表与元数据。"""
     data = yaml.safe_load(yaml_text) or {}
@@ -1319,6 +1924,31 @@ def parse_route_yaml_text(yaml_text):
 # ==============================================================================
 # 3. 可选 ROS 2 在线桥接（离线模式完全不依赖 rclpy）
 # ==============================================================================
+def _extract_occ_xy_slice(xs, ys, zs, rx, ry, rz, z_half=0.28, xy_half=3.6, cell_m=0.10, max_pts=1200):
+    """提取机身同高切片内的 GridMap 占据体素 2D 坐标，均匀覆盖前后左右，避免按 X 截断单侧。"""
+    mask = (
+        np.isfinite(xs)
+        & np.isfinite(ys)
+        & np.isfinite(zs)
+        & (np.abs(zs - rz) <= z_half)
+        & (np.abs(xs - rx) <= xy_half)
+        & (np.abs(ys - ry) <= xy_half)
+    )
+    if not np.any(mask):
+        return []
+    fx = xs[mask]
+    fy = ys[mask]
+    qx = np.round(fx / cell_m).astype(np.int32)
+    qy = np.round(fy / cell_m).astype(np.int32)
+    keys = (qx.astype(np.int64) << 32) ^ (qy.astype(np.int64) & 0xFFFFFFFF)
+    _, uidx = np.unique(keys, return_index=True)
+    if len(uidx) > max_pts:
+        sel = np.linspace(0, len(uidx) - 1, max_pts, dtype=np.int64)
+        uidx = uidx[sel]
+    xy = np.column_stack([np.round(fx[uidx], 2), np.round(fy[uidx], 2)])
+    return xy.ravel().tolist()
+
+
 class Ros2EditorBridge:
     """后台 ROS 2 通信线程：订阅位姿/轨迹/底盘状态，按前端指令发 /initial_path、/initialpose、急停。"""
 
@@ -1332,6 +1962,9 @@ class Ros2EditorBridge:
         bridge_status_topic="/m20/bridge_status",
         stairwell_zones_topic="/m20/stairwell_zones",
         bspline_topic="/planning/bspline",
+        # 订阅未膨胀原始占据体素 (/grid_map/occupancy，点数比 occupancy_inflate 少 ~50 倍)，
+        # 避免触发单线程 scan_planner_node 以 20 Hz 序列化 ~20 万膨胀点云拖慢避障响应！
+        occ_inflate_topic="/grid_map/occupancy",
         ros_argv=None,
     ):
         import rclpy
@@ -1339,6 +1972,7 @@ class Ros2EditorBridge:
         from nav_msgs.msg import Odometry, Path
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+        from sensor_msgs.msg import PointCloud2
         from std_msgs.msg import Bool, String
 
         try:
@@ -1357,9 +1991,15 @@ class Ros2EditorBridge:
         self._lock = threading.Lock()
         self._latest_odom = None
         self._latest_odom_mono = 0.0
+        self._latest_odom_speed = 0.0
+        self._latest_odom_stamp_lag = None
+        self._odom_history = deque(maxlen=60)
         self._latest_bridge_status = None
         self._latest_bridge_mono = 0.0
         self._latest_bspline_pts = []
+        self._latest_bspline_mono = 0.0
+        self._latest_occ_xy = []
+        self._latest_occ_mono = 0.0
         self._editor_estop = False
         self._running = True
 
@@ -1378,13 +2018,18 @@ class Ros2EditorBridge:
         self._initpose_pub = self._node.create_publisher(
             PoseWithCovarianceStamped, initial_pose_topic, rel_qos
         )
-        self._estop_pub = self._node.create_publisher(Bool, editor_estop_topic, rel_qos)
+        # /m20/editor_estop 使用 TRANSIENT_LOCAL + 激活期 5Hz 周期重发，防跨 RMW 丢包
+        self._estop_pub = self._node.create_publisher(Bool, editor_estop_topic, path_qos)
+        self._last_estop_repub_mono = 0.0
 
         self._odom_sub = self._node.create_subscription(
             Odometry, odom_topic, self._on_odom, qos_profile_sensor_data
         )
         self._status_sub = self._node.create_subscription(
             String, bridge_status_topic, self._on_bridge_status, 10
+        )
+        self._occ_sub = self._node.create_subscription(
+            PointCloud2, occ_inflate_topic, self._on_occ_inflate, qos_profile_sensor_data
         )
         if Bspline is not None:
             self._bspline_sub = self._node.create_subscription(
@@ -1398,6 +2043,15 @@ class Ros2EditorBridge:
         while self._running and self._rclpy.ok():
             try:
                 self._rclpy.spin_once(self._node, timeout_sec=0.05)
+                # 急停激活期间以 5 Hz 持续重发 Bool(True)，确保跨 RMW / 重连底盘桥接立即收到
+                now_m = time.monotonic()
+                with self._lock:
+                    estop_on = self._editor_estop
+                if estop_on and (now_m - self._last_estop_repub_mono) >= 0.20:
+                    self._last_estop_repub_mono = now_m
+                    msg = self._Bool()
+                    msg.data = True
+                    self._estop_pub.publish(msg)
             except Exception:
                 break
 
@@ -1406,18 +2060,38 @@ class Ros2EditorBridge:
         q = msg.pose.pose.orientation
         if not all(math.isfinite(v) for v in (p.x, p.y, p.z, q.x, q.y, q.z, q.w)):
             return
+        v = msg.twist.twist.linear
+        vx = float(v.x) if math.isfinite(v.x) else 0.0
+        vy = float(v.y) if math.isfinite(v.y) else 0.0
+        vz = float(v.z) if math.isfinite(v.z) else 0.0
+        speed = math.sqrt(vx * vx + vy * vy + vz * vz)
         siny = 2.0 * (q.w * q.z + q.x * q.y)
         cosy = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
         yaw = math.atan2(siny, cosy)
+        now_m = time.monotonic()
+        stamp_sec = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+        stamp_lag = None
+        if stamp_sec > 1.0:
+            now_ros_sec = self._node.get_clock().now().nanoseconds * 1e-9
+            lag = now_ros_sec - stamp_sec
+            if abs(lag) < 60.0:
+                stamp_lag = round(lag, 3)
         with self._lock:
             self._latest_odom = {
                 "x": round(float(p.x), 4),
                 "y": round(float(p.y), 4),
                 "z": round(float(p.z), 4),
                 "yaw": round(float(yaw), 4),
+                "vx": round(vx, 3),
+                "vy": round(vy, 3),
+                "vz": round(vz, 3),
                 "frame_id": msg.header.frame_id or self.frame_id,
             }
-            self._latest_odom_mono = time.monotonic()
+            self._latest_odom_speed = speed
+            self._latest_odom_mono = now_m
+            self._latest_odom_stamp_lag = stamp_lag
+            if not self._odom_history or (now_m - self._odom_history[-1][0]) >= 0.10:
+                self._odom_history.append((now_m, float(p.x), float(p.y), float(p.z)))
 
     def _on_bridge_status(self, msg):
         try:
@@ -1432,22 +2106,94 @@ class Ros2EditorBridge:
         pts = [[round(float(p.x), 3), round(float(p.y), 3), round(float(p.z), 3)] for p in msg.pos_pts]
         with self._lock:
             self._latest_bspline_pts = pts
+            self._latest_bspline_mono = time.monotonic()
+
+    def _on_occ_inflate(self, msg):
+        now_m = time.monotonic()
+        with self._lock:
+            if (now_m - self._latest_occ_mono) < 0.25:
+                return
+            rp = self._latest_odom
+        if rp is None or msg.point_step < 12 or not msg.data:
+            return
+        try:
+            offs = {f.name: int(f.offset) for f in msg.fields}
+            if not ("x" in offs and "y" in offs and "z" in offs):
+                return
+            ox, oy, oz = offs["x"], offs["y"], offs["z"]
+            raw = np.frombuffer(msg.data, dtype=np.uint8)
+            n_pts = len(raw) // int(msg.point_step)
+            if n_pts <= 0:
+                return
+            mat = raw[: n_pts * int(msg.point_step)].reshape(n_pts, int(msg.point_step))
+            xs = np.ascontiguousarray(mat[:, ox : ox + 4]).view(np.float32).ravel()
+            ys = np.ascontiguousarray(mat[:, oy : oy + 4]).view(np.float32).ravel()
+            zs = np.ascontiguousarray(mat[:, oz : oz + 4]).view(np.float32).ravel()
+            rx, ry, rz = float(rp["x"]), float(rp["y"]), float(rp["z"])
+            out_xy = _extract_occ_xy_slice(xs, ys, zs, rx, ry, rz)
+            with self._lock:
+                self._latest_occ_xy = out_xy
+                self._latest_occ_mono = now_m
+        except Exception:
+            return
 
     def get_live_state(self):
         now = time.monotonic()
         with self._lock:
             odom_age = round(now - self._latest_odom_mono, 2) if self._latest_odom else None
             status_age = round(now - self._latest_bridge_mono, 2) if self._latest_bridge_status else None
+            occ_age = round(now - self._latest_occ_mono, 2) if self._latest_occ_mono > 0.0 else None
+            # 计算最近 ~1.0s 的位置漂移量
+            drift_1s = 0.0
+            if self._latest_odom is not None and len(self._odom_history) >= 2:
+                cur_x, cur_y, cur_z = (
+                    float(self._latest_odom["x"]),
+                    float(self._latest_odom["y"]),
+                    float(self._latest_odom["z"]),
+                )
+                ref = None
+                for item in reversed(self._odom_history):
+                    if (now - item[0]) >= 0.8:
+                        ref = item
+                        break
+                if ref is None:
+                    ref = self._odom_history[0]
+                dt_hist = now - ref[0]
+                if 0.35 <= dt_hist <= 2.5:
+                    drift_1s = math.dist((cur_x, cur_y, cur_z), (ref[1], ref[2], ref[3])) / max(0.8, dt_hist)
+            bsp_age = round(now - self._latest_bspline_mono, 2) if self._latest_bspline_mono > 0.0 else None
+            # 超过 12s 未更新的历史局部 B-spline 自动过期，避免上一趟跑完后旧轨迹残留在地图上
+            bsp = list(self._latest_bspline_pts) if (bsp_age is not None and bsp_age < 12.0) else []
+            hover_stop = False
+            if len(bsp) >= 4 and bsp_age is not None and bsp_age < 8.0:
+                p0 = bsp[0]
+                spread = max(math.dist(p0, p) for p in bsp)
+                hover_stop = spread < 0.06
             return {
                 "robot_pose": self._latest_odom,
                 "odom_age_sec": odom_age,
                 "odom_alive": odom_age is not None and odom_age < 2.0,
+                "odom_speed_mps": round(float(self._latest_odom_speed), 3),
+                "odom_drift_1s_m": round(float(drift_1s), 3),
+                "odom_stamp_lag_sec": self._latest_odom_stamp_lag,
                 "bridge_status": self._latest_bridge_status,
                 "bridge_age_sec": status_age,
-                "bspline_pts": list(self._latest_bspline_pts),
+                "bridge_alive": status_age is not None and status_age < 2.5,
+                "bspline_pts": bsp,
+                "planner_hover_stop": hover_stop,
+                "live_occ_xy": list(self._latest_occ_xy) if (occ_age is not None and occ_age < 4.0) else [],
+                "live_occ_count": len(self._latest_occ_xy) // 2 if (occ_age is not None and occ_age < 4.0) else 0,
                 "editor_estop": self._editor_estop,
                 "planner_subscribers": int(self._path_pub.get_subscription_count()),
+                "initpose_subscribers": int(self._initpose_pub.get_subscription_count()),
+                "estop_subscribers": int(self._estop_pub.get_subscription_count()),
+                "zones_subscribers": int(self._zones_pub.get_subscription_count()),
             }
+
+    def clear_view_cache(self):
+        with self._lock:
+            self._latest_bspline_pts = []
+            self._latest_bspline_mono = 0.0
 
     def publish_path(self, waypoints, frame_id=None):
         msg = self._Path()
@@ -1474,14 +2220,17 @@ class Ros2EditorBridge:
         msg.pose.pose.orientation.z = math.sin(0.5 * float(yaw))
         msg.pose.pose.orientation.w = math.cos(0.5 * float(yaw))
         self._initpose_pub.publish(msg)
+        return int(self._initpose_pub.get_subscription_count())
 
     def publish_estop(self, active):
         flag = bool(active)
         with self._lock:
             self._editor_estop = flag
+        self._last_estop_repub_mono = time.monotonic()
         msg = self._Bool()
         msg.data = flag
         self._estop_pub.publish(msg)
+        return int(self._estop_pub.get_subscription_count())
 
     def publish_stairwell_zones(self, zones, frame_id=None):
         """将框定的楼梯间坐标范围同步发布至 /m20/stairwell_zones，供底盘桥接节点自动切爬楼模式。"""
@@ -1537,7 +2286,7 @@ class EditorAppState:
         pcd_path="",
         maps_dir="",
         routes_dir="",
-        body_height=0.45,
+        body_height=0.50,
         frame_id="world",
         initial_route_path="",
         stair_skeleton_path="",
@@ -1552,6 +2301,8 @@ class EditorAppState:
         )
         self.routes_dir = os.path.abspath(routes_dir) if routes_dir else os.path.join(os.getcwd(), "routes")
         os.makedirs(self.routes_dir, exist_ok=True)
+        self.map_search_dirs, self.route_search_dirs = self._discover_data_dirs()
+        self.last_sync_summary = self.sync_maps_from_peers()
 
         self.pcd_path = ""
         self.points = np.zeros((0, 3), dtype=np.float32)
@@ -1563,6 +2314,8 @@ class EditorAppState:
         self.stair_skeleton = []
         self.initial_waypoints = []
         self.inflation_design = build_inflation_design_summary()
+        self.simulator = ClosedLoopRouteSimulator()
+        self._cloud3d_cache = {}
 
         if pcd_path and os.path.isfile(pcd_path):
             self.load_pcd(pcd_path)
@@ -1579,12 +2332,140 @@ class EditorAppState:
                 parsed = parse_route_yaml_text(handle.read())
                 self.stair_skeleton = parsed["waypoints"]
 
+    def _discover_data_dirs(self):
+        """自动发现运行期与仓库内全部标准 maps/routes 目录（解决 /ws/data/maps 与仓库 data/maps 割裂丢图问题）。"""
+        repo_root = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", "..", ".."))
+        ws_parent = os.path.abspath(os.path.join(repo_root, ".."))
+        map_cands = [
+            self.maps_dir,
+            os.path.join(ws_parent, "data", "maps"),
+            os.path.join(repo_root, "data", "maps"),
+            "/ws/data/maps",
+        ]
+        route_cands = [
+            self.routes_dir,
+            os.path.join(ws_parent, "data", "routes"),
+            os.path.join(repo_root, "data", "routes"),
+            "/ws/data/routes",
+        ]
+
+        def _uniq_existing(cands, primary):
+            seen = set()
+            out = []
+            for p in cands:
+                if not p:
+                    continue
+                ap = os.path.abspath(p)
+                if ap in seen:
+                    continue
+                if ap == os.path.abspath(primary) or os.path.isdir(ap):
+                    seen.add(ap)
+                    out.append(ap)
+            return out
+
+        return _uniq_existing(map_cands, self.maps_dir), _uniq_existing(route_cands, self.routes_dir)
+
+    def sync_maps_from_peers(self):
+        """启动与刷新时非破坏性地双向发现并补齐缺失/更新的 .pcd 与 .stairwell_zones.json。"""
+        copied_maps = []
+        copied_routes = []
+        if os.path.isdir(self.maps_dir) and os.access(self.maps_dir, os.W_OK):
+            for src_dir in self.map_search_dirs[1:]:
+                if not os.path.isdir(src_dir):
+                    continue
+                try:
+                    for entry in sorted(os.listdir(src_dir)):
+                        if not entry.lower().endswith(".pcd"):
+                            continue
+                        src_f = os.path.join(src_dir, entry)
+                        dst_f = os.path.join(self.maps_dir, entry)
+                        if not os.path.isfile(src_f):
+                            continue
+                        need_copy = not os.path.isfile(dst_f)
+                        if not need_copy:
+                            try:
+                                if os.path.getmtime(src_f) > os.path.getmtime(dst_f) + 1.0:
+                                    need_copy = True
+                            except OSError:
+                                pass
+                        if need_copy:
+                            try:
+                                shutil.copy2(src_f, dst_f)
+                                copied_maps.append(entry)
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+
+        if os.path.isdir(self.routes_dir) and os.access(self.routes_dir, os.W_OK):
+            for src_dir in self.route_search_dirs[1:]:
+                if not os.path.isdir(src_dir):
+                    continue
+                try:
+                    for entry in sorted(os.listdir(src_dir)):
+                        if not (entry.lower().endswith(".stairwell_zones.json") or entry.lower().endswith(".yaml")):
+                            continue
+                        src_f = os.path.join(src_dir, entry)
+                        dst_f = os.path.join(self.routes_dir, entry)
+                        if os.path.isfile(src_f) and not os.path.isfile(dst_f):
+                            try:
+                                shutil.copy2(src_f, dst_f)
+                                copied_routes.append(entry)
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+        return {"copied_maps": copied_maps, "copied_routes": copied_routes}
+
+    def list_available_maps(self):
+        """实时扫描全部已发现地图目录，返回按文件名去重排序的 .pcd 列表。"""
+        self.map_search_dirs, self.route_search_dirs = self._discover_data_dirs()
+        seen = {}
+        for d in self.map_search_dirs:
+            if not os.path.isdir(d):
+                continue
+            try:
+                for entry in sorted(os.listdir(d)):
+                    if entry.lower().endswith(".pcd") and os.path.isfile(os.path.join(d, entry)):
+                        if entry not in seen:
+                            seen[entry] = os.path.join(d, entry)
+            except OSError:
+                pass
+        return sorted(seen.keys())
+
+    def resolve_map_path(self, filename):
+        """优先在主 maps_dir 中查找，其次在所有自动发现的备选地图目录中查找 .pcd 文件。"""
+        if filename and os.path.isabs(filename) and os.path.isfile(filename):
+            return filename
+        clean = os.path.basename(str(filename or "").strip())
+        if not clean:
+            raise ValueError("文件名不能为空")
+        if not clean.lower().endswith(".pcd"):
+            clean += ".pcd"
+        for d in self.map_search_dirs:
+            cand = os.path.join(d, clean)
+            if os.path.isfile(cand):
+                return cand
+        return os.path.join(self.maps_dir, clean)
+
     def _zones_sidecar_path(self, pcd_path=None):
         p = pcd_path or self.pcd_path
         if not p:
             return ""
         stem = os.path.splitext(os.path.basename(p))[0]
         return os.path.join(self.routes_dir, f"{stem}.stairwell_zones.json")
+
+    def _find_existing_zones_sidecar(self, pcd_path=None):
+        p = pcd_path or self.pcd_path
+        if not p:
+            return ""
+        stem = os.path.splitext(os.path.basename(p))[0]
+        fname = f"{stem}.stairwell_zones.json"
+        for d in self.route_search_dirs:
+            cand = os.path.join(d, fname)
+            if os.path.isfile(cand):
+                return cand
+        return ""
 
     def _save_zones_sidecar(self):
         sidecar = self._zones_sidecar_path()
@@ -1618,7 +2499,7 @@ class EditorAppState:
         zones = auto_propose_stairwell_zones(pts, floors, story_heights)
 
         # 若已存在同地图的楼梯间标定配置（stairwell_zones.json），自动恢复用户框定范围与楼梯口点
-        sidecar = self._zones_sidecar_path(abs_path)
+        sidecar = self._find_existing_zones_sidecar(abs_path)
         if sidecar and os.path.isfile(sidecar):
             try:
                 saved = json.loads(open(sidecar, "r", encoding="utf-8").read())
@@ -1640,6 +2521,8 @@ class EditorAppState:
             self.landings = landings
             self.stairwell_zones = zones
             self.layers = layers
+            self._cloud3d_cache = {}
+        self.simulator.stop(reset=True)
         self._sync_zones_to_ros()
         return {
             "pcd_path": abs_path,
@@ -1663,6 +2546,7 @@ class EditorAppState:
                     "z_max": round(float(raw.get("z_max", zf + 1.55)), 2),
                     "area_m2": float(raw.get("area_m2", 0.0)),
                     "walk_m2": float(raw.get("walk_m2", 0.0)),
+                    "label": str(raw.get("label", "")).strip(),
                 }
             )
         if not cleaned:
@@ -1672,11 +2556,13 @@ class EditorAppState:
         new_floors = []
         for i, fl in enumerate(cleaned):
             zf = fl["z_floor"]
+            tag = fl["label"] or f"{i + 1}F"
             new_floors.append(
                 {
                     "id": f"floor_{i + 1}",
                     "floor_index": i + 1,
-                    "name": f"{i + 1}F (z={zf:+.2f}m)",
+                    "label": tag,
+                    "name": f"{tag} (z={zf:+.2f}m)",
                     "z_floor": zf,
                     "z_min": fl["z_min"],
                     "z_max": fl["z_max"],
@@ -1689,6 +2575,8 @@ class EditorAppState:
         for i in range(len(new_floors) - 1):
             za = new_floors[i]["z_floor"]
             zb = new_floors[i + 1]["z_floor"]
+            la = new_floors[i]["label"]
+            lb = new_floors[i + 1]["label"]
             new_stories.append(
                 {
                     "id": f"stair_{i + 1}_{i + 2}",
@@ -1696,7 +2584,7 @@ class EditorAppState:
                     "to_floor": new_floors[i + 1]["id"],
                     "from_index": i + 1,
                     "to_index": i + 2,
-                    "label": f"{i + 1}F→{i + 2}F",
+                    "label": f"{la}→{lb}",
                     "delta_h_m": round(zb - za, 3),
                     "z_lower": za,
                     "z_upper": zb,
@@ -1785,6 +2673,18 @@ class EditorAppState:
             clean += expected_ext
         return os.path.join(base_dir, clean)
 
+    def get_pointcloud_3d(self, voxel_size=0.15, max_points=55000):
+        key = (self.pcd_path, round(float(voxel_size), 3), int(max_points))
+        with self.lock:
+            cached = self._cloud3d_cache.get(key)
+            if cached is not None:
+                return cached
+            pts = self.points
+        payload = extract_pointcloud_3d_payload(pts, voxel_size=voxel_size, max_points=max_points)
+        with self.lock:
+            self._cloud3d_cache[key] = payload
+        return payload
+
 
 def _locate_html_path():
     candidates = [
@@ -1804,15 +2704,109 @@ def _locate_html_path():
     raise FileNotFoundError(f"Could not locate map_route_editor.html in: {candidates}")
 
 
+def _check_pose_bounds(rp, pts):
+    """Check whether live /lio/odom pose has diverged or left the loaded PCD map bounds."""
+    if not rp:
+        return False, ""
+    try:
+        rx = float(rp.get("x", 0.0))
+        ry = float(rp.get("y", 0.0))
+        rz = float(rp.get("z", 0.0))
+    except Exception:
+        return True, "定位数据异常（非有限值）"
+    if not (math.isfinite(rx) and math.isfinite(ry) and math.isfinite(rz)) or max(abs(rx), abs(ry), abs(rz)) > 500.0:
+        return True, f"定位发散/严重越界 ({rx:.1f}, {ry:.1f}, {rz:.1f}m)，请点击 [设起点/重定位] 或重启导航"
+    if pts is not None and len(pts) > 0:
+        pmin = pts.min(axis=0)
+        pmax = pts.max(axis=0)
+        if (
+            rx < float(pmin[0]) - 6.0 or rx > float(pmax[0]) + 6.0
+            or ry < float(pmin[1]) - 6.0 or ry > float(pmax[1]) + 6.0
+            or rz < float(pmin[2]) - 3.5 or rz > float(pmax[2]) + 3.5
+        ):
+            return True, (
+                f"位姿 ({rx:.2f}, {ry:.2f}, {rz:.2f}m) 超出当前地图范围 "
+                f"X[{pmin[0]:.1f}..{pmax[0]:.1f}] Y[{pmin[1]:.1f}..{pmax[1]:.1f}] Z[{pmin[2]:.1f}..{pmax[2]:.1f}]"
+            )
+    return False, ""
+
+
+def _check_pose_drift(live):
+    """Detect /lio/odom queue latency or abnormal velocity/drift while chassis /NAV_CMD is zero."""
+    if not live or not live.get("odom_alive"):
+        return False, ""
+    lag = live.get("odom_stamp_lag_sec")
+    if lag is not None:
+        try:
+            lag_f = float(lag)
+        except Exception:
+            lag_f = 0.0
+        if 0.80 < lag_f < 60.0:
+            return True, (
+                f"定位队列延迟过高 ({lag_f:.2f}s > 0.80s)，/lio/odom 滞后实车！"
+                "禁止发车，请重启导航或检查 GOS 负载"
+            )
+    bs = live.get("bridge_status") or {}
+    cmd_out = bs.get("cmd_out") or [0.0, 0.0, 0.0]
+    cmd_zero = max((abs(float(c)) for c in cmd_out), default=0.0) < 0.02
+    if not cmd_zero:
+        return False, ""
+    spd = float(live.get("odom_speed_mps") or 0.0)
+    drift = float(live.get("odom_drift_1s_m") or 0.0)
+    if spd > 0.14 or drift > 0.22:
+        return True, (
+            f"定位静止漂移/速度异常 (v={spd:.2f}m/s, 1s位移={drift:.2f}m)，"
+            "疑似重定位错位或正在手动牵行！请停稳静置 3 秒确认收敛或重新重定位"
+        )
+    return False, ""
+
+
+def _check_route_start_proximity(rp, wps, body_height, max_dz_m=1.2, max_dist_m=3.0):
+    """硬门禁校验：防止跨错楼层 (dz>1.2m) 或忘记清空旧路线 (dist>3.0m) 误发车。"""
+    if rp is None or not wps:
+        return False, "", None, None
+    rgz = float(rp["z"]) - float(body_height)
+    wp0 = wps[0]
+    start_dist_m = round(math.dist((float(rp["x"]), float(rp["y"]), rgz), (float(wp0[0]), float(wp0[1]), float(wp0[2]))), 2)
+    start_dz_m = round(abs(rgz - float(wp0[2])), 2)
+    if start_dz_m > float(max_dz_m):
+        return (
+            True,
+            (
+                f"安全拦截：路线起点高程 ({wp0[2]:.2f}m) 与机器狗当前地面 ({rgz:.2f}m) 相差 {start_dz_m:.2f}m（跨错楼层），"
+                "禁止发车！请点击「全部清空」后重新选点（系统会自动从机器狗当前位置起步）。"
+            ),
+            start_dist_m,
+            start_dz_m,
+        )
+    if start_dist_m > float(max_dist_m):
+        return (
+            True,
+            (
+                f"安全拦截：路线起点距机器狗当前位置 {start_dist_m:.2f}m (> {max_dist_m:.1f}m)，"
+                "疑似忘记清空旧路线！请点击「全部清空」后重新选点（系统会自动从机器狗当前位置起步）。"
+            ),
+            start_dist_m,
+            start_dz_m,
+        )
+    return False, "", start_dist_m, start_dz_m
+
+
 def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
     html_file = html_path or _locate_html_path()
 
     class EditorHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             # 静默常规高频轮询日志，保持终端清爽
-            if args and "/api/state" in str(args[0]):
+            if args and any(tok in str(args[0]) for tok in ("/api/state", "/api/live", "/api/sim/status")):
                 return
             sys.stderr.write(f"[map_route_editor] {fmt % args}\n")
+            sys.stderr.flush()
+
+        def _audit_log(self, action, detail):
+            ts = time.strftime("%H:%M:%S")
+            sys.stderr.write(f"[WEB-ACTION {ts}] {action}: {detail}\n")
+            sys.stderr.flush()
 
         def _send_json(self, payload, status=HTTPStatus.OK):
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1838,6 +2832,235 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
+                return
+
+            if parsed.path.startswith("/vendor/"):
+                fname = os.path.basename(parsed.path[len("/vendor/"):])
+                vendor_file = os.path.join(os.path.dirname(html_file), "vendor", fname)
+                if fname and os.path.isfile(vendor_file):
+                    with open(vendor_file, "rb") as handle:
+                        data = handle.read()
+                    ctype = "application/javascript; charset=utf-8" if fname.endswith(".js") else "application/octet-stream"
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self._send_json({"error": f"Vendor asset not found: {fname}"}, HTTPStatus.NOT_FOUND)
+                return
+
+            if parsed.path == "/api/pointcloud_3d":
+                qs = urllib.parse.parse_qs(parsed.query)
+                vs = float(qs.get("voxel_size", ["0.15"])[0])
+                mp = int(qs.get("max_points", ["55000"])[0])
+                payload = app_state.get_pointcloud_3d(voxel_size=vs, max_points=mp)
+                self._send_json(payload)
+                return
+
+            if parsed.path == "/api/sim/status":
+                with app_state.lock:
+                    pts = app_state.points
+                self._send_json({"ok": True, "sim": app_state.simulator.get_status(points=pts)})
+                return
+
+            if parsed.path == "/api/live":
+                live = (
+                    app_state.ros_bridge.get_live_state()
+                    if app_state.ros_bridge is not None
+                    else {
+                        "robot_pose": None,
+                        "odom_age_sec": None,
+                        "odom_alive": False,
+                        "bridge_status": None,
+                        "bridge_age_sec": None,
+                        "bspline_pts": [],
+                        "editor_estop": False,
+                        "planner_subscribers": 0,
+                    }
+                )
+                with app_state.lock:
+                    pts = app_state.points
+                    zones = list(app_state.stairwell_zones)
+                    bh = app_state.body_height
+                rp = live.get("robot_pose")
+                active_zone = (
+                    find_active_stairwell_zone(rp["x"], rp["y"], rp["z"], zones)
+                    if rp is not None
+                    else None
+                )
+                pose_diverged, pose_bounds_msg = _check_pose_bounds(rp, pts) if live.get("odom_alive") else (False, "")
+                odom_drifting, odom_drift_msg = _check_pose_drift(live) if (live.get("odom_alive") and not pose_diverged) else (False, "")
+                live_enriched = dict(live)
+                live_enriched["pose_diverged"] = pose_diverged
+                live_enriched["pose_bounds_msg"] = pose_bounds_msg
+                live_enriched["odom_drifting"] = odom_drifting
+                live_enriched["odom_drift_msg"] = odom_drift_msg
+                live_enriched["in_stairwell"] = (active_zone is not None) and (not pose_diverged)
+                live_enriched["active_stairwell_zone"] = (
+                    {"id": active_zone["id"], "name": active_zone.get("name", "")}
+                    if (active_zone is not None and not pose_diverged)
+                    else None
+                )
+                if rp is not None and not pose_diverged:
+                    ego_real = extract_local_ego_points(pts, rp["x"], rp["y"], rp["z"] - bh)
+                    live_enriched["local_obs_xy"] = ego_real["obs_xy"]
+                    live_enriched["local_ground_xy"] = ego_real["ground_xy"]
+                else:
+                    live_enriched["local_obs_xy"] = []
+                    live_enriched["local_ground_xy"] = []
+                sim_st = app_state.simulator.get_status(points=pts)
+                self._send_json({"ok": True, "online": app_state.ros_bridge is not None, "live": live_enriched, "sim": sim_st})
+                return
+
+            if parsed.path == "/api/maps":
+                sync_res = app_state.sync_maps_from_peers()
+                maps_list = app_state.list_available_maps()
+                self._send_json(
+                    {
+                        "ok": True,
+                        "maps_dir": app_state.maps_dir,
+                        "map_search_dirs": app_state.map_search_dirs,
+                        "available_maps": maps_list,
+                        "current_map": os.path.basename(app_state.pcd_path) if app_state.pcd_path else "",
+                        "synced": sync_res,
+                    }
+                )
+                return
+
+            if parsed.path == "/api/preflight":
+                live = (
+                    app_state.ros_bridge.get_live_state()
+                    if app_state.ros_bridge is not None
+                    else {
+                        "robot_pose": None,
+                        "odom_age_sec": None,
+                        "odom_alive": False,
+                        "bridge_status": None,
+                        "bridge_age_sec": None,
+                        "bridge_alive": False,
+                        "bspline_pts": [],
+                        "editor_estop": False,
+                        "planner_subscribers": 0,
+                        "initpose_subscribers": 0,
+                        "estop_subscribers": 0,
+                        "zones_subscribers": 0,
+                    }
+                )
+                bs = live.get("bridge_status") or {}
+                online = app_state.ros_bridge is not None
+                odom_ok = bool(live.get("odom_alive"))
+                initpose_subs = int(live.get("initpose_subscribers") or 0)
+                planner_subs = int(live.get("planner_subscribers") or 0)
+                estop_subs = int(live.get("estop_subscribers") or 0)
+                bridge_alive = bool(live.get("bridge_alive"))
+                dryrun = bs.get("dryrun")
+                m_state = bs.get("motion_state")
+                gait_ok = bool(bs.get("gait_confirmed"))
+                active_gait = bs.get("active_gait_name", "unknown")
+                estop_active = bool(live.get("editor_estop") or bs.get("editor_estop") or bs.get("hard_estop") or bs.get("soft_estop"))
+                estop_wait = bool(bs.get("estop_wait_new_path"))
+
+                if not online:
+                    reloc_item = {"status": "offline", "title": "重定位 (/lio/odom)", "detail": "离线模式（未连接机载 ROS 2）"}
+                    exec_item = {"status": "offline", "title": "路线执行 (/initial_path)", "detail": "离线模式（仅仿真可用）"}
+                    estop_item = {"status": "offline", "title": "急停保护 (/m20/editor_estop)", "detail": "离线仿真急停可用"}
+                else:
+                    pose_diverged = False
+                    pose_out_msg = ""
+                    odom_drifting = False
+                    odom_drift_msg = ""
+                    if odom_ok:
+                        rp = live.get("robot_pose") or {}
+                        with app_state.lock:
+                            pts_ref = app_state.points
+                        pose_diverged, pose_out_msg = _check_pose_bounds(rp, pts_ref)
+                        if not pose_diverged:
+                            odom_drifting, odom_drift_msg = _check_pose_drift(live)
+                        live["pose_diverged"] = pose_diverged
+                        live["pose_bounds_msg"] = pose_out_msg
+                        live["odom_drifting"] = odom_drifting
+                        live["odom_drift_msg"] = odom_drift_msg
+                        if pose_diverged:
+                            reloc_item = {
+                                "status": "fail",
+                                "title": "重定位 (/lio/odom)",
+                                "detail": pose_out_msg + (" · /initialpose 已锁定需重启" if initpose_subs == 0 else " · 可直接点击重定位"),
+                            }
+                        elif odom_drifting:
+                            reloc_item = {
+                                "status": "fail",
+                                "title": "重定位 (/lio/odom)",
+                                "detail": odom_drift_msg,
+                            }
+                        else:
+                            rx = float(rp.get("x", 0.0))
+                            ry = float(rp.get("y", 0.0))
+                            rz = float(rp.get("z", 0.0))
+                            reloc_item = {
+                                "status": "pass",
+                                "title": "重定位 (/lio/odom)",
+                                "detail": f"在线 ({rx:.2f}, {ry:.2f}, {rz:.2f}m)"
+                                + (" · 已锁定" if initpose_subs == 0 else " · 可随时重定位"),
+                            }
+                    elif initpose_subs > 0:
+                        reloc_item = {
+                            "status": "warn",
+                            "title": "重定位 (/lio/odom)",
+                            "detail": f"等待 /initialpose 初值（重定位节点已订阅={initpose_subs}，请在地图拖拽定位并设 Yaw°）",
+                        }
+                    else:
+                        reloc_item = {
+                            "status": "fail",
+                            "title": "重定位 (/lio/odom)",
+                            "detail": "无 /lio/odom 且 /initialpose 无订阅者，请先启动 reloc-start / nav-dryrun / nav-live",
+                        }
+
+                    if planner_subs <= 0:
+                        exec_item = {"status": "fail", "title": "路线执行 (/initial_path)", "detail": "scan_planner_node 未订阅 /initial_path"}
+                    elif pose_diverged:
+                        exec_item = {"status": "fail", "title": "路线执行 (/initial_path)", "detail": "定位已发散/越界，已禁止下发路径！请先重启重定位"}
+                    elif odom_drifting:
+                        exec_item = {"status": "fail", "title": "路线执行 (/initial_path)", "detail": "检测到静止定位漂移/移动中，已拦截发车！请停稳确认稳定后再执行"}
+                    elif not odom_ok:
+                        exec_item = {"status": "warn", "title": "路线执行 (/initial_path)", "detail": "规划器已就绪，但尚无 /lio/odom（下发会被忽略）"}
+                    elif not bridge_alive:
+                        exec_item = {"status": "warn", "title": "路线执行 (/initial_path)", "detail": "规划器已就绪，但未收到 /m20/bridge_status（底盘桥接未启或跨 RMW 未通）"}
+                    elif dryrun:
+                        exec_item = {"status": "warn", "title": "路线执行 (/initial_path)", "detail": "当前为 DRYRUN 空跑模式（仅发 /cmd_vel_dryrun，底盘不会移动）"}
+                    elif m_state is not None and m_state != 17:
+                        exec_item = {"status": "warn", "title": "路线执行 (/initial_path)", "detail": f"底盘未进入 RL(17) 控制（当前 state={m_state}），下发后底盘将保持零速"}
+                    elif estop_active:
+                        exec_item = {"status": "fail", "title": "路线执行 (/initial_path)", "detail": "急停处于激活状态，请先安全核查并解除急停"}
+                    else:
+                        exec_item = {
+                            "status": "pass",
+                            "title": "路线执行 (/initial_path)",
+                            "detail": f"LIVE 就绪 · RL(17) · 步态 {active_gait}" + (" · 已确认" if gait_ok else " · 静止自动切步态"),
+                        }
+
+                    if estop_subs <= 0 and not bridge_alive:
+                        estop_item = {"status": "fail", "title": "急停保护 (/m20/editor_estop)", "detail": "底盘桥接未订阅 /m20/editor_estop，实机请务必手握实体遥控急停"}
+                    elif estop_active:
+                        estop_item = {"status": "warn", "title": "急停保护 (/m20/editor_estop)", "detail": f"急停已触发并 5Hz 锁止（订阅={estop_subs}，桥接确认={bool(bs.get('editor_estop'))}）"}
+                    elif estop_wait:
+                        estop_item = {"status": "warn", "title": "急停保护 (/m20/editor_estop)", "detail": "已解除急停，防窜车锁生效中（重新点击开始执行后恢复移动）"}
+                    else:
+                        estop_item = {"status": "pass", "title": "急停保护 (/m20/editor_estop)", "detail": f"链路连通（订阅={estop_subs} · TRANSIENT_LOCAL + 5Hz 重发防丢包）"}
+
+                self._send_json(
+                    {
+                        "ok": True,
+                        "online": online,
+                        "checks": {
+                            "relocalization": reloc_item,
+                            "execution": exec_item,
+                            "estop": estop_item,
+                        },
+                        "live": live,
+                    }
+                )
                 return
 
             if parsed.path == "/api/state":
@@ -1872,6 +3095,7 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                         else None
                     )
                     resp = {
+                        "version": "2.0",
                         "online": app_state.ros_bridge is not None,
                         "pcd_path": app_state.pcd_path,
                         "pcd_name": os.path.basename(app_state.pcd_path) if app_state.pcd_path else "",
@@ -1885,12 +3109,14 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                         "body_height": app_state.body_height,
                         "frame_id": app_state.frame_id,
                         "maps_dir": app_state.maps_dir,
+                        "map_search_dirs": app_state.map_search_dirs,
                         "routes_dir": app_state.routes_dir,
-                        "available_maps": app_state.list_files(app_state.maps_dir, ".pcd"),
+                        "available_maps": app_state.list_available_maps(),
                         "available_routes": app_state.list_files(app_state.routes_dir, ".yaml"),
                         "stair_skeleton": app_state.stair_skeleton,
                         "initial_waypoints": app_state.initial_waypoints,
                         "live": live_enriched,
+                        "sim": app_state.simulator.get_status(points=None),
                     }
                 self._send_json(resp)
                 return
@@ -1921,15 +3147,28 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                 if parsed.path == "/api/probe_point":
                     with app_state.lock:
                         pts = app_state.points
+                        zones = list(app_state.stairwell_zones)
+                    px = float(body["x"])
+                    py = float(body["y"])
                     res = estimate_ground_z_and_clearance(
                         pts,
-                        x=float(body["x"]),
-                        y=float(body["y"]),
+                        x=px,
+                        y=py,
                         z_min=float(body.get("z_min", -1.0)),
                         z_max=float(body.get("z_max", 5.0)),
                         z_hint=body.get("z_hint"),
                         flat_lock_z=body.get("flat_lock_z"),
                     )
+                    in_z = find_active_stairwell_zone(px, py, res["z"] + app_state.body_height, zones, margin_xy=0.0, margin_z=0.35)
+                    if res["point_count"] == 0:
+                        surf = "无点云"
+                    elif res["clearance_m"] is not None and res["clearance_m"] < 0.35:
+                        surf = "近墙/障碍"
+                    elif in_z is not None:
+                        surf = "楼梯踏面"
+                    else:
+                        surf = "踏面"
+                    res["surface_type"] = surf
                     self._send_json({"ok": True, **res})
                     return
 
@@ -1964,6 +3203,15 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                         ref_height=float(body.get("ref_height", DEFAULT_REF_HEIGHT_M)),
                         allow_doorway_fallback=bool(body.get("allow_doorway_fallback", False)),
                     )
+                    if res.get("ok"):
+                        wps_out = res.get("waypoints") or []
+                        self._audit_log(
+                            "plan_goal",
+                            f"ok=True pts={len(wps_out)} start=({start_xyz[0]:.2f},{start_xyz[1]:.2f},{start_xyz[2]:.2f}) "
+                            f"goal=({float(body['goal_x']):.2f},{float(body['goal_y']):.2f})",
+                        )
+                    else:
+                        self._audit_log("plan_goal", f"ok=False error={res.get('error')}")
                     self._send_json(res)
                     return
 
@@ -1972,15 +3220,35 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                         pts = app_state.points
                         floors = list(app_state.floors)
                         zones = list(app_state.stairwell_zones)
+                    legs_in = body.get("floor_paths", []) or []
                     res = plan_multifloor_connected_route(
                         pts,
-                        floor_paths=body.get("floor_paths", []),
+                        floor_paths=legs_in,
                         floors=floors,
                         stairwell_zones=zones,
                         use_astar=bool(body.get("use_astar", True)),
                         ref_height=float(body.get("ref_height", DEFAULT_REF_HEIGHT_M)),
                         allow_doorway_fallback=bool(body.get("allow_doorway_fallback", True)),
                     )
+                    clicks_desc = ",".join(
+                        f"{l.get('floor_id')}:{len(l.get('points') or [])}" for l in legs_in
+                    )
+                    if res.get("ok"):
+                        wps_out = res.get("waypoints") or []
+                        st_out = (res.get("validation") or {}).get("stats") or {}
+                        p0 = wps_out[0] if wps_out else None
+                        p1 = wps_out[-1] if wps_out else None
+                        self._audit_log(
+                            "connect_floor_paths",
+                            f"ok=True legs=[{clicks_desc}] wps={len(wps_out)} len={st_out.get('total_length_m')}m "
+                            f"start={tuple(round(v, 2) for v in p0) if p0 else None} "
+                            f"end={tuple(round(v, 2) for v in p1) if p1 else None}",
+                        )
+                    else:
+                        self._audit_log(
+                            "connect_floor_paths",
+                            f"ok=False legs=[{clicks_desc}] error={res.get('error')}",
+                        )
                     self._send_json(res)
                     return
 
@@ -2065,7 +3333,14 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                         inflate_soft_m=float(target_zone.get("inflate_soft_m", DEFAULT_INFLATE_SOFT_M)),
                     )
                     if not res.get("ok"):
-                        self._send_json(res, HTTPStatus.OK)
+                        self._send_json(
+                            {
+                                **res,
+                                "failed_zone_id": target_zone["id"],
+                                "failed_zone_name": target_zone.get("name", target_zone["id"]),
+                            },
+                            HTTPStatus.OK,
+                        )
                         return
 
                     # 按从下到上方向缓存到 stairwell_zone，双向跨层可直接复用
@@ -2165,33 +3440,245 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                     self._send_json({"ok": True, "count": len(wps), "stair_skeleton": wps})
                     return
 
+                if parsed.path == "/api/auto_calibrate_stairwell":
+                    calibrate_all = bool(body.get("all", False))
+                    zone_id = str(body.get("zone_id") or "")
+                    with app_state.lock:
+                        pts = app_state.points
+                        floors = list(app_state.floors)
+                        stories = list(app_state.story_heights)
+                        zones_snapshot = [dict(z) for z in app_state.stairwell_zones]
+
+                    if not zones_snapshot:
+                        self._send_json({"ok": False, "error": "当前地图尚未识别到跨楼层楼梯间（请先核对楼层信息）"}, HTTPStatus.BAD_REQUEST)
+                        return
+
+                    target_indices = (
+                        list(range(len(zones_snapshot)))
+                        if calibrate_all
+                        else [idx for idx, z in enumerate(zones_snapshot) if z["id"] == zone_id]
+                    )
+                    if not target_indices:
+                        self._send_json({"ok": False, "error": f"未找到楼梯间区域: {zone_id}"}, HTTPStatus.BAD_REQUEST)
+                        return
+
+                    # 全部自动标定时，先尝试已定位明显的层，再把成功结果传给相邻楼层（同楼梯井竖向对齐）
+                    results = []
+                    success_count = 0
+                    updated_zones = list(zones_snapshot)
+                    pending = list(target_indices)
+                    for _pass in range(2):
+                        still_failed = []
+                        progressed = False
+                        for idx in pending:
+                            z_cur = updated_zones[idx]
+                            cal = auto_calibrate_stairwell_zone(
+                                pts,
+                                z_cur,
+                                floors=floors,
+                                story_heights=stories,
+                                existing_zones=updated_zones,
+                                voxel_size=float(z_cur.get("voxel_size_m", DEFAULT_VOXEL_SIZE_M)),
+                                ref_height=float(z_cur.get("ref_height_m", DEFAULT_REF_HEIGHT_M)),
+                                inflate_hard_m=float(z_cur.get("inflate_hard_m", DEFAULT_INFLATE_HARD_M)),
+                                inflate_soft_m=float(z_cur.get("inflate_soft_m", DEFAULT_INFLATE_SOFT_M)),
+                            )
+                            if cal.get("ok"):
+                                updated_zones[idx] = cal["zone"]
+                                success_count += 1
+                                progressed = True
+                                results.append(
+                                    {
+                                        "zone_id": z_cur["id"],
+                                        "name": z_cur.get("name", z_cur["id"]),
+                                        "ok": True,
+                                        "metrics": cal["metrics"],
+                                        "auto_calibrate_ms": cal["auto_calibrate_ms"],
+                                        "used_relaxed_hard_m": cal.get("used_relaxed_hard_m"),
+                                    }
+                                )
+                            else:
+                                still_failed.append((idx, cal))
+                        if not still_failed or not progressed or _pass == 1:
+                            for idx, cal in still_failed:
+                                z_cur = updated_zones[idx]
+                                results.append(
+                                    {
+                                        "zone_id": z_cur["id"],
+                                        "name": z_cur.get("name", z_cur["id"]),
+                                        "ok": False,
+                                        "error": cal.get("error", "自动标定失败"),
+                                        "diagnosis": cal.get("diagnosis"),
+                                    }
+                                )
+                            break
+                        pending = [idx for idx, _ in still_failed]
+
+                    with app_state.lock:
+                        app_state.stairwell_zones = updated_zones
+                    if success_count > 0:
+                        app_state._save_zones_sidecar()
+                        app_state._sync_zones_to_ros()
+
+                    ok_flag = success_count > 0 if calibrate_all else (len(results) > 0 and results[0]["ok"])
+                    err_msg = ""
+                    if not ok_flag and results:
+                        err_msg = "; ".join(r.get("error", "") for r in results if not r.get("ok"))
+                    self._send_json(
+                        {
+                            "ok": ok_flag,
+                            "error": err_msg or None,
+                            "calibrated_count": success_count,
+                            "total_count": len(target_indices),
+                            "results": results,
+                            "stairwell_zones": updated_zones,
+                            "zone": updated_zones[target_indices[0]] if len(target_indices) == 1 else None,
+                        }
+                    )
+                    return
+
+                if parsed.path == "/api/refresh_maps":
+                    sync_res = app_state.sync_maps_from_peers()
+                    maps_list = app_state.list_available_maps()
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "available_maps": maps_list,
+                            "maps_dir": app_state.maps_dir,
+                            "map_search_dirs": app_state.map_search_dirs,
+                            "synced": sync_res,
+                        }
+                    )
+                    return
+
                 if parsed.path == "/api/load_pcd":
                     raw_name = body.get("filename", "")
-                    cand = raw_name if os.path.isabs(raw_name) and os.path.isfile(raw_name) else app_state.resolve_safe_path(app_state.maps_dir, raw_name, ".pcd")
+                    cand = app_state.resolve_map_path(raw_name)
                     info = app_state.load_pcd(cand)
-                    self._send_json({"ok": True, **info})
+                    self._send_json({"ok": True, **info, "available_maps": app_state.list_available_maps()})
                     return
 
                 if parsed.path == "/api/publish_path":
                     if app_state.ros_bridge is None:
+                        self._audit_log("publish_path", "blocked=offline")
                         self._send_json(
                             {"ok": False, "error": "当前为离线模式，无法直接向 ROS 2 下发；请先保存 YAML 后传至 GOS"},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    live_now = app_state.ros_bridge.get_live_state()
+                    bs_now = live_now.get("bridge_status") or {}
+                    if live_now.get("editor_estop") or bs_now.get("hard_estop") or bs_now.get("soft_estop"):
+                        self._audit_log("publish_path", "blocked=estop_active")
+                        self._send_json(
+                            {"ok": False, "error": "当前处于 E-STOP 急停锁定状态，请先核实安全并解除急停后再下发路线"},
                             HTTPStatus.BAD_REQUEST,
                         )
                         return
                     wps = [tuple(float(v) for v in p[:3]) for p in body.get("waypoints", [])]
                     with app_state.lock:
                         pts = app_state.points
+                        bh = app_state.body_height
                     report = validate_waypoints_list(wps, frame_id=app_state.frame_id, pcd_points=pts)
                     if not report["passed"]:
+                        self._audit_log("publish_path", f"blocked=validation_failed errors={report['errors']}")
                         self._send_json(
                             {"ok": False, "error": "路线校验未通过: " + "; ".join(report["errors"]), "validation": report},
                             HTTPStatus.BAD_REQUEST,
                         )
                         return
-                    app_state._sync_zones_to_ros()
+                    start_dist_m = None
+                    rp = live_now.get("robot_pose")
+                    if rp is not None and live_now.get("odom_alive"):
+                        rx, ry, rz = float(rp.get("x", 0.0)), float(rp.get("y", 0.0)), float(rp.get("z", 0.0))
+                        out_of_bounds = (
+                            not (math.isfinite(rx) and math.isfinite(ry) and math.isfinite(rz))
+                            or max(abs(rx), abs(ry), abs(rz)) > 500.0
+                        )
+                        if not out_of_bounds and len(pts) > 0:
+                            pmin = pts.min(axis=0)
+                            pmax = pts.max(axis=0)
+                            out_of_bounds = (
+                                rx < float(pmin[0]) - 10.0 or rx > float(pmax[0]) + 10.0
+                                or ry < float(pmin[1]) - 10.0 or ry > float(pmax[1]) + 10.0
+                                or rz < float(pmin[2]) - 5.0 or rz > float(pmax[2]) + 5.0
+                            )
+                        if out_of_bounds and not bool(body.get("force", False)):
+                            self._audit_log("publish_path", f"blocked=pose_out_of_bounds pose=({rx:.2f},{ry:.2f},{rz:.2f})")
+                            self._send_json(
+                                {
+                                    "ok": False,
+                                    "error": (
+                                        f"安全拦截：当前 /lio/odom 位姿 ({rx:.2f}, {ry:.2f}, {rz:.2f}m) 已严重越界或发散，"
+                                        "禁止下发实机路线！请确认机器狗在对应先验地图现场并重启重定位。"
+                                    ),
+                                },
+                                HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                        drifting_now, drift_msg_now = _check_pose_drift(live_now)
+                        if drifting_now and not bool(body.get("force", False)):
+                            self._audit_log(
+                                "publish_path",
+                                f"blocked=odom_drifting speed={live_now.get('odom_speed_mps')} drift1s={live_now.get('odom_drift_1s_m')}",
+                            )
+                            self._send_json(
+                                {
+                                    "ok": False,
+                                    "error": f"安全拦截：{drift_msg_now}",
+                                },
+                                HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                    start_dz_m = None
+                    if rp is not None and wps:
+                        blocked_prox, prox_msg, start_dist_m, start_dz_m = _check_route_start_proximity(
+                            rp, wps, bh, max_dz_m=1.2, max_dist_m=3.0
+                        )
+                        if blocked_prox and live_now.get("odom_alive") and not bool(body.get("force", False)):
+                            self._audit_log(
+                                "publish_path",
+                                f"blocked=start_proximity dist={start_dist_m}m dz={start_dz_m}m wp0={tuple(round(v, 2) for v in wps[0])}",
+                            )
+                            self._send_json({"ok": False, "error": prox_msg}, HTTPStatus.BAD_REQUEST)
+                            return
+                    z_subs = app_state._sync_zones_to_ros()
                     subs = app_state.ros_bridge.publish_path(wps, frame_id=app_state.frame_id)
-                    self._send_json({"ok": True, "published_points": len(wps), "subscribers": subs, "validation": report})
+                    warnings_exec = []
+                    if subs == 0:
+                        warnings_exec.append("scan_planner_node 未订阅 /initial_path（请确认已启动 nav-dryrun 或 nav-live）")
+                    if not live_now.get("odom_alive"):
+                        warnings_exec.append("当前无活跃 /lio/odom，规划器在重定位收敛前会忽略本次路径")
+                    if start_dz_m is not None and start_dz_m > 0.45:
+                        warnings_exec.append(
+                            f"首航点地面高程 ({wps[0][2]:.2f}m) 与机器狗当前地面 ({rp['z'] - bh:.2f}m) 相差 {start_dz_m:.2f}m，请重新点击「一键联通」刷新贴地航点"
+                        )
+                    elif start_dist_m is not None and start_dist_m > 1.5:
+                        warnings_exec.append(
+                            f"机器狗当前位姿距路线起点 {start_dist_m:.2f}m，请核对起点是否与当前位置一致（若开始新路线请先点「全部清空」再选新点）"
+                        )
+                    if bs_now.get("dryrun") is True:
+                        warnings_exec.append("底盘桥接当前处于 DRYRUN 空跑模式（仅发 /cmd_vel_dryrun，狗不会实体移动）")
+                    self._audit_log(
+                        "publish_path",
+                        f"ok=True pts={len(wps)} subs={subs} start_dist={start_dist_m}m dz={start_dz_m}m "
+                        f"wp0={tuple(round(v, 2) for v in wps[0]) if wps else None} "
+                        f"wpN={tuple(round(v, 2) for v in wps[-1]) if wps else None} "
+                        f"warnings={len(warnings_exec)}",
+                    )
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "published_points": len(wps),
+                            "subscribers": subs,
+                            "zones_subscribers": z_subs,
+                            "odom_alive": bool(live_now.get("odom_alive")),
+                            "start_dist_m": start_dist_m,
+                            "bridge_dryrun": bs_now.get("dryrun"),
+                            "warnings": warnings_exec,
+                            "validation": report,
+                        }
+                    )
                     return
 
                 if parsed.path == "/api/publish_initialpose":
@@ -2205,25 +3692,103 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                         z = float(body["z"])
                     else:
                         z = float(body.get("ground_z", -app_state.body_height)) + app_state.body_height
-                    app_state.ros_bridge.publish_initialpose(x, y, z, yaw=yaw, frame_id=app_state.frame_id)
-                    self._send_json({"ok": True, "pose": {"x": x, "y": y, "z": round(z, 3), "yaw": round(yaw, 3)}})
+                    subs = app_state.ros_bridge.publish_initialpose(x, y, z, yaw=yaw, frame_id=app_state.frame_id)
+                    live_now = app_state.ros_bridge.get_live_state()
+                    warn_msg = None
+                    if subs == 0:
+                        if live_now.get("odom_alive"):
+                            warn_msg = "Super-LIO 已完成首次初始化并锁定（/initialpose 订阅数=0）。若当前定位偏离，请重启 reloc-start 或带 --init-pose 重启导航。"
+                        else:
+                            warn_msg = "当前无节点订阅 /initialpose（请先启动 reloc-start、nav-dryrun 或 nav-live）。"
+                    self._audit_log(
+                        "publish_initialpose",
+                        f"pose=({x:.2f},{y:.2f},{z:.2f},yaw={yaw:.2f}) subs={subs} warn={bool(warn_msg)}",
+                    )
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "pose": {"x": x, "y": y, "z": round(z, 3), "yaw": round(yaw, 3)},
+                            "subscribers": subs,
+                            "odom_alive": bool(live_now.get("odom_alive")),
+                            "warning": warn_msg,
+                        }
+                    )
+                    return
+
+                if parsed.path == "/api/sim/start":
+                    wps = body.get("waypoints") or app_state.initial_waypoints
+                    if not wps or len(wps) < 2:
+                        self._send_json({"ok": False, "error": "请先生成至少包含 2 个航点的完整路径再启动仿真"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    with app_state.lock:
+                        zones = list(app_state.stairwell_zones)
+                        bh = app_state.body_height
+                        pts = app_state.points
+                    app_state.simulator.start(
+                        wps,
+                        stairwell_zones=zones,
+                        body_height=bh,
+                        speed_flat=float(body.get("speed_flat", 0.45)),
+                        speed_stair=float(body.get("speed_stair", 0.30)),
+                        hz=float(body.get("hz", 20.0)),
+                    )
+                    self._send_json({"ok": True, "sim": app_state.simulator.get_status(points=pts)})
+                    return
+
+                if parsed.path == "/api/sim/stop":
+                    reset = bool(body.get("reset", False))
+                    app_state.simulator.stop(reset=reset)
+                    with app_state.lock:
+                        pts = app_state.points
+                    self._send_json({"ok": True, "sim": app_state.simulator.get_status(points=pts)})
+                    return
+
+                if parsed.path == "/api/clear_view":
+                    if app_state.ros_bridge is not None:
+                        app_state.ros_bridge.clear_view_cache()
+                    app_state.simulator.stop(reset=True)
+                    self._send_json({"ok": True})
                     return
 
                 if parsed.path == "/api/estop":
-                    if app_state.ros_bridge is None:
-                        self._send_json({"ok": False, "error": "离线模式无急停话题"}, HTTPStatus.BAD_REQUEST)
-                        return
                     active = bool(body.get("active", True))
-                    app_state.ros_bridge.publish_estop(active)
-                    self._send_json({"ok": True, "editor_estop": active})
+                    app_state.simulator.set_estop(active)
+                    if app_state.ros_bridge is not None:
+                        subs = app_state.ros_bridge.publish_estop(active)
+                        live_now = app_state.ros_bridge.get_live_state()
+                        bs_now = live_now.get("bridge_status") or {}
+                        warn_msg = (
+                            "底盘桥接当前未订阅 /m20/editor_estop，请同步使用实体遥控器急停！"
+                            if (active and subs == 0 and not live_now.get("bridge_alive"))
+                            else None
+                        )
+                        self._audit_log("estop", f"active={active} subs={subs} mode=ros2")
+                        self._send_json(
+                            {
+                                "ok": True,
+                                "editor_estop": active,
+                                "sim_estop": active,
+                                "subscribers": subs,
+                                "bridge_confirmed": bool(bs_now.get("editor_estop")) == active if live_now.get("bridge_alive") else None,
+                                "estop_wait_new_path": bool(bs_now.get("estop_wait_new_path")),
+                                "warning": warn_msg,
+                                "mode": "ros2",
+                            }
+                        )
+                        return
+                    self._audit_log("estop", f"active={active} mode=sim")
+                    self._send_json({"ok": True, "editor_estop": active, "sim_estop": active, "mode": "sim"})
                     return
 
                 self._send_json({"ok": False, "error": f"Unknown API: {parsed.path}"}, HTTPStatus.NOT_FOUND)
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
-    server = ThreadingHTTPServer((host, int(port)), EditorHandler)
-    server.daemon_threads = True
+    class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    server = ReusableThreadingHTTPServer((host, int(port)), EditorHandler)
     return server
 
 
@@ -2236,7 +3801,7 @@ def main():
     parser.add_argument("--routes-dir", default="", help="Directory for saving/loading Mode 3 route YAMLs")
     parser.add_argument("--route", default="", help="Optional initial route YAML to preload in editor")
     parser.add_argument("--stair-skeleton", default="", help="Optional stair centerline YAML for cross-floor A* goals")
-    parser.add_argument("--body-height", type=float, default=0.45, help="Robot standing base_link height (m)")
+    parser.add_argument("--body-height", type=float, default=0.50, help="Robot standing base_link height (m)")
     parser.add_argument("--frame-id", default="world", help="Global coordinate frame (default: world)")
     parser.add_argument("--odom", default="/lio/odom", help="Live odometry topic in online mode")
     parser.add_argument("--host", default="0.0.0.0", help="HTTP bind address (default: 0.0.0.0)")
@@ -2290,12 +3855,24 @@ def main():
     if args.open_browser:
         webbrowser.open(f"http://{display_host}:{args.port}")
 
+    import signal
+
+    def _request_shutdown(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
     try:
-        server.serve_forever()
+        signal.signal(signal.SIGTERM, _request_shutdown)
+        signal.signal(signal.SIGINT, _request_shutdown)
+    except Exception:
+        pass
+
+    try:
+        server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
         print("\n[map_route_editor] Shutting down...")
     finally:
         server.server_close()
+        app_state.simulator.shutdown()
         if ros_bridge is not None:
             ros_bridge.shutdown()
 

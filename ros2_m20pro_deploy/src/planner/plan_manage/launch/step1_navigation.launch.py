@@ -43,6 +43,15 @@ def _default_repo_map(scan_share):
     return candidate if os.path.isfile(candidate) else ""
 
 
+def _resolve_writable_dir(preferred, fallback):
+    try:
+        os.makedirs(preferred, exist_ok=True)
+        return preferred
+    except OSError:
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
+
+
 def _setup(context):
     scan_share = get_package_share_directory("scan_planner")
 
@@ -120,7 +129,7 @@ def _setup(context):
     body_height = (
         float(body_height_arg)
         if body_height_arg != ""
-        else float(real_cfg.get("body_height", 0.45) if is_real else 0.40)
+        else float(real_cfg.get("body_height", 0.50) if is_real else 0.40)
     )
 
     init_x = float(LaunchConfiguration("init_x").perform(context) or nav_cfg.get("sim_init_x", -5.5))
@@ -241,8 +250,28 @@ def _setup(context):
             LaunchConfiguration("editor_port").perform(context)
             or real_cfg.get("editor_port", 8088)
         )
-        routes_dir = LaunchConfiguration("routes_dir").perform(context) or "/ws/data/routes"
+        routes_dir_arg = LaunchConfiguration("routes_dir").perform(context) or "/ws/data/routes"
+        ws_root = os.path.abspath(os.path.join(scan_share, "..", "..", "..", ".."))
+        fallback_routes_dir = (
+            os.path.join(ws_root, "data", "routes")
+            if os.path.isdir(os.path.join(ws_root, "data"))
+            else "/tmp/scan_planner_routes"
+        )
+        routes_dir = _resolve_writable_dir(routes_dir_arg, fallback_routes_dir)
         stair_skeleton_file = LaunchConfiguration("stair_skeleton_file").perform(context)
+        init_pose = LaunchConfiguration("init_pose").perform(context).strip()
+        stairwell_zones_file = LaunchConfiguration("stairwell_zones_file").perform(context).strip()
+        if not stairwell_zones_file:
+            pcd_stem = os.path.splitext(os.path.basename(os.path.abspath(pcd_map_file)))[0]
+            pcd_dir = os.path.dirname(os.path.abspath(pcd_map_file))
+            for cand in (
+                os.path.join(routes_dir, f"{pcd_stem}.stairwell_zones.json"),
+                os.path.join(pcd_dir, f"{pcd_stem}.stairwell_zones.json"),
+                os.path.join(os.path.abspath(os.path.join(pcd_dir, "..", "routes")), f"{pcd_stem}.stairwell_zones.json"),
+            ):
+                if os.path.isfile(cand):
+                    stairwell_zones_file = cand
+                    break
 
         if enable_fusion:
             lio_cloud_topic = fused_topic
@@ -300,14 +329,20 @@ def _setup(context):
             or topics.get("cmd_vel", "/cmd_vel")
         )
         safety = real_cfg.get("safety_limits", {})
-        max_vx = float(safety.get("max_vx", 0.45))
+        max_vx = float(safety.get("max_vx", 0.80))
+        max_vx_reverse = float(safety.get("max_vx_reverse", max_vx))
         max_vy = float(safety.get("max_vy", 0.40))
         max_vyaw = float(safety.get("max_vyaw", 0.65))
+        heading_error_threshold = float(safety.get("heading_error_threshold", 0.35))
+        allow_reverse = bool(safety.get("allow_reverse", True))
         controller_overrides = {
             **common,
             "max_vx": max_vx,
+            "max_vx_reverse": max_vx_reverse,
             "max_vy": max_vy,
             "max_vyaw": max_vyaw,
+            "heading_error_threshold": heading_error_threshold,
+            "allow_reverse": allow_reverse,
         }
 
         # GOS 跨版本 DDS IMU 转发：以 FastDDS 接收 AOS /IMU 并转发至本机 /m20/imu
@@ -339,17 +374,20 @@ def _setup(context):
                 loc_share = get_package_share_directory(pkg_name)
                 loc_launch = os.path.join(loc_share, "launch", launch_file)
                 if os.path.isfile(loc_launch):
+                    loc_args = {
+                        "lidar_topic": lio_cloud_topic,
+                        "imu_topic": imu_topic,
+                        "save_map_dir": os.path.dirname(os.path.abspath(pcd_map_file)),
+                        "map_name": os.path.basename(os.path.abspath(pcd_map_file)),
+                        "rviz": "false",
+                        "use_sim_time": str(use_sim_time).lower(),
+                    }
+                    if init_pose:
+                        loc_args["init_pose"] = init_pose
                     actions.append(
                         IncludeLaunchDescription(
                             PythonLaunchDescriptionSource(loc_launch),
-                            launch_arguments={
-                                "lidar_topic": lio_cloud_topic,
-                                "imu_topic": imu_topic,
-                                "save_map_dir": os.path.dirname(os.path.abspath(pcd_map_file)),
-                                "map_name": os.path.basename(os.path.abspath(pcd_map_file)),
-                                "rviz": "false",
-                                "use_sim_time": str(use_sim_time).lower(),
-                            }.items(),
+                            launch_arguments=loc_args.items(),
                         )
                     )
                 else:
@@ -411,7 +449,9 @@ def _setup(context):
                             "dryrun": bridge_dryrun,
                             "default_gait": default_gait,
                             "target_gait": default_gait,
+                            "flat_zone_gait": default_gait,
                             "auto_set_gait": auto_set_gait,
+                            "stairwell_zones_file": stairwell_zones_file,
                             "max_vx": max_vx,
                             "max_vy": max_vy,
                             "max_vyaw": max_vyaw,
@@ -759,7 +799,11 @@ def generate_launch_description():
             DeclareLaunchArgument("reference_path_file", default_value="",
                                   description="Mode 3 连续 3D 地面路线 YAML 绝对路径 (route_recorder.py 录制)"),
             DeclareLaunchArgument("body_height", default_value="",
-                                  description="机身原点离地高度(m)，与路线录制一致 (M20 默认 0.45)"),
+                                  description="机身原点离地高度(m)，与路线录制一致 (M20 默认 0.50)"),
+            DeclareLaunchArgument("init_pose", default_value="",
+                                  description="Super-LIO 重定位初始位姿 'x,y,z,roll_deg,pitch_deg,yaw_deg'（非原点起跑时必填）"),
+            DeclareLaunchArgument("stairwell_zones_file", default_value="",
+                                  description="可选楼梯间范围 JSON 路径（留空则自动匹配 <routes_dir>/<pcd_stem>.stairwell_zones.json）"),
             DeclareLaunchArgument("controller_mode", default_value="",
                                   description="closed_loop (真机固定) 或 open_loop (3D 仿真)"),
             DeclareLaunchArgument("cmd_vel_topic", default_value="",

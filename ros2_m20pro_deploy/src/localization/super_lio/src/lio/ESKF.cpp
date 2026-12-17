@@ -86,6 +86,11 @@ void ESKF::SetInitialConditions(Options options, const V3& init_bg,
 void ESKF::SetX(const SysState& x) {
   last_imu_time_ = x.timestamp;      // TODO: The timestamp update is not strictly consistent.
   current_time_ = last_imu_time_;
+  if (x.timestamp < 0.0) {
+    last_obs_time_ = 0.0;
+    current_obs_time_ = 0.0;
+    forward_time_ = -1.0;
+  }
   R_ = x.R;
   p_ = x.p;
   v_ = x.v;
@@ -208,6 +213,12 @@ bool ESKF::Predict(const IMUData& imu) {
     current_time_ = current_obs_time_;
   }else{
     dt = imu.secs - last_imu_time_;
+  }
+
+  if (dt <= 0.0 || dt > 0.5) {
+    last_imu_time_ = imu.secs;
+    last_imu_ = imu;
+    return false;
   }
 
   V3 acc = 0.5 * (imu.acc + last_imu_.acc);

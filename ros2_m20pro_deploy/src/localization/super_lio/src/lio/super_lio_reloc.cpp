@@ -76,6 +76,7 @@ void SuperLIOReLoc::init(){
   world_pc_.reset(new PointCloudType());
   ds_world_.reset(new PointCloudType());
   point_map_.reset(new PointCloudType());
+  target_map_ds_.reset(new PointCloudType());
   init_obs_data_.reset(new PointCloudType());
   
   points_world_v3_.reserve(21000);
@@ -100,8 +101,7 @@ void SuperLIOReLoc::init(){
 
 
 bool SuperLIOReLoc::map_init(){
-  static bool pcd_loaded = false;
-  if(pcd_loaded) return true;
+  if(pcd_loaded_) return true;
 
   std::string map_name = g_save_map_dir + "/" + g_map_name;
   if(pcl::io::loadPCDFile<PointType>(map_name, *point_map_) == -1){
@@ -121,37 +121,64 @@ bool SuperLIOReLoc::map_init(){
 
   ivox_->insert(point_map_v3);
 
+  // Pre-downsample prior map once for fast (<1.5s) NDT+ICP relocalization on RK3588
+  pcl::VoxelGrid<PointType> map_vg;
+  map_vg.setLeafSize(0.35f, 0.35f, 0.35f);
+  map_vg.setInputCloud(point_map_);
+  map_vg.filter(*target_map_ds_);
+  if (target_map_ds_->empty()) {
+    *target_map_ds_ = *point_map_;
+  }
+
   LOG(INFO) << GREEN << " ---> Load map success. File: " << map_name << RESET;
-  LOG(INFO) << GREEN << " ---> Map size: " << point_map_->size() << RESET;
+  LOG(INFO) << GREEN << " ---> Map size: " << point_map_->size()
+            << " (ICP ds target: " << target_map_ds_->size() << ")" << RESET;
   ivox_->printInfo();
 
-  pcd_loaded = true;
+  pcd_loaded_ = true;
 
   data_wrapper_->set_global_map(point_map_);
-  data_wrapper_->set_initial_data(re_init_pose_, flg_get_init_guess_);
+  data_wrapper_->set_initial_data(re_init_pose_, flg_get_init_guess_, false);
   return true;
 }
 
 
+void SuperLIOReLoc::process() {
+  if (flg_get_init_guess_ && kf_->init_) {
+    LOG(INFO) << YELLOW
+              << " ---> [SuperLIO-ReLoc]: Received /initialpose, re-triggering relocalization..."
+              << RESET;
+    kf_->init_ = false;
+    state_history_.clear();
+    data_wrapper_->clear();
+    init_imu_count_ = 0;
+    init_frame_count_ = 0;
+    init_obs_data_->clear();
+    init_mean_gyro_ = V3::Zero();
+    init_mean_acce_ = V3::Zero();
+    state_fn_ = &SuperLIOReLoc::stateWaitKFInit;
+    return;
+  }
+  SuperLIO::process();
+}
+
+
 bool SuperLIOReLoc::kf_init(){
-  const int need_init_frames = 10;
-  static int imu_cout = 0;
-  static int init_frame_count = 0;
-  static V3 mean_gyro = V3::Zero();
-  static V3 mean_acce = V3::Zero();
+  const int need_init_frames = 8;
 
   /// get init guess from ROS topic.
   if(flg_get_init_guess_){
-    imu_cout = 0;
-    init_frame_count = 0;
+    init_imu_count_ = 0;
+    init_frame_count_ = 0;
     init_obs_data_->clear();
-    mean_gyro = V3::Zero();
-    mean_acce = V3::Zero();
+    init_mean_gyro_ = V3::Zero();
+    init_mean_acce_ = V3::Zero();
     flg_get_init_guess_ = false;
     return false;
   }
 
   CloudPtr point_cloud_pcl = CloudPtr(new PointCloudType());
+  point_cloud_pcl->reserve(measures_.lidar.pc->size());
   for(std::size_t i = 0; i < measures_.lidar.pc->size(); i++){
     auto p = measures_.lidar.pc->points[i];
     PointType point;
@@ -162,34 +189,34 @@ bool SuperLIOReLoc::kf_init(){
     point_cloud_pcl->points.push_back(point);
   }
 
-  if(init_frame_count < need_init_frames){
+  if(init_frame_count_ < need_init_frames){
     *init_obs_data_ += *point_cloud_pcl;
   }
-  init_frame_count++;
+  init_frame_count_++;
 
   for(auto& imu: measures_.imu){
-    imu_cout ++;
-    mean_gyro += (imu.gyr - mean_gyro) / imu_cout;
-    mean_acce += (imu.acc - mean_acce) / imu_cout;
+    init_imu_count_++;
+    init_mean_gyro_ += (imu.gyr - init_mean_gyro_) / init_imu_count_;
+    init_mean_acce_ += (imu.acc - init_mean_acce_) / init_imu_count_;
   }
 
-  if(imu_cout < 20){
+  if(init_imu_count_ < 20){
     return false;
   }
 
-  if(init_frame_count < need_init_frames){
+  if(init_frame_count_ < need_init_frames){
     return false;
   }
 
-  LOG(INFO) << YELLOW << " ---> INIT start... obs_data size: " << init_obs_data_->size() << " target size: " << point_map_->size() << RESET;
+  auto t_icp_start = std::chrono::steady_clock::now();
 
-  V3 gravity = - mean_acce * g_gravity_norm / mean_acce.norm();
+  V3 gravity = - init_mean_acce_ * g_gravity_norm / init_mean_acce_.norm();
   V3 ref_gravity(0, 0, - g_gravity_norm);
   M3 init_rot = Quat::FromTwoVectors(gravity, ref_gravity).toRotationMatrix();
   V3 n = init_rot.col(0);
   double yaw = atan2(n(1), n(0));
 
-  M3 R_yaw_inv = Eigen::AngleAxis<scalar>(-yaw, V3::UnitZ()).toRotationMatrix(); 
+  M3 R_yaw_inv = Eigen::AngleAxis<scalar>(-yaw, V3::UnitZ()).toRotationMatrix();
   M3 rot = R_yaw_inv * init_rot;
 
   M3 init_guess_R_ = re_init_pose_.R_ * rot;
@@ -198,24 +225,36 @@ bool SuperLIOReLoc::kf_init(){
   init_guess_T.block<3, 3>(0, 0) = init_guess_R_;
   init_guess_T.block<3, 1>(0, 3) = init_guess_t_;
 
+  pcl::PointCloud<pcl::PointXYZI>::Ptr tmp_src_raw(new pcl::PointCloud<pcl::PointXYZI>());
+  pcl::transformPointCloud(*init_obs_data_, *tmp_src_raw, g_lidar_imu.matrix().cast<float>());
 
   pcl::PointCloud<pcl::PointXYZI>::Ptr tmp_src(new pcl::PointCloud<pcl::PointXYZI>());
-  pcl::transformPointCloud(*init_obs_data_, *tmp_src, g_lidar_imu.matrix().cast<float>());
+  pcl::VoxelGrid<PointType> src_vg;
+  src_vg.setLeafSize(0.30f, 0.30f, 0.30f);
+  src_vg.setInputCloud(tmp_src_raw);
+  src_vg.filter(*tmp_src);
+  if (tmp_src->size() < 50) {
+    tmp_src = tmp_src_raw;
+  }
+
+  CloudPtr target_cloud = (target_map_ds_ && !target_map_ds_->empty()) ? target_map_ds_ : point_map_;
+  LOG(INFO) << YELLOW << " ---> INIT start... obs_ds: " << tmp_src->size()
+            << " (raw: " << init_obs_data_->size() << ") target_ds: " << target_cloud->size() << RESET;
 
   pcl::NormalDistributionsTransform<pcl::PointXYZI, pcl::PointXYZI> ndt;
-  ndt.setTransformationEpsilon(1e-4);
-  ndt.setEuclideanFitnessEpsilon(1e-4);
+  ndt.setTransformationEpsilon(1e-3);
+  ndt.setEuclideanFitnessEpsilon(1e-3);
   ndt.setMaximumIterations(25);
   ndt.setResolution(1.0);
-  ndt.setInputTarget(point_map_);
+  ndt.setInputTarget(target_cloud);
 
   pcl::IterativeClosestPoint<pcl::PointXYZI, pcl::PointXYZI> icp;
-  icp.setMaxCorrespondenceDistance(4.0);
-  icp.setMaximumIterations(40);
+  icp.setMaxCorrespondenceDistance(2.5);
+  icp.setMaximumIterations(35);
   icp.setTransformationEpsilon(1e-4);
   icp.setEuclideanFitnessEpsilon(1e-4);
   icp.setRANSACIterations(0);
-  icp.setInputTarget(point_map_);
+  icp.setInputTarget(target_cloud);
 
   ndt.setInputSource(tmp_src);
   icp.setInputSource(tmp_src);
@@ -224,20 +263,53 @@ bool SuperLIOReLoc::kf_init(){
   ndt.align(*unused_result, init_guess_T.matrix().cast<float>());
   icp.align(*unused_result, ndt.getFinalTransformation());
 
-  if (icp.hasConverged() == false || icp.getFitnessScore() > 1.5)
-  // if (icp.hasConverged() == false)
+  auto icp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t_icp_start).count();
+
+  M4 icp_T = icp.getFinalTransformation().cast<scalar>();
+  M3 R_icp = icp_T.block<3, 3>(0, 0);
+  M3 R_delta = R_icp * rot.transpose();
+  const double tilt_cos = static_cast<double>(R_delta(2, 2));
+
+  // Verify geometric inlier ratio within 0.50 m and truncated fitness within 0.80 m:
+  // resists 10-20% dynamic bystanders/spotters while strictly rejecting rotated hallway false minima
+  double inlier_ratio = 0.0;
+  auto target_tree = icp.getSearchMethodTarget();
+  if (target_tree && unused_result && !unused_result->empty()) {
+    std::vector<int> nn_idx(1);
+    std::vector<float> nn_sq_dist(1);
+    size_t inliers = 0;
+    for (const auto& pt : unused_result->points) {
+      if (target_tree->nearestKSearch(pt, 1, nn_idx, nn_sq_dist) > 0 && nn_sq_dist[0] <= 0.25f) {
+        ++inliers;
+      }
+    }
+    inlier_ratio = static_cast<double>(inliers) / static_cast<double>(unused_result->size());
+  }
+
+  const double fitness_08 = icp.getFitnessScore(0.8);
+  if (icp.hasConverged() == false || fitness_08 > 0.14 || tilt_cos < 0.94 || inlier_ratio < 0.58)
   {
-    /// reset init state.
-    imu_cout = 0;
-    init_frame_count = 0;
+    init_imu_count_ = 0;
+    init_frame_count_ = 0;
     init_obs_data_->clear();
-    mean_gyro = V3::Zero();
-    mean_acce = V3::Zero();
-    LOG(INFO) << RED << " ---> Global ICP Converged Fail! FitnessScore: " << icp.getFitnessScore() << RESET;
+    init_mean_gyro_ = V3::Zero();
+    init_mean_acce_ = V3::Zero();
+    data_wrapper_->clear();
+    LOG(INFO) << RED << " ---> Global ICP Converged Fail! FitnessScore(0.8m): " << fitness_08
+              << " inlier_ratio(0.5m): " << inlier_ratio << " tilt_cos: " << tilt_cos
+              << " time: " << icp_ms << " ms" << RESET;
     return false;
   } else{
-    init_guess_T = icp.getFinalTransformation().cast<scalar>();
-    LOG(INFO) << GREEN << " ---> Global ICP Converged Succeed! FitnessScore: " << icp.getFitnessScore() << RESET;
+    // Preserve IMU gravity alignment (roll/pitch) while adopting ICP yaw + translation
+    const scalar icp_yaw = std::atan2(R_delta(1, 0), R_delta(0, 0));
+    const M3 R_leveled = Eigen::AngleAxis<scalar>(icp_yaw, V3::UnitZ()).toRotationMatrix() * rot;
+    init_guess_T = M4::Identity();
+    init_guess_T.block<3, 3>(0, 0) = R_leveled;
+    init_guess_T.block<3, 1>(0, 3) = icp_T.block<3, 1>(0, 3);
+    LOG(INFO) << GREEN << " ---> Global ICP Converged Succeed! FitnessScore(0.8m): " << fitness_08
+              << " inlier_ratio(0.5m): " << inlier_ratio << " tilt_cos: " << tilt_cos
+              << " time: " << icp_ms << " ms" << RESET;
   }
 
   LOG(INFO) << GREEN << "\n" << init_guess_T << RESET;
@@ -250,23 +322,26 @@ bool SuperLIOReLoc::kf_init(){
   options.num_iterations_ = g_kf_max_iterations;
   options.quit_eps_ = g_kf_quit_eps;
 
-  float imu_scale = g_gravity_norm / mean_acce.norm();
-  kf_->SetInitialConditions(options, mean_gyro, V3::Zero(), imu_scale, ref_gravity);
+  float imu_scale = g_gravity_norm / init_mean_acce_.norm();
+  kf_->SetInitialConditions(options, init_mean_gyro_, V3::Zero(), imu_scale, ref_gravity);
   auto state = kf_->GetSysState();
   /// The horizontal initial state of the imu in the robot coordinate system.
   state.R = SO3(init_guess_T.block<3, 3>(0, 0));
   state.p = init_guess_T.block<3, 1>(0, 3);
+  state.v = V3::Zero();
   state.timestamp = -1.0;
   kf_->SetX(state);
   sys_init_pose_ = kf_->GetSE3();
 
-  {
-    point_map_->clear();
-    point_map_.reset(new PointCloudType());
-    init_obs_data_->clear();
-    init_obs_data_ = nullptr;
-    data_wrapper_->set_initial_data(re_init_pose_, flg_get_init_guess_, true);
-  }
+  // Flush stale LiDAR/IMU buffers accumulated during ICP to prevent dt jump explosion,
+  // and keep target_map_ds_ + /initialpose subscription alive for on-demand re-relocalization.
+  init_imu_count_ = 0;
+  init_frame_count_ = 0;
+  init_obs_data_->clear();
+  init_mean_gyro_ = V3::Zero();
+  init_mean_acce_ = V3::Zero();
+  state_history_.clear();
+  data_wrapper_->clear();
 
   return true;
 }
@@ -303,6 +378,28 @@ void SuperLIOReLoc::UpdateMap() {
 
 void SuperLIOReLoc::Output() {
   auto state = kf_->GetNavState();
+  const bool diverged =
+      !state.p.allFinite() ||
+      !state.v.allFinite() ||
+      state.v.norm() > 8.0f ||
+      state.p.lpNorm<Eigen::Infinity>() > 300.0f;
+  if (diverged) {
+    LOG(ERROR) << RED
+               << " ---> [SuperLIO-ReLoc] ESKF diverged (p=" << state.p.transpose()
+               << ", |v|=" << state.v.norm()
+               << " m/s); halting /lio/odom publication & resetting to wait for /initialpose."
+               << RESET;
+    kf_->init_ = false;
+    state_history_.clear();
+    data_wrapper_->clear();
+    init_imu_count_ = 0;
+    init_frame_count_ = 0;
+    init_obs_data_->clear();
+    init_mean_gyro_ = V3::Zero();
+    init_mean_acce_ = V3::Zero();
+    state_fn_ = &SuperLIOReLoc::stateWaitKFInit;
+    return;
+  }
   data_wrapper_->pub_odom(state);  
 
   Eigen::Matrix4f transformation = Eigen::Matrix4f::Identity();

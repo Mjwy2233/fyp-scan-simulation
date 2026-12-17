@@ -1,7 +1,9 @@
 > **【FYP 山猫 M20 Pro + Super-LIO 二次开发与部署分支 (`fyp-m20pro-deploy`)】**  
-> 本分支与上游原版 `main` 分支保持严格隔离（核心规划/避障/底层控制代码 **0 行改动**）。  
-> - **本次新增内容详解与一键仿真指南**：请直接查看 **[README_FYP.md](README_FYP.md)**  
-> - **山猫 M20 Pro 真机部署审批方案（GOS 隔离 Docker + Super-LIO）**：请审阅 **[DEPLOYMENT_PLAN.md](DEPLOYMENT_PLAN.md)**  
+> 本分支与上游原版 `main` 分支保持严格隔离（核心规划/建图/搜索/优化 C++ 代码 **0 行改动**）。  
+> - **导师接手与工程交接总览（目录结构 / 全链路架构框图 / 调优记录 / 完整复现步骤）**：请先看 **[SUPERVISOR_HANDOVER.md](SUPERVISOR_HANDOVER.md)**  
+> - **新手标准化纯操作手册（分终端完整命令 / 录图 / 拉包 / 网页控制台 / 仿真 / 重定位 / 实机）**：请直接看 **[OPERATION_MANUAL.md](OPERATION_MANUAL.md)**  
+> - **实地三阶段安全验收执行清单**：请查看 **[FIELD_TEST_3STAGE_PLAN.md](FIELD_TEST_3STAGE_PLAN.md)**  
+> - **山猫 M20 Pro 真机部署方案（GOS 隔离 Docker + Super-LIO）**：请审阅 **[DEPLOYMENT_PLAN.md](DEPLOYMENT_PLAN.md)**  
 > - 下方为上游原版 `SCAN-Planner ROS 2` 说明文档（保持原样）。
 
 ---

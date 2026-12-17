@@ -23,6 +23,7 @@ namespace LI2Sup{
   
   string g_imu_topic;
   string g_lidar_topic;
+  int    g_max_lidar_buffer = 0;
 
   int    g_lidar_type;
   float  g_blind2;

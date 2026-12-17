@@ -33,7 +33,7 @@ twist_to_nav_cmd_bridge:
     flat_zone_gait: "stair"
     stair_zone_margin_xy: 0.25
     stair_zone_margin_z: 0.35
-    stair_max_vx: 0.38
+    stair_max_vx: 0.45
     stair_max_vy: 0.35
     stair_max_vyaw: 0.55
 
@@ -56,18 +56,25 @@ twist_to_nav_cmd_bridge:
     # "lift": 将大于 stop_epsilon 且低于步态死区的非零指令抬升至死区，防止慢速纠偏被底盘忽略
     # "zero": 死区内直接清零
     deadzone_mode: "lift"
-    # 分轴起振阈值：抑制微小横向/偏航误差被死区抬升引发左右横跳 (0x3003 死区: 0.15 / 0.30 / 0.40)
+    # 分轴起振阈值：抑制微小横向/偏航误差被 0x3003 死区 (0.30 / 0.40) 3倍强抬引发甩头或猛蟹行
     stop_epsilon_xy: 0.06
     stop_epsilon_x: 0.06
-    stop_epsilon_y: 0.12
-    stop_epsilon_yaw: 0.12
+    stop_epsilon_y: 0.24
+    stop_epsilon_yaw: 0.22
     # 收到 /MOTION_INFO 后要求 state==17 (RL 控制) 才允许非零输出
     require_rl_state: true
+    # 运行期 /lio/odom 发散与队列积压延迟熔断（彻底杜绝数秒滞后闭环甩尾）
+    odom_timeout_sec: 0.60
+    odom_max_jump_m: 0.45
+    odom_max_speed_mps: 2.50
+    odom_max_vz_mps: 1.20
+    odom_max_stamp_lag_sec: 0.80
+    odom_max_abs_coord_m: 250.0
 
-    # 保守安全速度范围（vx: 0.15~0.45 m/s, vy: 0.30~0.40 m/s, vyaw: 0.40~0.65 rad/s）
-    max_vx: 0.45
-    max_vy: 0.40
-    max_vyaw: 0.65
+    # 平地安全速度上限（楼梯间由上方 stair_max_* 自动收紧至 0.45 / 0.35 / 0.55）
+    max_vx: 0.55
+    max_vy: 0.35
+    max_vyaw: 0.55
 
     # 加速度 / 变化率限制 (m/s^2, rad/s^2)
     max_acc_x: 1.0

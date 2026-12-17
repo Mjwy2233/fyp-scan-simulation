@@ -27,9 +27,15 @@ public:
     kp_pos_ = declare_parameter<double>("kp_pos", 0.8);
     kp_yaw_ = declare_parameter<double>("kp_yaw", 1.5);
     max_vx_ = declare_parameter<double>("max_vx", 0.75);
+    max_vx_reverse_ = declare_parameter<double>("max_vx_reverse", max_vx_);
     max_vy_ = declare_parameter<double>("max_vy", 0.35);
     max_vyaw_ = std::min(declare_parameter<double>("max_vyaw", 1.0), kMaxVYawLimit);
     finish_dist_ = declare_parameter<double>("finish_dist", 0.15);
+    finish_timeout_sec_ = declare_parameter<double>("finish_timeout_sec", 2.0);
+    max_tracking_lag_ = declare_parameter<double>("max_tracking_lag", 0.35);
+    allow_reverse_ = declare_parameter<bool>("allow_reverse", false);
+    reverse_enter_angle_ = declare_parameter<double>("reverse_enter_angle", 1.92);  // ~110 deg
+    reverse_exit_angle_ = declare_parameter<double>("reverse_exit_angle", 1.22);    // ~70 deg
 
     bspline_sub_ = create_subscription<scan_planner_msgs::msg::Bspline>(
         "planning/bspline", 10,
@@ -42,7 +48,9 @@ public:
     cmd_timer_ = create_wall_timer(std::chrono::milliseconds(10),
                                    std::bind(&ClosedLoopController::cmdCallback, this));
     last_update_time_ = now();
-    RCLCPP_INFO(get_logger(), "Closed-loop controller ready");
+    RCLCPP_INFO(get_logger(),
+                "Closed-loop controller ready (allow_reverse=%s, heading_thresh=%.2frad, max_lag=%.2fm, max_vx=%.2f/%.2f)",
+                allow_reverse_ ? "true" : "false", heading_error_threshold_, max_tracking_lag_, max_vx_, max_vx_reverse_);
   }
 
 private:
@@ -104,6 +112,7 @@ private:
     traj_duration_ = traj_[0].getTimeSum();
     traj_id_ = msg->traj_id;
     exec_time_ = 0.0;
+    post_end_time_ = 0.0;
     last_update_time_ = now();
     receive_traj_ = true;
     RCLCPP_INFO(get_logger(), "Received trajectory %lld, duration %.3fs",
@@ -130,7 +139,46 @@ private:
     if (dt < 0.0 || dt > 0.2) dt = 0.0;
     const double t_eval = std::min(exec_time_, traj_duration_);
     Eigen::Vector3d pos_des = traj_[0].evaluateDeBoorT(t_eval);
-    const double yaw_error = normalizeAngle(estimateDesiredYaw(t_eval, pos_des) - odom_yaw_);
+    const Eigen::Vector2d pre_pos_error(pos_des.x() - odom_pos_.x(), pos_des.y() - odom_pos_.y());
+
+    // 轨迹已执行完毕：到位停稳或超时后彻底释放旧轨迹，防止后续手动牵狗再切导航模式时突然冲回旧终点
+    if (exec_time_ >= traj_duration_)
+    {
+      post_end_time_ += dt;
+      if (pre_pos_error.norm() < finish_dist_ || post_end_time_ >= finish_timeout_sec_)
+      {
+        receive_traj_ = false;
+        reverse_driving_ = false;
+        post_end_time_ = 0.0;
+        publishExecutionFrozen(false);
+        publishStop();
+        last_update_time_ = current_time;
+        RCLCPP_INFO(get_logger(),
+                    "Trajectory %lld completed (pos_err=%.2fm); released idle hold",
+                    static_cast<long long>(traj_id_), pre_pos_error.norm());
+        return;
+      }
+    }
+
+    const double desired_yaw = estimateDesiredYaw(t_eval, pos_des);
+    const double yaw_err_fwd = normalizeAngle(desired_yaw - odom_yaw_);
+    double yaw_error = yaw_err_fwd;
+    if (allow_reverse_)
+    {
+      const double yaw_err_rev = normalizeAngle(desired_yaw + M_PI - odom_yaw_);
+      if (!reverse_driving_ && std::abs(yaw_err_fwd) > reverse_enter_angle_)
+      {
+        reverse_driving_ = true;
+      }
+      else if (reverse_driving_ && std::abs(yaw_err_fwd) < reverse_exit_angle_)
+      {
+        reverse_driving_ = false;
+      }
+      if (reverse_driving_)
+      {
+        yaw_error = yaw_err_rev;
+      }
+    }
     const double yaw_command = std::clamp(kp_yaw_ * yaw_error, -max_vyaw_, max_vyaw_);
     if (std::abs(yaw_error) > heading_error_threshold_)
     {
@@ -140,23 +188,40 @@ private:
       return;
     }
 
-    publishExecutionFrozen(false);
-    exec_time_ = std::min(traj_duration_, exec_time_ + dt);
+    // 跟踪滞后配速：当机身落后轨迹参考点超过 max_tracking_lag_（如楼梯限速 0.50 < 规划 0.80）时，
+    // 暂停推进 exec_time_ 并冻结规划器时间轴，避免参考点甩开狗拐过楼梯隔墙引发切角撞墙
+    const bool lag_paused =
+        (max_tracking_lag_ > 0.0) && (exec_time_ < traj_duration_) && (pre_pos_error.norm() > max_tracking_lag_);
+    if (lag_paused)
+    {
+      publishExecutionFrozen(true);
+    }
+    else
+    {
+      publishExecutionFrozen(false);
+      exec_time_ = std::min(traj_duration_, exec_time_ + dt);
+    }
     last_update_time_ = current_time;
     pos_des = traj_[0].evaluateDeBoorT(exec_time_);
     const Eigen::Vector3d vel_des = traj_[1].evaluateDeBoorT(exec_time_);
     const Eigen::Vector2d pos_error(pos_des.x() - odom_pos_.x(), pos_des.y() - odom_pos_.y());
+    const double eff_max_vx = (allow_reverse_ && reverse_driving_) ? max_vx_reverse_ : max_vx_;
     const Eigen::Vector2d vel_world = clampNorm(
         Eigen::Vector2d(vel_des.x(), vel_des.y()) + kp_pos_ * pos_error,
-        std::max(max_vx_, max_vy_));
+        std::max(eff_max_vx, max_vy_));
     const double c = std::cos(odom_yaw_);
     const double s = std::sin(odom_yaw_);
     geometry_msgs::msg::Twist command;
-    command.linear.x = std::clamp(c * vel_world.x() + s * vel_world.y(), -max_vx_, max_vx_);
+    command.linear.x = std::clamp(c * vel_world.x() + s * vel_world.y(), -eff_max_vx, max_vx_);
     command.linear.y = std::clamp(-s * vel_world.x() + c * vel_world.y(), -max_vy_, max_vy_);
     command.angular.z = yaw_command;
     if (exec_time_ >= traj_duration_ && pos_error.norm() < finish_dist_)
+    {
       command = geometry_msgs::msg::Twist();
+      receive_traj_ = false;
+      reverse_driving_ = false;
+      post_end_time_ = 0.0;
+    }
     cmd_vel_pub_->publish(command);
   }
 
@@ -167,15 +232,20 @@ private:
   rclcpp::TimerBase::SharedPtr cmd_timer_;
   bool receive_traj_{false};
   bool have_odom_{false};
+  bool allow_reverse_{false};
+  bool reverse_driving_{false};
   std::vector<UniformBspline> traj_;
   double traj_duration_{0.0};
   std::int64_t traj_id_{0};
   Eigen::Vector3d odom_pos_{Eigen::Vector3d::Zero()};
   double odom_yaw_{0.0};
   double exec_time_{0.0};
+  double post_end_time_{0.0};
   rclcpp::Time last_update_time_{0, 0, RCL_ROS_TIME};
   double time_forward_, heading_error_threshold_, kp_pos_, kp_yaw_;
-  double max_vx_, max_vy_, max_vyaw_, finish_dist_;
+  double max_vx_, max_vx_reverse_, max_vy_, max_vyaw_, finish_dist_;
+  double finish_timeout_sec_, max_tracking_lag_;
+  double reverse_enter_angle_, reverse_exit_angle_;
 };
 }  // namespace scan_planner
 

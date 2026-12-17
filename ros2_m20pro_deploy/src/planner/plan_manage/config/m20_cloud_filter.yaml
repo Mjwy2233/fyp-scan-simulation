@@ -23,6 +23,15 @@ base_link_cloud_filter:
 
     min_range: 0.22
     max_range: 30.0
+    # 相对 base_link 高度裁剪（保留上下楼梯视野，剔除高空天花板与无关远层噪声）
+    z_min: -1.6
+    z_max: 1.6
+    # 与 GridMap 0.05m 分辨率 1:1 匹配的体素去重 + 远距射线球面截断（>5.0m 仍触发自由空间清除射线），
+    # 将双 96 线雷达 ~50k 点/帧压缩至 ~4k~6k 点/帧，消除单线程 scan_planner_node 射线追踪排队延迟
+    voxel_leaf_size: 0.05
+    far_ray_clamp_range: 5.3
+    far_voxel_leaf_size: 0.15
+    pub_queue_depth: 2
     enable_self_filter: true
     # base_link 系裁剪盒 [x_min, y_min, z_min] .. [x_max, y_max, z_max] (m)
     self_filter_min: [-0.46, -0.30, -0.38]
