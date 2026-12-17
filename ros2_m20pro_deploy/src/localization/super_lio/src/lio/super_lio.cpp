@@ -86,6 +86,7 @@ void SuperLIO::init(){
   state_history_.clear();
   voxel_grid_fliter_.setLeafSize(g_voxel_fliter_size);
 
+  init_window_ = {};
   state_fn_ = &SuperLIO::stateWaitKFInit;
 
   LOG(INFO) << GREEN << " ---> [SuperLIO]: initialized." << RESET;
@@ -118,22 +119,31 @@ void SuperLIO::process(){
 
 
 bool SuperLIO::kf_init(){
-  static int imu_cout = 0;
-  static V3 mean_gyro = V3::Zero();
-  static V3 mean_acce = V3::Zero();
-
-  for(auto& imu: measures_.imu){
-    imu_cout ++;
-    mean_gyro += (imu.gyr - mean_gyro) / imu_cout;
-    mean_acce += (imu.acc - mean_acce) / imu_cout;
+  if (measures_.imu.empty()) return false;
+  for (const auto& imu : measures_.imu) {
+    if (!init_window_.add(imu.secs, imu.acc.cast<double>(), imu.gyr.cast<double>(), g_check_static_init)) {
+      LOG_EVERY_N(WARNING, 10) << "[mapping] IMU motion, gap or invalid sample; hold still";
+    }
   }
-
-  // [调优批注 2026-12-06] 原阈值 50 帧在 M20 的 200 Hz IMU 下仅静止采样 0.25 s，易受四足站立伺服微抖
-  // 影响导致初始重力对齐偏差 ~1°（跨楼层放大为 10+ cm 横向错位）；提升至 400 帧（200 Hz 下约 2.0 s），
-  // 契合操作规范“原地静止 5 秒”，显著稳定初始水平与陀螺零偏估计。
-  if(imu_cout < 400){
+  if (init_window_.count < 400) return false;
+  if (g_check_static_init && (init_window_.last - init_window_.first < 1.8 ||
+                              !init_window_.stationary(g_gravity_norm))) {
+    LOG(WARNING) << "[mapping] Rejecting gravity seed. Hold still. duration="
+                 << init_window_.last - init_window_.first << " |a|=" << init_window_.acc.norm()
+                 << " |w|=" << init_window_.gyro.norm()
+                 << " rms(a)=" << std::sqrt(init_window_.acc_m2 / init_window_.count)
+                 << " rms(w)=" << std::sqrt(init_window_.gyro_m2 / init_window_.count);
+    init_window_ = {};
     return false;
   }
+  const V3 mean_gyro = init_window_.gyro.cast<scalar>();
+  const V3 mean_acce = init_window_.acc.cast<scalar>();
+  if (mean_acce.norm() < 1e-6) {
+    init_window_ = {};
+    return false;
+  }
+  LOG(INFO) << "[mapping] Gravity seed n=" << init_window_.count
+            << " acc=" << mean_acce.transpose() << " gyro=" << mean_gyro.transpose();
 
   V3 gravity = - mean_acce * g_gravity_norm / mean_acce.norm();
   V3 ref_gravity(0, 0, - g_gravity_norm);
@@ -168,6 +178,27 @@ bool SuperLIO::kf_init(){
 
 
 bool SuperLIO::map_init(){
+  // These first four scans are inserted at a fixed transform, so they must
+  // also be stationary. Never seed a new run with points from a rejected one.
+  if (g_check_static_init) {
+    StaticImuWindow scan;
+    bool valid = !measures_.imu.empty();
+    for (const auto& imu : measures_.imu)
+      valid &= scan.add(imu.secs, imu.acc.cast<double>(), imu.gyr.cast<double>(), true);
+    if (!valid || scan.first <= init_window_.last || scan.first - init_window_.last > 0.05 ||
+        !scan.stationary(g_gravity_norm) || (scan.acc - init_window_.acc).norm() > 0.25) {
+      LOG(WARNING) << "[mapping] Motion or IMU gap during map seed; restarting. Hold still";
+      frame_num_ = 0;
+      ivox_.reset(new OctVoxMapType(OctVoxMapType::Options{g_ivox_resolution, g_ivox_capacity}));
+      init_window_ = {};
+      state_fn_ = &SuperLIO::stateWaitKFInit;
+      return false;
+    }
+    init_window_.last = scan.last;
+    // Seed the first midpoint integration with a real sample.
+    kf_->SetLastObsTime(measures_.lidar.end_time);
+    kf_->Predict(measures_.imu.back());
+  }
   frame_num_++;
 
   std::size_t ptsize = measures_.lidar.pc->size();

@@ -90,7 +90,7 @@ Options:
   --cmd-vel <topic>           覆盖控制器输出话题 (默认 /cmd_vel)
   --dryrun                    强制桥接空跑模式 (仅发 /cmd_vel_dryrun，不发 /NAV_CMD)
   --live-chassis              关闭空跑，允许桥接向 /NAV_CMD 下发速度 (需先通过 S1b 验收)
-  --gait <flat|stair>         桥接目标与默认步态 (stair=0x3003 / flat=0x3002，默认 stair)
+  --gait <flat|stair>         桥接目标与默认步态 (stair=0x3003 / flat=0x3002，默认 flat，已标定楼梯区自动切 stair)
   --auto-gait <true|false>    实车 RL 静止时是否自动发 /GAIT 切至目标步态 (默认 true)
   --no-editor                 关闭机载 Web 地图选点编辑器
   --editor-port <port>        Web 地图选点编辑器监听端口 (默认 8088)

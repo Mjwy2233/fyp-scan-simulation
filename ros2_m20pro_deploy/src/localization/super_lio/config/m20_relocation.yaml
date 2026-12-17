@@ -27,6 +27,7 @@
 
     # 8 = ROBOSENSE（按字段名解析，兼容 XYZIRT 与纯 XYZI）
     lio.sensor.lidar_type: 8
+    lio.sensor.m20_self_filter: true
     lio.sensor.blind: 0.25
     # [调优批注 2026-12-13] 收紧至 30.0 m（与 m20_cloud_filter.yaml 一致），避免室外远景杂点拉高 RK3588 Observe 耗时
     lio.sensor.maxrange: 30.0

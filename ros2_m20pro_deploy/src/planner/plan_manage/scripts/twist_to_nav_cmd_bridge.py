@@ -6,12 +6,12 @@ Chassis velocity protocol bridge for DeepRobotics Lynx M20 Pro:
   and publishes `drdds/msg/NavCmd` (`/NAV_CMD`) at a fixed 10-20 Hz rate.
 
 核心特性 / Key Features:
-  - 定时 10-20 Hz 发布（默认 20 Hz），输入超时（默认 0.40 s < 官方 500 ms）自动归零。
+  - 默认 10 Hz 发布，输入超时（默认 0.40 s < 官方 500 ms）自动归零。
   - 官方步态自动切换与死区适配（《运动控制(ROS2)》V1.1.7+）:
       敏捷-平地 0x3002: |vx|>=0.15, |vy|>=0.25, |vyaw|>=0.35
       敏捷-楼梯 0x3003: |vx|>=0.15, |vy|>=0.30, |vyaw|>=0.40
     支持订阅 /MOTION_INFO 自动识别当前步态；当 `auto_set_gait=true` 且处于非 dryrun、
-    RL(17) 静止状态时，自动向 `/GAIT` (`drdds/msg/Gait`) 下发目标步态（默认敏捷-楼梯 0x3003），
+    RL(17) 静止状态时，自动向 `/GAIT` (`drdds/msg/Gait`) 下发目标步态（默认平地 0x3002，已标定楼梯区 0x3003），
     并在 `/MOTION_INFO` 反馈确认切入目标步态前保持零速输出。
   - 分轴死区起振阈值 (`stop_epsilon_x/y/yaw`) + 限幅 + 变化率限制 + NaN/Inf 防护。
   - 软/硬急停与编辑器急停监听：订阅 /MOTION_INFO、/MOTION_STATE、/HES_STATUS 及
@@ -27,6 +27,7 @@ import time
 
 import rclpy
 from geometry_msgs.msg import Twist
+from sensor_msgs.msg import PointCloud2
 from nav_msgs.msg import Odometry, Path
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
@@ -36,6 +37,7 @@ SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+from m20_collision_guard import CollisionGuard, cloud_xyz  # noqa: E402
 from stairwell_planner import find_active_stairwell_zone, normalize_stairwell_zone  # noqa: E402
 
 try:
@@ -361,10 +363,10 @@ def _extract_motion_info_velocities(msg):
     if data is None:
         return None
     try:
-        vx = float(getattr(data, "vel_x", 0.0))
-        vy = float(getattr(data, "vel_y", 0.0))
-        vyaw = float(getattr(data, "vel_yaw", 0.0))
-    except (TypeError, ValueError):
+        vx = float(data.vel_x)
+        vy = float(data.vel_y)
+        vyaw = float(data.vel_yaw)
+    except (AttributeError, TypeError, ValueError):
         return None
     if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vyaw)):
         return None
@@ -392,9 +394,9 @@ class TwistToNavCmdBridge(Node):
         )
 
         self.dryrun = bool(self.declare_parameter("dryrun", True).value)
-        self.publish_rate_hz = float(self.declare_parameter("publish_rate_hz", 20.0).value)
+        self.publish_rate_hz = float(self.declare_parameter("publish_rate_hz", 10.0).value)
         self.cmd_timeout_sec = float(self.declare_parameter("cmd_timeout_sec", 0.40).value)
-        self.default_gait = str(self.declare_parameter("default_gait", "stair").value)
+        self.default_gait = str(self.declare_parameter("default_gait", "flat").value)
         self.auto_set_gait = bool(self.declare_parameter("auto_set_gait", True).value)
         self.target_gait_str = str(self.declare_parameter("target_gait", self.default_gait).value)
         self.gait_reset_via_basic = bool(self.declare_parameter("gait_reset_via_basic", True).value)
@@ -484,11 +486,27 @@ class TwistToNavCmdBridge(Node):
         self.active_gait = None
         self.measured_vel = (0.0, 0.0, 0.0)
         self.has_motion_info = False
+        self.motion_info_mono = 0.0
+        self.guard = CollisionGuard(
+            timeout=float(self.declare_parameter("cloud_timeout_sec", 0.35).value),
+            memory=float(self.declare_parameter("side_memory_sec", 2.0).value),
+            reaction=float(self.declare_parameter("reaction_sec", 0.25).value),
+            decel=float(self.declare_parameter("brake_decel", 0.65).value),
+        )
+        self.guard_reason = "waiting_cloud"
+        self.guard_pub = self.create_publisher(Bool, "/m20/execution_hold", 1)
+        self.cloud_sub = self.create_subscription(
+            PointCloud2, self.declare_parameter("cloud_topic", "/m20/lidar/points_filtered").value,
+            self._cloud_callback, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
+
         self.soft_estop_active = False
         self.hard_estop_active = False
         self.editor_estop_active = False
         self.estop_wait_new_path = False
         self._path_seq = 0
+        self.path_stamp_ns = 0
+        self.spline_stamp_ns = 0
+        self.awaiting_spline = True
         self.latest_odom_xyz = None
         self.latest_odom_mono = 0.0
         self.latest_odom_stamp_lag = None
@@ -501,7 +519,7 @@ class TwistToNavCmdBridge(Node):
         self.active_limits = (self.max_vx, self.max_vy, self.max_vyaw)
 
         self.cmd_sub = self.create_subscription(
-            Twist, self.cmd_vel_topic, self._cmd_callback, 10
+            Twist, self.cmd_vel_topic, self._cmd_callback, 1
         )
         zone_qos = QoSProfile(
             depth=1,
@@ -511,8 +529,14 @@ class TwistToNavCmdBridge(Node):
         self.editor_estop_sub = self.create_subscription(
             Bool, self.editor_estop_topic, self._editor_estop_callback, zone_qos
         )
+        # Like the FSM, accept only fresh requests. A latched path replayed on
+        # reconnection must not unlock motion after an E-stop.
+        from scan_planner_msgs.msg import Bspline
         self.initial_path_sub = self.create_subscription(
-            Path, "/initial_path", self._initial_path_callback, zone_qos
+            Path, "/initial_path", self._initial_path_callback, 1
+        )
+        self.bspline_sub = self.create_subscription(
+            Bspline, "/planning/bspline", self._bspline_callback, 1
         )
         self.odom_sub = self.create_subscription(
             Odometry, self.odom_topic, self._odom_callback, qos_profile_sensor_data
@@ -526,7 +550,7 @@ class TwistToNavCmdBridge(Node):
         self.nav_cmd_pub = None
         self.gait_cmd_pub = None
         if DRDDS_AVAILABLE:
-            reliable_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
+            reliable_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
             if not self.dryrun:
                 self.nav_cmd_pub = self.create_publisher(NavCmd, self.nav_cmd_topic, reliable_qos)
                 if self.auto_set_gait and Gait is not None:
@@ -575,8 +599,7 @@ class TwistToNavCmdBridge(Node):
             self.current_out = (0.0, 0.0, 0.0)
             self.latest_cmd = (0.0, 0.0, 0.0)
             self.has_cmd = False
-            if self._path_seq > 0:
-                self.estop_wait_new_path = True
+            self.estop_wait_new_path = True
         elif not triggered and self.editor_estop_active:
             self.get_logger().info(
                 "Web editor software E-stop cleared"
@@ -586,8 +609,35 @@ class TwistToNavCmdBridge(Node):
             self.has_cmd = False
         self.editor_estop_active = triggered
 
+    def _cloud_callback(self, msg):
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        age = self.get_clock().now().nanoseconds * 1e-9 - stamp
+        try:
+            self.guard.observe(cloud_xyz(msg), stamp, time.monotonic(), age)
+        except (ValueError, TypeError, BufferError) as exc:
+            self.guard.fault = "invalid_cloud"
+            self.get_logger().warning(f"Invalid guard cloud: {exc}", throttle_duration_sec=2.0)
+
+    def _bspline_callback(self, msg):
+        if not msg.pos_pts or not msg.knots or msg.order <= 0:
+            return
+        self.spline_stamp_ns = msg.start_time.sec * 10**9 + msg.start_time.nanosec
+        if self.awaiting_spline and self.path_stamp_ns and self.spline_stamp_ns >= self.path_stamp_ns:
+            self.has_cmd = False
+            self.awaiting_spline = False
+
     def _initial_path_callback(self, msg):
+        if self.editor_estop_active or self.hard_estop_active or self.soft_estop_active:
+            return
         if msg is not None and len(getattr(msg, "poses", [])) >= 2:
+            stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+            age = (self.get_clock().now().nanoseconds - stamp) * 1e-9
+            if stamp <= self.path_stamp_ns or not -0.1 <= age <= 1.0:
+                return
+            self.path_stamp_ns = stamp
+            self.awaiting_spline = self.spline_stamp_ns < stamp
+            self.current_out = self.latest_cmd = (0.0, 0.0, 0.0)
+            self.has_cmd = False
             self._path_seq += 1
             if self.estop_wait_new_path or self.odom_jump_fault:
                 self.estop_wait_new_path = False
@@ -599,6 +649,13 @@ class TwistToNavCmdBridge(Node):
 
     def _odom_callback(self, msg):
         p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        norm2 = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w
+        if not 0.95 < norm2 < 1.05:
+            self.odom_jump_fault = self.estop_wait_new_path = True
+            self.odom_fault_reason = "invalid_orientation"
+            return
+        yaw = math.atan2(2*(q.w*q.z + q.x*q.y), norm2 - 2*(q.y*q.y + q.z*q.z))
         tw = msg.twist.twist.linear
         now_m = time.monotonic()
         if not (
@@ -666,6 +723,11 @@ class TwistToNavCmdBridge(Node):
                     "Zeroing /NAV_CMD & latching stop until next /initial_path.",
                     throttle_duration_sec=1.0,
                 )
+        if self.guard.update_pose(cur_xyz, yaw) and self._path_seq:
+            self.odom_jump_fault = self.estop_wait_new_path = True
+            self.odom_fault_reason = "pose_jump"
+            self.has_cmd = False
+            self.current_out = (0.0, 0.0, 0.0)
         self.latest_odom_xyz = cur_xyz
         self.latest_odom_mono = now_m
 
@@ -684,12 +746,17 @@ class TwistToNavCmdBridge(Node):
             self.get_logger().warning(f"Failed to parse stairwell zones JSON: {exc}")
 
     def _motion_info_callback(self, msg):
-        self.has_motion_info = True
         state_val, gait_val = _extract_motion_info_state_gait(msg)
         vel = _extract_motion_info_velocities(msg)
-        if vel is not None:
+        self.has_motion_info = vel is not None and state_val is not None and bool(gait_val)
+        if self.has_motion_info:
+            self.motion_info_mono = time.monotonic()
             self.measured_vel = vel
         if state_val is not None:
+            if self.prev_motion_state == STATE_RL_CONTROL and state_val != STATE_RL_CONTROL and self._path_seq:
+                self.estop_wait_new_path = True
+                self.current_out = (0., 0., 0.)
+                self.has_cmd = False
             if self.prev_motion_state != STATE_RL_CONTROL and state_val == STATE_RL_CONTROL:
                 self.gait_sm.reset_for_new_rl_session()
             self.prev_motion_state = state_val
@@ -714,10 +781,7 @@ class TwistToNavCmdBridge(Node):
         if data is None or not hasattr(data, "state"):
             return
         state_val = int(data.state)
-        if self.prev_motion_state != STATE_RL_CONTROL and state_val == STATE_RL_CONTROL:
-            self.gait_sm.reset_for_new_rl_session()
-        self.prev_motion_state = state_val
-        self.motion_state = state_val
+        # /MOTION_STATE is a request, only /MOTION_INFO confirms RL readiness.
         if state_val == STATE_SOFT_ESTOP:
             if not self.soft_estop_active and (self._path_seq > 0 or self._was_nonzero_cmd):
                 self.estop_wait_new_path = True
@@ -729,8 +793,6 @@ class TwistToNavCmdBridge(Node):
                 "Soft E-stop (state=2) observed on /MOTION_STATE! Zeroing /NAV_CMD & latching stop.",
                 throttle_duration_sec=1.0,
             )
-        elif state_val == STATE_RL_CONTROL:
-            self.soft_estop_active = False
 
     def _hes_callback(self, msg):
         triggered = int(msg.data) != 0
@@ -774,7 +836,27 @@ class TwistToNavCmdBridge(Node):
             f"(current={GAIT_NAMES.get(self.active_gait, str(self.active_gait))})"
         )
 
+    def _sensor_fault(self, now_mono):
+        if not self.dryrun and (not self.has_motion_info or now_mono - self.motion_info_mono > 0.40):
+            return "motion_info_timeout"
+        if self.latest_odom_xyz is None or now_mono - self.latest_odom_mono > self.odom_timeout_sec:
+            return "odom_timeout"
+        lag = self.latest_odom_stamp_lag
+        if lag is None or lag < -0.10 or lag + now_mono - self.latest_odom_mono > self.odom_max_stamp_lag_sec:
+            return "odom_stamp"
+        return self.guard.health(now_mono)
+
     def _compute_safe_command(self, now_mono):
+        self.guard_reason = self._sensor_fault(now_mono)
+        if self.guard_reason:
+            if self._was_nonzero_cmd or (self.has_cmd and any(self.latest_cmd)):
+                if not self.estop_wait_new_path:
+                    self.get_logger().error(f"Latched stop on sensor fault: {self.guard_reason}")
+                    self.odom_fault_reason = self.guard_reason
+                self.estop_wait_new_path = True
+            self.current_out = (0.0, 0.0, 0.0)
+            self.last_tick_mono = now_mono
+            return self.current_out
         dt = max(0.0, min(0.5, now_mono - self.last_tick_mono))
         self.last_tick_mono = now_mono
 
@@ -797,7 +879,7 @@ class TwistToNavCmdBridge(Node):
             )
             return self.current_out
 
-        if self.require_rl_state and self.motion_state is not None and self.motion_state != STATE_RL_CONTROL:
+        if not self.dryrun and self.require_rl_state and self.motion_state != STATE_RL_CONTROL:
             self.current_out = (0.0, 0.0, 0.0)
             self.get_logger().warning(
                 f"Robot motion_state={self.motion_state} != RL(17); holding zero velocity",
@@ -873,6 +955,10 @@ class TwistToNavCmdBridge(Node):
             self.active_limits = (eff_max_vx, eff_max_vy, eff_max_vyaw)
 
         # 2. 自动步态切换（敏捷-楼梯 0x3003）：仅在非 dryrun、RL(17) 且静止时下发 /GAIT
+        if self.in_stairwell and not self.auto_set_gait and not self.dryrun and self.active_gait != GAIT_AGILE_STAIR:
+            self.guard_reason = "stair_gait_required"
+            self.current_out = (0.0, 0.0, 0.0)
+            return self.current_out
         if self.auto_set_gait and not self.dryrun:
             # 若在进入楼梯间瞬间尚处于非目标步态，先停稳归零再安全发 /GAIT
             if self.active_gait is not None and self.active_gait != self.gait_sm.target_gait:
@@ -888,7 +974,7 @@ class TwistToNavCmdBridge(Node):
             )
             if gait_to_send is not None:
                 self._publish_gait(gait_to_send)
-            if self.require_gait_confirmed and self.has_motion_info and not gait_ready:
+            if self.require_gait_confirmed and not gait_ready:
                 self.current_out = (0.0, 0.0, 0.0)
                 self.get_logger().info(
                     f"Waiting for gait {GAIT_NAMES.get(self.gait_sm.target_gait, hex(self.gait_sm.target_gait))} "
@@ -898,13 +984,14 @@ class TwistToNavCmdBridge(Node):
                 )
                 return self.current_out
 
-        # 3. 输入超时看门狗：立即归零
-        if not self.has_cmd or (now_mono - self.last_cmd_mono) > self.cmd_timeout_sec:
+        # 3. 等到当前路线的 B 样条到达，杜绝旧轨迹指令在解锁后重新生效。
+        if self.awaiting_spline or not self.has_cmd or (now_mono - self.last_cmd_mono) > self.cmd_timeout_sec:
             self.current_out = (0.0, 0.0, 0.0)
             return self.current_out
 
         # 4. 步态死区适配 + 安全限幅（分轴 stop_epsilon 防止微小横向/偏航误差触发死区抖动）
-        dz_x, dz_y, dz_yaw = select_gait_deadzones(self.active_gait, self.default_gait)
+        gait = GAIT_AGILE_STAIR if self.dryrun and self.in_stairwell else self.active_gait
+        dz_x, dz_y, dz_yaw = select_gait_deadzones(gait, self.default_gait)
         raw_x, raw_y, raw_yaw = self.latest_cmd
         tgt_x = apply_deadzone(raw_x, dz_x, self.stop_epsilon_x, eff_max_vx, self.deadzone_mode)
         tgt_y = apply_deadzone(raw_y, dz_y, self.stop_epsilon_y, eff_max_vy, self.deadzone_mode)
@@ -915,7 +1002,19 @@ class TwistToNavCmdBridge(Node):
         out_y = 0.0 if tgt_y == 0.0 else apply_rate_limit(self.current_out[1], tgt_y, self.max_acc_y, dt)
         out_yaw = 0.0 if tgt_yaw == 0.0 else apply_rate_limit(self.current_out[2], tgt_yaw, self.max_acc_yaw, dt)
 
-        self.current_out = (out_x, out_y, out_yaw)
+        # Evaluate the full target as well as the ramp and actual speed. Resetting
+        # the ramp after a stop must not allow a sequence of short forward pulses.
+        target = (tgt_x, tgt_y, tgt_yaw)
+        limited = (out_x, out_y, out_yaw)
+        stair = self.in_stairwell
+        self.guard_reason = self.guard.check(now_mono, target, self.measured_vel, stair)
+        if not self.guard_reason and limited != target:
+            self.guard_reason = self.guard.check(now_mono, limited, (0.0, 0.0, 0.0), stair)
+        if self.guard_reason:
+            self.current_out = (0.0, 0.0, 0.0)
+            self.get_logger().warning(f"Collision guard: {self.guard_reason}", throttle_duration_sec=1.0)
+            return self.current_out
+        self.current_out = limited
         return self.current_out
 
     def _maybe_publish_status(self, now_mono):
@@ -925,6 +1024,9 @@ class TwistToNavCmdBridge(Node):
         dz_x, dz_y, dz_yaw = select_gait_deadzones(self.active_gait, self.default_gait)
         payload = {
             "dryrun": self.dryrun,
+            "guard_reason": self.guard_reason,
+            "measured_vel": list(self.measured_vel),
+            "cloud_age_sec": round(now_mono - self.guard.frames[-1][0], 3) if self.guard.frames else None,
             "motion_state": self.motion_state,
             "has_motion_info": self.has_motion_info,
             "active_gait": self.active_gait,
@@ -941,6 +1043,7 @@ class TwistToNavCmdBridge(Node):
             "odom_fault_reason": self.odom_fault_reason,
             "odom_stamp_lag_sec": self.latest_odom_stamp_lag,
             "path_seq": self._path_seq,
+            "awaiting_spline": self.awaiting_spline,
             "deadzone": [dz_x, dz_y, dz_yaw],
             "limits": [round(v, 3) for v in self.active_limits],
             "cmd_out": [round(v, 3) for v in self.current_out],
@@ -957,6 +1060,12 @@ class TwistToNavCmdBridge(Node):
     def _on_timer(self):
         now_mono = time.monotonic()
         vx, vy, vyaw = self._compute_safe_command(now_mono)
+        hold = Bool()
+        hold.data = bool(self.guard_reason or self.awaiting_spline or self.estop_wait_new_path or self.editor_estop_active
+                         or self.hard_estop_active or self.soft_estop_active
+                         or (not self.dryrun and (self.motion_state != STATE_RL_CONTROL
+                             or (self.auto_set_gait and self.active_gait != self.gait_sm.target_gait))))
+        self.guard_pub.publish(hold)
         self._maybe_publish_status(now_mono)
 
         nonzero = (abs(vx) > 1e-3) or (abs(vy) > 1e-3) or (abs(vyaw) > 1e-3)

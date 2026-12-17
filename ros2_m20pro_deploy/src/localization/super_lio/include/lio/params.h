@@ -41,6 +41,7 @@ namespace LI2Sup{
   extern std::string g_imu_topic;
   extern std::string g_lidar_topic;
   extern int   g_max_lidar_buffer;
+  extern bool g_check_static_init, g_m20_self_filter;
 
   extern int   g_lidar_type;       // 1: mid360, 2: hesai16, 3: velo16, 4: velo32, 5: vel_nclt, 6: ls16 
   extern float g_blind2;

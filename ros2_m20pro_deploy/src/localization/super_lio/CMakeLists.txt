@@ -159,4 +159,11 @@ install(DIRECTORY rviz/
   DESTINATION share/${PROJECT_NAME}/rviz
 )
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_static_imu test/test_static_imu.cpp)
+  target_include_directories(test_static_imu PRIVATE include)
+  target_link_libraries(test_static_imu Eigen3::Eigen)
+endif()
+
 ament_package()

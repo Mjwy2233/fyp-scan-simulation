@@ -49,6 +49,8 @@ void LoadParamFromRos(rclcpp::Node& node)
 
   node.declare_parameter<int>("lio.ros.max_lidar_buffer", 0);
   node.get_parameter("lio.ros.max_lidar_buffer", g_max_lidar_buffer);
+  g_check_static_init = node.declare_parameter<bool>("lio.kf.check_static_init", false);
+  g_m20_self_filter = node.declare_parameter<bool>("lio.sensor.m20_self_filter", false);
 
   node.declare_parameter<int>("lio.sensor.lidar_type", 0);
   node.get_parameter("lio.sensor.lidar_type", g_lidar_type);
@@ -585,6 +587,9 @@ void ROSWrapper::stdMsgHandler(const sensor_msgs::msg::PointCloud2::SharedPtr ms
       const double y = readCloudNumericField(base, *fy);
       const double z = readCloudNumericField(base, *fz);
       if (!validPoint(x, y, z)) continue;
+      // Merged M20 returns are already in base_link. Keep the floor under the robot.
+      if (g_m20_self_filter && std::abs(x) <= 0.46 && std::abs(y) <= 0.30 &&
+          z >= -0.38 && z <= 0.25) continue;
 
       float intensity = 1.0f;
       if (fi) {
@@ -626,13 +631,14 @@ void ROSWrapper::stdMsgHandler(const sensor_msgs::msg::PointCloud2::SharedPtr ms
 
     if (temp_pts.empty()) return;
 
-    static bool logged_cloud_mode = false;
+    static int logged_cloud_mode = -1;
     const bool use_per_point_ts =
         has_valid_per_point_ts && std::isfinite(min_ts) && std::isfinite(max_ts) &&
-        (max_ts - min_ts) >= 0.0 && (max_ts - min_ts) < 0.5;
+        (max_ts - min_ts) > 1e-6 && (max_ts - min_ts) < 0.5 &&
+        (!g_m20_self_filter || std::abs(max_ts - header_sec) < 0.5);
 
-    if (!logged_cloud_mode) {
-      logged_cloud_mode = true;
+    if (logged_cloud_mode != int(use_per_point_ts)) {
+      logged_cloud_mode = int(use_per_point_ts);
       if (use_per_point_ts) {
         LOG(INFO) << GREEN << " ---> [ROBOSENSE] Per-point timestamp detected (span="
                   << (max_ts - min_ts) << " s); deskewing enabled." << RESET;

@@ -63,6 +63,7 @@ void GridMap::initMap(rclcpp::Node *node)
 
   load_parameter(node_, "grid_map.sensor_type", mp_.sensor_type_, string("lidar"));
   load_parameter(node_, "grid_map.cloud_is_world", mp_.cloud_is_world_, true);
+  load_parameter(node_, "grid_map.merged_lidar", mp_.merged_lidar_, false);
   load_parameter(node_, "grid_map.need_extrinsic", mp_.need_extrinsic_, true);
 
   mp_.lidar_extrinsic_ <<
@@ -151,8 +152,10 @@ void GridMap::initMap(rclcpp::Node *node)
     lidar_pose_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
         "sensor_pose", rclcpp::SensorDataQoS(),
         std::bind(&GridMap::sensorPoseCallback, this, std::placeholders::_1));
+    rclcpp::SensorDataQoS cloud_qos;
+    if (mp_.merged_lidar_) cloud_qos.keep_last(1).reliable();
     cloud_sub_ = node_->create_subscription<sensor_msgs::msg::PointCloud2>(
-        "cloud", rclcpp::SensorDataQoS(),
+        "cloud", cloud_qos,
         std::bind(&GridMap::cloudCallback, this, std::placeholders::_1));
   }
 
@@ -547,7 +550,12 @@ void GridMap::raycastProcess()
 
   updateSlidingMap(md_.ray_pos_);
 
-  md_.raycast_num_ += 1;
+  // -1 is the unused marker. Recycle before char wrap (including unsigned-char ARM).
+  if (++md_.raycast_num_ >= 127) {
+    std::fill(md_.flag_rayend_.begin(), md_.flag_rayend_.end(), -1);
+    std::fill(md_.flag_traverse_.begin(), md_.flag_traverse_.end(), -1);
+    md_.raycast_num_ = 1;
+  }
 
   int vox_idx;
   double length;
@@ -675,8 +683,11 @@ void GridMap::raycastProcess()
     int idx_ctns = toAddress(idx);
     md_.cache_voxel_.pop();
 
-    double log_odds_update =
-        md_.count_hit_[idx_ctns] >= md_.count_hit_and_miss_[idx_ctns] - md_.count_hit_[idx_ctns] ? mp_.prob_hit_log_ : mp_.prob_miss_log_;
+    // The merged cloud lacks per-return origins. A synthetic ray from the
+    // body center must not erase a real endpoint from the other scanner.
+    const int hits = md_.count_hit_[idx_ctns];
+    const bool occupied = mp_.merged_lidar_ ? hits > 0 : hits * 2 >= md_.count_hit_and_miss_[idx_ctns];
+    const double log_odds_update = occupied ? mp_.prob_hit_log_ : mp_.prob_miss_log_;
 
     md_.count_hit_[idx_ctns] = md_.count_hit_and_miss_[idx_ctns] = 0;
 
@@ -935,6 +946,9 @@ void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr 
 
   md_.use_cloud_update_ = true;
   md_.occ_need_update_ = true;
+  // Integrate against the same pose as the projection. Waiting for the next
+  // timer tick adds up to 50 ms and can mix in a different ray origin.
+  if (mp_.merged_lidar_) updateOccupancyCallback();
 }
 
 void GridMap::publishMap()
@@ -977,7 +991,7 @@ void GridMap::publishMap()
   map_pub_->publish(cloud_msg);
 }
 
-void GridMap::publishMapInflate(bool all_info)
+void GridMap::publishMapInflate(bool /*all_info*/)
 {
 
   if (map_inf_pub_->get_subscription_count() == 0)

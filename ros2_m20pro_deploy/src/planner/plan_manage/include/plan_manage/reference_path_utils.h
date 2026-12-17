@@ -1,6 +1,7 @@
 #ifndef PLAN_MANAGE_REFERENCE_PATH_UTILS_H
 #define PLAN_MANAGE_REFERENCE_PATH_UTILS_H
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -10,6 +11,27 @@
 
 namespace scan_planner
 {
+
+// A wheel-legged platform cannot realize a 3-D detour over a blockade.
+// Compare with the requested body-height polyline, including intermediate
+// positions on long segments, so waypoint sampling density is immaterial.
+inline bool withinReferenceCorridor(const Eigen::Vector3d& sample,
+                                    const std::vector<Eigen::Vector3d>& path,
+                                    double max_xy, double max_z)
+{
+  if (!sample.allFinite()) return false;
+  for (size_t i = 1; i < path.size(); ++i)
+  {
+    const Eigen::Vector3d d = path[i] - path[i - 1];
+    const Eigen::Vector3d offset = sample - path[i - 1];
+    const double t = std::clamp(offset.head<2>().dot(d.head<2>()) /
+                                std::max(1e-10, d.head<2>().squaredNorm()), 0.0, 1.0);
+    const Eigen::Vector3d err = offset - t * d;
+    if (err.head<2>().squaredNorm() <= max_xy * max_xy && std::abs(err.z()) <= max_z)
+      return true;
+  }
+  return false;
+}
 
 inline bool prepareReferenceWaypoints(
     const nav_msgs::msg::Path &path,
@@ -31,7 +53,7 @@ inline bool prepareReferenceWaypoints(
   }
 
   waypoints.reserve(path.poses.size());
-  Eigen::Vector3d final_waypoint;
+  Eigen::Vector3d final_waypoint = Eigen::Vector3d::Zero();
   Eigen::Vector3d last_waypoint;
   bool first = true;
 

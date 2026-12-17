@@ -24,6 +24,7 @@ namespace LI2Sup{
   string g_imu_topic;
   string g_lidar_topic;
   int    g_max_lidar_buffer = 0;
+  bool g_check_static_init = false, g_m20_self_filter = false;
 
   int    g_lidar_type;
   float  g_blind2;

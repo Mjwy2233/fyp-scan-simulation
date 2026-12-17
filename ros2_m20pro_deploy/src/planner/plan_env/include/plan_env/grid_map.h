@@ -4,7 +4,11 @@
 #include <Eigen/Eigen>
 #include <Eigen/StdVector>
 #include <algorithm>
+#if __has_include(<cv_bridge/cv_bridge.hpp>)
+#include <cv_bridge/cv_bridge.hpp>
+#else
 #include <cv_bridge/cv_bridge.h>
+#endif
 #include <cmath>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <iostream>
@@ -88,6 +92,7 @@ struct MappingParameters {
   /* mapping sensor input */
   string sensor_type_;
   bool cloud_is_world_;
+  bool merged_lidar_ = false;
   bool need_extrinsic_;
   Eigen::Matrix4d lidar_extrinsic_;
   Eigen::Matrix4d depth_extrinsic_;
@@ -132,7 +137,7 @@ struct MappingData {
 
   vector<short> count_hit_, count_hit_and_miss_;
   vector<char> flag_traverse_, flag_rayend_;
-  char raycast_num_;
+  int raycast_num_;
   queue<Eigen::Vector3i> cache_voxel_;
 
   // range of updating grid

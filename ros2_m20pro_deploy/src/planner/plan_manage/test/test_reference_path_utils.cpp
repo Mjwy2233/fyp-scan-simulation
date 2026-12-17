@@ -17,6 +17,16 @@ geometry_msgs::msg::PoseStamped pose(double x, double y, double z)
   return result;
 }
 
+TEST(ReferencePathUtils, DetourEnvelopeUsesInterpolatedReferenceHeight)
+{
+  const std::vector<Eigen::Vector3d> route = {{0, 0, 0}, {3, 0, 1.5}, {3, 2, 1.5}};
+  using scan_planner::withinReferenceCorridor;
+  EXPECT_TRUE(withinReferenceCorridor({1.5, .5, .75}, route, .85, .35));
+  EXPECT_FALSE(withinReferenceCorridor({1.5, .9, .75}, route, .85, .35));
+  EXPECT_FALSE(withinReferenceCorridor({1.5, 0, 1.15}, route, .85, .35));
+  EXPECT_TRUE(withinReferenceCorridor({3, 1, 1.5}, route, .85, .35));
+}
+
 TEST(ReferencePathUtils, RejectsEmptyAndSinglePointPaths)
 {
   std::vector<Eigen::Vector3d> waypoints;

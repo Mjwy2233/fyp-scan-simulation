@@ -1,9 +1,11 @@
 # FYP 四足机器人（山猫 M20 Pro）室内及跨楼层统一导航改造说明 (`README_FYP.md`)
 
+> **2026-12-18 更新**　请先读 [M20 现场复测说明](M20_FIELD_UPDATE.md)。此次修改涉及 Super-LIO、GridMap 和跟踪控制，需要全量编译。默认平地步态，已标定楼梯区切换步态。旧图存在被拦截的路线，先做空跑验证。
+
 > **分支与隔离说明**：
 > - **`main` 分支**：100% 保持上游原版 [xiaoqi371317/SCAN-Planner-Ros2](https://github.com/xiaoqi371317/SCAN-Planner-Ros2)（提交 `103bce4`），一字未改。
-> - **`fyp-m20pro-deploy` 分支（当前分支）**：基于导师审阅意见重构的 **山猫 M20 Pro + Super-LIO + 全程 Mode 3（连续 3D 参考路径）+ `drdds` `/NAV_CMD` 桥接** 真机部署工程。
-> - **核心算法零改动**：`src/planner/plan_env/`、`path_searching/`、`bspline_opt/`、`traj_utils/`、`plan_manage/src/` 原版 7 个 C++ 文件以及 `config/planner.yaml` 改动均为 **0 行**。
+> - **`ros2-m20pro-deploy` 分支（当前分支）**：基于导师审阅意见重构的 **山猫 M20 Pro + Super-LIO + 全程 Mode 3（连续 3D 参考路径）+ `drdds` `/NAV_CMD` 桥接** 真机部署工程。
+> - 当前部署分支的算法修改与验证范围见上方更新说明。
 
 ---
 

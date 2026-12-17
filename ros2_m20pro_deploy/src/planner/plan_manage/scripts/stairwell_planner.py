@@ -492,25 +492,15 @@ def compute_2d_distance_field(obstacle_mask, resolution, max_dist_m=1.1):
     d2 = np.full((h, w), max_r2, dtype=np.float32)
     d2[obstacle_mask] = 0.0
 
-    obs = obstacle_mask
-    for dy in range(-r_cells, r_cells + 1):
-        for dx in range(-r_cells, r_cells + 1):
-            dist2 = float(dx * dx + dy * dy)
-            if dist2 == 0.0 or dist2 >= max_r2:
-                continue
-            y0_src = max(0, -dy)
-            y1_src = min(h, h - dy)
-            x0_src = max(0, -dx)
-            x1_src = min(w, w - dx)
-            y0_dst = max(0, dy)
-            y1_dst = min(h, h + dy)
-            x0_dst = max(0, dx)
-            x1_dst = min(w, w + dx)
-            sub_obs = obs[y0_src:y1_src, x0_src:x1_src]
-            if np.any(sub_obs):
-                view = d2[y0_dst:y1_dst, x0_dst:x1_dst]
-                view[sub_obs] = np.minimum(view[sub_obs], dist2)
-
+    # Squared Euclidean distance is separable. Each pass reads the unmodified
+    # previous axis, so offsets cannot accumulate within the same pass.
+    for axis in (0, 1):
+        prev = np.swapaxes(d2, 0, axis).copy()
+        out = np.swapaxes(d2, 0, axis)
+        for delta in range(1, min(r_cells + 1, len(prev))):
+            cost = delta * delta
+            np.minimum(out[delta:], prev[:-delta] + cost, out=out[delta:])
+            np.minimum(out[:-delta], prev[delta:] + cost, out=out[:-delta])
     return np.sqrt(d2) * float(resolution)
 
 

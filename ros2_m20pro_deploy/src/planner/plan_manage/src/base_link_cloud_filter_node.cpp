@@ -78,6 +78,7 @@ public:
     rclcpp::QoS sub_qos = input_qos_best_effort_
                               ? rclcpp::SensorDataQoS()
                               : rclcpp::QoS(static_cast<std::size_t>(pub_queue_depth_)).reliable();
+    sub_qos.keep_last(1);
     sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
         input_topic_, sub_qos,
         std::bind(&BaseLinkCloudFilterNode::cloudCallback, this, std::placeholders::_1));

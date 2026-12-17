@@ -101,6 +101,7 @@ install(PROGRAMS
   scripts/sim_dual_lidar_splitter.py
   scripts/odom_to_tf.py
   scripts/twist_to_nav_cmd_bridge.py
+  scripts/m20_collision_guard.py
   scripts/m20_sensor_check.py
   scripts/m20_field_diag.py
   scripts/m20_imu_relay.py

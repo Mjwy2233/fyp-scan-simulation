@@ -10,6 +10,11 @@ Covers:
 
 import importlib.util
 import math
+import json
+import threading
+from urllib import request, error
+
+import numpy as np
 import os
 import types
 
@@ -291,7 +296,7 @@ def test_gos_onboard_dds_and_mapping_configs():
     assert s1_real["enable_imu_relay"] is True
     assert s1_real["bridge_rmw"] == "rmw_fastrtps_cpp"
     assert s1_real["topics"]["imu"] == "/m20/imu"
-    assert s1_real["default_gait"] == "stair"
+    assert s1_real["default_gait"] == "flat"
     assert s1_real["auto_set_gait"] is True
     assert s1_real["enable_map_editor"] is True
     assert s1_real["body_height"] == pytest.approx(0.50)
@@ -299,14 +304,14 @@ def test_gos_onboard_dds_and_mapping_configs():
     assert s1_real["safety_limits"]["max_vy"] == pytest.approx(0.35)
     assert s1_real["safety_limits"]["max_vyaw"] == pytest.approx(0.55)
     assert s1_real["safety_limits"]["heading_error_threshold"] == pytest.approx(0.35)
-    assert s1_real["safety_limits"]["allow_reverse"] is True
+    assert s1_real["safety_limits"]["allow_reverse"] is False
     assert s1_real["safety_limits"]["max_vx_reverse"] == pytest.approx(0.50)
 
     bridge_cfg = yaml.safe_load(
         open(os.path.join(CONFIG_DIR, "nav_cmd_bridge.yaml"), "r", encoding="utf-8")
     )["twist_to_nav_cmd_bridge"]["ros__parameters"]
-    assert bridge_cfg["default_gait"] == "stair"
-    assert bridge_cfg["target_gait"] == "stair"
+    assert bridge_cfg["default_gait"] == "flat"
+    assert bridge_cfg["target_gait"] == "flat"
     assert bridge_cfg["auto_set_gait"] is True
     assert bridge_cfg["max_vx"] == pytest.approx(0.55)
     assert bridge_cfg["max_vy"] == pytest.approx(0.35)
@@ -325,7 +330,14 @@ def test_gos_onboard_dds_and_mapping_configs():
     assert planner_m20_cfg["fsm.thresh_replan"] <= 0.50
     assert planner_m20_cfg["grid_map.sliding_map_size_x"] <= 6.5
     assert planner_m20_cfg["grid_map.p_hit"] >= 0.85
-    assert planner_m20_cfg["grid_map.p_miss"] <= 0.25
+
+    def logit(key):
+        prob = planner_m20_cfg["grid_map.p_" + key]
+        return math.log(prob / (1 - prob))
+    hit = logit("min") + logit("hit")
+    assert hit + logit("miss") > logit("occ") > hit + 2 * logit("miss")
+    assert logit("max") + 2 * logit("miss") > logit("occ") > logit("max") + 3 * logit("miss")
+    assert bridge_cfg["publish_rate_hz"] == 10.0
     assert planner_m20_cfg["grid_map.p_max"] <= 0.94
 
     cloud_filter_cfg = yaml.safe_load(
@@ -1028,3 +1040,160 @@ def test_occ_inflate_slice_keeps_both_sides_of_robot():
     # Default cap (1200) retains all ~540 corridor cells without dropping any
     out_full = MAP_EDITOR._extract_occ_xy_slice(xs, ys, zs, rx=1.2, ry=-1.3, rz=0.50)
     assert len(out_full) // 2 == len(xs)
+
+GUARD = _load_module("m20_collision_guard", "m20_collision_guard.py")
+ZERO = (0., 0., 0.)
+FORWARD = (0.55, 0., 0.)
+
+
+def test_guard_packed_cloud():
+    msg = types.SimpleNamespace(
+        header=types.SimpleNamespace(frame_id="base_link"), width=2, height=1,
+        point_step=16, is_bigendian=False,
+        fields=[types.SimpleNamespace(name=n, offset=i*4, datatype=7) for i, n in enumerate("xyz")],
+        data=np.arange(8, dtype="<f4").tobytes())
+    assert GUARD.cloud_xyz(msg).tolist() == [[0, 1, 2], [4, 5, 6]]
+    msg.header.frame_id = "world"
+    with pytest.raises(ValueError):
+        GUARD.cloud_xyz(msg)
+    assert BRIDGE._extract_motion_info_velocities(types.SimpleNamespace(data=object())) is None
+
+
+@pytest.mark.parametrize("point, cmd, feedback, expected", [
+    ((0.80, 0., 0.), FORWARD, ZERO, "obstacle"),
+    ((0.80, 0., 0.), (0.1, 0., 0.), FORWARD, "obstacle"),
+    ((-0.80, 0., 0.), FORWARD, ZERO, ""),
+    ((-0.80, 0., 0.), (-0.55, 0., 0.), ZERO, "obstacle"),
+    ((0.36, 0.36, 0.), (0., 0., 0.55), ZERO, "obstacle"),
+    ((0.36, 0.36, 0.), FORWARD, ZERO, ""),
+    ((0.20, 0., -0.5), FORWARD, ZERO, ""),
+])
+def test_guard_sweep(point, cmd, feedback, expected):
+    guard = GUARD.CollisionGuard()
+    guard.update_pose(ZERO, 0.)
+    guard.observe(np.array([point]), 1., 1., 0.)
+    assert guard.check(1., cmd, feedback) == expected
+
+
+def test_guard_blind_side_memory_and_timeout():
+    g = GUARD.CollisionGuard()
+    g.update_pose(ZERO, 0.)
+    g.observe(np.array([[0.68, 0.31, 0.]]), 1., 1., 0.)
+    g.update_pose((0.25, 0., 0.), 0.)
+    g.update_pose((0.50, 0., 0.), 0.)
+    far = np.array([[3., 0., 0.]])
+    g.observe(far, 2., 2., 0.)
+    assert g.check(2., FORWARD, ZERO) == "obstacle"
+    assert g.check(2.4, FORWARD, ZERO) == "cloud_timeout"
+    g.observe(far, 3.2, 3.2, 0.)
+    assert not g.check(3.2, FORWARD, ZERO)
+    g.observe(far, 3., 3.3, 0.)
+    assert g.health(3.3) == "cloud_not_advancing"
+    g.observe(far, 3.4, 4., 0.60)
+    assert g.health(4.) == "cloud_stamp"
+    assert g.update_pose((0.50, 0., 0.), math.pi/2)
+    assert g.health(4.) == "pose_jump" and not g.frames
+
+
+def test_exact_distance_field_and_grid_cache():
+    mask = np.random.default_rng(9).random((19, 31)) < 0.05
+    y, x = np.indices(mask.shape)
+    expected = np.minimum.reduce([np.hypot(y-i, x-j) for i, j in np.argwhere(mask)])
+    actual = STAIR_PLANNER.compute_2d_distance_field(mask, 0.11, max_dist_m=0.63)
+    np.testing.assert_allclose(actual, np.minimum(0.11 * expected, 0.63), atol=1e-6)
+    cache = MAP_EDITOR.PlanningCache(np.column_stack((x.ravel(), y.ravel(), x.ravel()*0)))
+    grid = cache.grid(0., 0.1, 0.35, None)
+    assert grid is cache.grid(0., 0.1, 0.35, None)
+    assert grid is not cache.grid(0., 0.1, 0.40, None)
+
+
+def test_astar_checks_actual_endpoints_and_preserves_short_turns():
+    mask = np.zeros((5, 5), dtype=bool)
+    mask[0, 1] = True
+    grid = dict(x_min=0., y_min=0., resolution=1., width=5, height=5,
+                inflated=mask, near_wall=mask)
+    assert not MAP_EDITOR._line_of_sight_free(grid, (0.9, 0.1), (1.8, 2.1))
+    assert not MAP_EDITOR._line_of_sight_free(grid, (0.5, 0.5), (1.5, 1.5))
+    path, err = MAP_EDITOR.plan_2d_astar_path(grid, (0.9, 0.1), (1.8, 2.1))
+    assert not err and all(MAP_EDITOR._line_of_sight_free(grid, a, b) for a, b in zip(path, path[1:]))
+    assert MAP_EDITOR.plan_2d_astar_path(grid, (0.5, 0.5), (1.5, 0.5))[1]
+    turn = [ZERO, (0.20, 0., 0.), (0.20, 0.8, 0.)]
+    assert MAP_EDITOR._deduplicate_3d_waypoints(turn) == turn
+    assert MAP_EDITOR._smooth_flat_waypoints_z(turn + [(0.20, 1., 0.4)])[-1][-1] == 0.4
+
+
+def test_http_no_bypass_for_imported_path(tmp_path):
+    sent = []
+    status = dict(guard_reason="", motion_state=17, dryrun=False)
+    fake = types.SimpleNamespace(
+        publish_path=lambda wps, **kw: sent.append(wps) or 1,
+        publish_stairwell_zones=lambda zones, **kw: 1,
+        get_live_state=lambda: dict(robot_pose=dict(x=0., y=0., z=0.5), odom_alive=True,
+                                    bridge_alive=True, planner_subscribers=1, bridge_status=status))
+    app = MAP_EDITOR.EditorAppState(maps_dir=str(tmp_path), routes_dir=str(tmp_path))
+    app.ros_bridge = fake
+    x, y = np.mgrid[-1:3:0.1, -1:1:0.1]
+    app.points = np.column_stack((x.ravel(), y.ravel(), x.ravel()*0))
+    app.planning_cache = MAP_EDITOR.PlanningCache(app.points)
+    srv = MAP_EDITOR.create_http_server(app, host="127.0.0.1", port=0)
+    def submit():
+        url = f"http://127.0.0.1:{srv.server_port}/api/publish_path"
+        data = json.dumps(dict(waypoints=[ZERO, [2., 0., 0.]], force=True)).encode()
+        try:
+            with request.urlopen(request.Request(url, data, {"Content-Type": "application/json"}), timeout=3) as r:
+                return json.load(r)
+        except error.HTTPError as exc:
+            assert exc.code == 400
+            return json.load(exc)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert submit()["ok"]
+        status["guard_reason"] = "cloud_timeout"
+        assert not submit()["ok"]
+        status["guard_reason"] = ""
+        app.points = np.vstack([app.points, [1., 0., 0.50]])
+        app.planning_cache = MAP_EDITOR.PlanningCache(app.points)
+        assert not submit()["ok"]
+        assert len(sent) == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join()
+
+
+def test_level_corridor_grade_and_missing_support():
+    checker = _load_module("check_level_corridor", "check_level_corridor.py")
+    x, y = np.mgrid[0:10:0.05, -0.4:0.4:0.1]
+    points = np.column_stack([x.ravel(), y.ravel(), (-0.5 - 0.02*x).ravel()])
+    report = checker.measure_grade(points, [0, 0], [10, 0], -0.5)
+    assert report["fitted_dz_m"] == pytest.approx(-0.2, abs=0.002)
+    with pytest.raises(ValueError):
+        checker.measure_grade(points[:100], [0, 0], [10, 0], -0.5)
+
+
+def test_bridge_requires_fresh_path_spline_and_command_after_stop():
+    bridge = object.__new__(BRIDGE.TwistToNavCmdBridge)
+    bridge.editor_estop_active = bridge.soft_estop_active = bridge.hard_estop_active = False
+    bridge.path_stamp_ns = bridge.spline_stamp_ns = bridge._path_seq = 0
+    bridge.awaiting_spline = bridge.estop_wait_new_path = bridge.has_cmd = True
+    bridge.get_clock = lambda: types.SimpleNamespace(now=lambda: types.SimpleNamespace(nanoseconds=12*10**9))
+    bridge.get_logger = lambda: types.SimpleNamespace(info=lambda text: None)
+    def stamp(seconds):
+        return types.SimpleNamespace(sec=seconds, nanosec=0)
+    path = types.SimpleNamespace(header=types.SimpleNamespace(stamp=stamp(8)), poses=[1, 2])
+    bridge._initial_path_callback(path)
+    assert bridge.estop_wait_new_path
+    path.header.stamp = stamp(12)
+    bridge._initial_path_callback(path)
+    assert not bridge.estop_wait_new_path and bridge.awaiting_spline and not bridge.has_cmd
+    spline = types.SimpleNamespace(start_time=stamp(11), pos_pts=[1], knots=[1], order=3)
+    bridge._bspline_callback(spline)
+    assert bridge.awaiting_spline
+    bridge.has_cmd = True
+    spline.start_time = stamp(12)
+    bridge._bspline_callback(spline)
+    assert not bridge.awaiting_spline and not bridge.has_cmd
+    bridge.estop_wait_new_path = True
+    bridge._initial_path_callback(path)
+    assert bridge.estop_wait_new_path

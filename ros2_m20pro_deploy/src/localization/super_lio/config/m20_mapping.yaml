@@ -32,6 +32,7 @@
     # 8 = ROBOSENSE（按字段名解析，同时兼容 RoboSense XYZIRT 与纯 XYZI，
     #     并安全处理前后拼接点云的非单调时间戳；如实测确认与 Hesai 完全一致也可试 2）
     lio.sensor.lidar_type: 8
+    lio.sensor.m20_self_filter: true
     lio.sensor.blind: 0.25
     lio.sensor.maxrange: 60.0
     lio.sensor.filter_rate: 2
@@ -68,6 +69,7 @@
     # [批注 2026-12-06] 保持 4 次：ESKF.cpp 在 iter > 2 时写死冻结 KNN 近邻与平面重拟合，
     #   且在增量 < kf_quit_eps (0.001) 时提前退出；200 Hz IMU 先验下 2-3 轮即可收敛，盲目调大无额外重匹配收益。
     lio.kf.kf_max_iterations: 4
+    lio.kf.check_static_init: true  # 200 Hz IMU, rad/s and m/s²; wait for a continuous stationary window
     lio.kf.kf_align_gravity: true
     lio.kf.kf_quit_eps: 0.001
 

@@ -30,7 +30,7 @@ twist_to_nav_cmd_bridge:
     # 当 /lio/odom 进入编辑器框定的 stairwell_zone（外扩 0.25m 预进入缓冲）时，
     # 强制切换/保持敏捷-楼梯步态 0x3003 并启用更稳健的楼梯速度上限。
     zone_adaptive_mode: true
-    flat_zone_gait: "stair"
+    flat_zone_gait: "flat"
     stair_zone_margin_xy: 0.25
     stair_zone_margin_z: 0.35
     stair_max_vx: 0.45
@@ -40,14 +40,20 @@ twist_to_nav_cmd_bridge:
     # 首次上机默认 dryrun=true（仅输出至 /cmd_vel_dryrun，不驱动底盘也不发 /GAIT）；
     # 确认 S1b 静态验收通过后由 launch 参数或 deploy.sh 关闭 dryrun
     dryrun: true
-    publish_rate_hz: 20.0
+    publish_rate_hz: 10.0  # ROS 2 /NAV_CMD (not normalized UDP axis requests)
+    cloud_topic: "/m20/lidar/points_filtered"
+    cloud_timeout_sec: 0.35
+    side_memory_sec: 2.0
+    # Commissioning assumptions, measure braking on the actual surface before raising speeds.
+    brake_decel: 0.65
+    reaction_sec: 0.25
     cmd_timeout_sec: 0.40
 
-    # Mode 3 统一默认步态：敏捷-楼梯 0x3003 (12291)
-    default_gait: "stair"
+    # 平地默认敏捷平地，已标定楼梯区切 0x3003；--gait stair 可显式指定全程楼梯
+    default_gait: "flat"
     # 实车非 dryrun 下进入 RL(17) 且静止时自动通过 /GAIT 切至 target_gait，确认前保持零速
     auto_set_gait: true
-    target_gait: "stair"
+    target_gait: "flat"
     # 按官方《运动控制(ROS2)》建议：从非 0x3003 切入时先重置为基础步态 0x1001 再切 0x3003
     gait_reset_via_basic: true
     gait_retry_interval_sec: 1.0
@@ -64,11 +70,11 @@ twist_to_nav_cmd_bridge:
     # 收到 /MOTION_INFO 后要求 state==17 (RL 控制) 才允许非零输出
     require_rl_state: true
     # 运行期 /lio/odom 发散与队列积压延迟熔断（彻底杜绝数秒滞后闭环甩尾）
-    odom_timeout_sec: 0.60
+    odom_timeout_sec: 0.35
     odom_max_jump_m: 0.45
     odom_max_speed_mps: 2.50
     odom_max_vz_mps: 1.20
-    odom_max_stamp_lag_sec: 0.80
+    odom_max_stamp_lag_sec: 0.40
     odom_max_abs_coord_m: 250.0
 
     # 平地安全速度上限（楼梯间由上方 stair_max_* 自动收紧至 0.45 / 0.35 / 0.55）

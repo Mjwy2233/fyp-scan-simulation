@@ -19,6 +19,7 @@
 #include "common/ds.h"
 #include "common/timer.h"
 #include "params.h"
+#include "static_imu.h"
 #include "ESKF.h"
 #include "OctVoxMap/OctVoxMap.hpp"
 #include "OctVoxMap/VoxelGridFilter.h"
@@ -64,6 +65,7 @@ protected:
   VoxelGridClosest<BASIC::PointType> voxel_grid_fliter_;
   ROSWrapper::Ptr data_wrapper_;
   MeasureGroup measures_;
+  StaticImuWindow init_window_;
   
   bool flg_init_ = false;
   bool flg_first_scan_ = true;

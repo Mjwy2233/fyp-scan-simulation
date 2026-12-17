@@ -232,7 +232,7 @@ def _setup(context):
         )
         default_gait = (
             LaunchConfiguration("default_gait").perform(context)
-            or str(real_cfg.get("default_gait", "stair"))
+            or str(real_cfg.get("default_gait", "flat"))
         )
         auto_gait_arg = LaunchConfiguration("auto_set_gait").perform(context)
         auto_set_gait = (
@@ -334,7 +334,7 @@ def _setup(context):
         max_vy = float(safety.get("max_vy", 0.40))
         max_vyaw = float(safety.get("max_vyaw", 0.65))
         heading_error_threshold = float(safety.get("heading_error_threshold", 0.35))
-        allow_reverse = bool(safety.get("allow_reverse", True))
+        allow_reverse = bool(safety.get("allow_reverse", False))
         controller_overrides = {
             **common,
             "max_vx": max_vx,
@@ -343,6 +343,7 @@ def _setup(context):
             "max_vyaw": max_vyaw,
             "heading_error_threshold": heading_error_threshold,
             "allow_reverse": allow_reverse,
+            "m20_tracking": True,
         }
 
         # GOS 跨版本 DDS IMU 转发：以 FastDDS 接收 AOS /IMU 并转发至本机 /m20/imu
@@ -430,7 +431,7 @@ def _setup(context):
                 )
             )
 
-        # Twist -> /NAV_CMD 底盘协议桥接节点（默认 dryrun=true；live 时自动发 /GAIT 切 0x3003 楼梯步态）
+        # Twist -> /NAV_CMD 底盘协议桥接节点（默认 dryrun=true；live 时按楼梯标定区选择步态）
         if enable_bridge:
             bridge_env = {"RMW_IMPLEMENTATION": bridge_rmw} if bridge_rmw else None
             actions.append(
@@ -445,6 +446,7 @@ def _setup(context):
                         {
                             "use_sim_time": use_sim_time,
                             "cmd_vel_topic": cmd_vel_topic,
+                            "cloud_topic": planner_cloud_topic,
                             "odom_topic": body_pose_topic,
                             "dryrun": bridge_dryrun,
                             "default_gait": default_gait,
@@ -622,7 +624,7 @@ def _setup(context):
         )
 
     # --------------------------------------------------------------------------
-    # 3. 核心 SCAN-Planner 规划与避障节点 (核心算法 0 行改动)
+    # 3. 核心 SCAN-Planner 规划与避障节点
     # --------------------------------------------------------------------------
     actions.append(
         Node(
@@ -824,7 +826,7 @@ def generate_launch_description():
                                   description="桥接节点 RMW 实现 (真机默认 rmw_fastrtps_cpp 对接 AOS; inherit 沿用主栈)"),
             DeclareLaunchArgument("bridge_dryrun", default_value="",
                                   description="桥接空跑开关 (true=仅发 /cmd_vel_dryrun, false=实发 /NAV_CMD)"),
-            DeclareLaunchArgument("default_gait", default_value="stair",
+            DeclareLaunchArgument("default_gait", default_value="",
                                   description="桥接目标与默认步态: stair (0x3003 敏捷楼梯) 或 flat (0x3002 敏捷平地)"),
             DeclareLaunchArgument("auto_set_gait", default_value="",
                                   description="实车非 dryrun 下进入 RL 静止时是否自动发 /GAIT 切至目标步态 (默认 true)"),

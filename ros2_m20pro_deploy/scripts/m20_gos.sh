@@ -95,7 +95,7 @@ print_help() {
   nav-dryrun [--pcd <你的地图.pcd>] [--route <你的路线.yaml>] [--gait stair|flat] [--init-pose x,y,z,r,p,yaw] [--port 8088]
                                       S1b 空跑预演 (仅发 /cmd_vel_dryrun；不传 --route 时由网页交互选点发车)
   nav-live   [--pcd <你的地图.pcd>] [--route <你的路线.yaml>] [--gait stair|flat] [--init-pose x,y,z,r,p,yaw] [--port 8088]
-                                      实车闭环导航 (平地建议 --gait flat，楼梯/跨层用 --gait stair)
+                                      实车闭环导航 (默认 flat，已标定楼梯区切 stair，--gait stair 设置全程楼梯)
 
 运维与观测命令:
   stop                                优雅停止当前建图/重定位/导航/编辑器/录包进程 (保留容器与 IMU 转发)
@@ -594,7 +594,7 @@ cmd_nav() {
   shift
   local pcd=""
   local route=""
-  local gait="stair"
+  local gait="flat"
   local body_height="${DEFAULT_BODY_HEIGHT}"
   local editor_port="8088"
   local no_editor=false

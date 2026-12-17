@@ -22,6 +22,13 @@ class ClosedLoopController : public rclcpp::Node
 public:
   ClosedLoopController() : Node("closed_loop_controller")
   {
+    m20_tracking_ = declare_parameter<bool>("m20_tracking", false);
+    if (m20_tracking_) {
+      hold_sub_ = create_subscription<std_msgs::msg::Bool>(
+          "/m20/execution_hold", 1, [this](const std_msgs::msg::Bool::ConstSharedPtr msg) {
+            bridge_hold_ = msg->data;
+          });
+    }
     time_forward_ = declare_parameter<double>("time_forward", 0.8);
     heading_error_threshold_ = declare_parameter<double>("heading_error_threshold", 0.8);
     kp_pos_ = declare_parameter<double>("kp_pos", 0.8);
@@ -103,6 +110,17 @@ private:
     Eigen::MatrixXd points(3, msg->pos_pts.size());
     for (size_t i = 0; i < msg->pos_pts.size(); ++i)
       points.col(i) << msg->pos_pts[i].x, msg->pos_pts[i].y, msg->pos_pts[i].z;
+    // SCAN encodes an emergency stop as six identical control points.
+    // Chasing that pose during braking can cause a steering correction.
+    if (m20_tracking_ && points.cols() == 6 &&
+        (points.colwise() - points.col(0)).squaredNorm() < 1e-12)
+    {
+      receive_traj_ = false;
+      aligning_ = false;
+      publishStop();
+      publishExecutionFrozen(false);
+      return;
+    }
     Eigen::VectorXd knots(msg->knots.size());
     for (size_t i = 0; i < msg->knots.size(); ++i) knots(i) = msg->knots[i];
     UniformBspline position(points, msg->order, 0.1);
@@ -130,6 +148,7 @@ private:
   {
     if (!receive_traj_ || !have_odom_)
     {
+      aligning_ = false;
       publishExecutionFrozen(false);
       publishStop();
       return;
@@ -144,7 +163,7 @@ private:
     // 轨迹已执行完毕：到位停稳或超时后彻底释放旧轨迹，防止后续手动牵狗再切导航模式时突然冲回旧终点
     if (exec_time_ >= traj_duration_)
     {
-      post_end_time_ += dt;
+      if (!bridge_hold_) post_end_time_ += dt;
       if (pre_pos_error.norm() < finish_dist_ || post_end_time_ >= finish_timeout_sec_)
       {
         receive_traj_ = false;
@@ -160,7 +179,16 @@ private:
       }
     }
 
-    const double desired_yaw = estimateDesiredYaw(t_eval, pos_des);
+    double desired_yaw = estimateDesiredYaw(t_eval, pos_des);
+    if (m20_tracking_) {
+      // Use cross-track error to steer back to the spline. Small body-y
+      // corrections alone are suppressed by the M20 lateral dead zone.
+      const double cross = -std::sin(desired_yaw) * pre_pos_error.x()
+                          + std::cos(desired_yaw) * pre_pos_error.y();
+      desired_yaw += std::clamp(std::atan2(cross, 0.55), -0.45, 0.45);
+      if (traj_duration_ - t_eval < 0.25 && pre_pos_error.norm() > finish_dist_)
+        desired_yaw = std::atan2(pre_pos_error.y(), pre_pos_error.x());
+    }
     const double yaw_err_fwd = normalizeAngle(desired_yaw - odom_yaw_);
     double yaw_error = yaw_err_fwd;
     if (allow_reverse_)
@@ -180,7 +208,11 @@ private:
       }
     }
     const double yaw_command = std::clamp(kp_yaw_ * yaw_error, -max_vyaw_, max_vyaw_);
-    if (std::abs(yaw_error) > heading_error_threshold_)
+    // Keep the exit threshold above the bridge yaw cutoff (0.22 / 1.5).
+    const double align_threshold = (m20_tracking_ && aligning_)
+        ? std::min(0.18, heading_error_threshold_) : heading_error_threshold_;
+    aligning_ = std::abs(yaw_error) > align_threshold;
+    if (aligning_)
     {
       publishExecutionFrozen(true);
       publishStop(yaw_command);
@@ -192,7 +224,9 @@ private:
     // 暂停推进 exec_time_ 并冻结规划器时间轴，避免参考点甩开狗拐过楼梯隔墙引发切角撞墙
     const bool lag_paused =
         (max_tracking_lag_ > 0.0) && (exec_time_ < traj_duration_) && (pre_pos_error.norm() > max_tracking_lag_);
-    if (lag_paused)
+    // Keep sending the proposed twist so the bridge can re-evaluate it on
+    // fresh returns. Freeze both trajectory clocks while the bridge holds zero.
+    if (lag_paused || bridge_hold_)
     {
       publishExecutionFrozen(true);
     }
@@ -214,6 +248,12 @@ private:
     geometry_msgs::msg::Twist command;
     command.linear.x = std::clamp(c * vel_world.x() + s * vel_world.y(), -eff_max_vx, max_vx_);
     command.linear.y = std::clamp(-s * vel_world.x() + c * vel_world.y(), -max_vy_, max_vy_);
+    if (m20_tracking_) {
+      if (!allow_reverse_) command.linear.x = std::max(0.0, command.linear.x);
+      // Reduce forward speed during alignment, before switching to pure spin.
+      const double turn_fraction = std::min(1.0, std::abs(yaw_error) / std::max(0.01, heading_error_threshold_));
+      command.linear.x *= 1.0 - 0.45 * turn_fraction * turn_fraction;
+    }
     command.angular.z = yaw_command;
     if (exec_time_ >= traj_duration_ && pos_error.norm() < finish_dist_)
     {
@@ -230,6 +270,8 @@ private:
   rclcpp::Subscription<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::TimerBase::SharedPtr cmd_timer_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr hold_sub_;
+  bool m20_tracking_{false}, aligning_{false}, bridge_hold_{false};
   bool receive_traj_{false};
   bool have_odom_{false};
   bool allow_reverse_{false};

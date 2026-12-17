@@ -11,12 +11,18 @@ scan_planner_node:
   ros__parameters:
     # 全程统一 Mode 3（参考路径引导 + 实时点云 3D 局部避障）
     fsm.navi_mode: 3
+    fsm.stop_before_replan: true  # check the whole local spline; brake before solving within 1 s
+    # Limit local deviations from the requested polyline, including virtual vertical bypasses.
+    fsm.max_detour_xy: 0.85
+    fsm.max_detour_z: 0.35
+    fsm.reference_min_spacing: 0.05
+    fsm.reference_reanchor_m: 0.18
     fsm.fail_safe: true
     # 收紧连续重规划失败计数（原版 1000 过于宽松）
     fsm.max_replan_fail_count: 50
     # 缩短周期性重规划触发距离 (1.0m -> 0.45m)，在 0.55 m/s 下每 ~0.8s 刷新局部轨迹，提高避障响应速度
     fsm.thresh_replan: 0.45
-    # 前瞻 2.4m（2/3 安全碰撞前瞻约 1.60m）：比 2.0m 更早识别障碍开始平滑绕行，且仍足够紧凑防窄楼梯跨隔墙
+    # 前瞻 2.4m（检查整条局部 B 样条）：比 2.0m 更早识别障碍开始平滑绕行，且仍足够紧凑防窄楼梯跨隔墙
     fsm.planning_horizon: 2.4
 
     # base_link 约定：/m20/lidar/points_filtered（来自 /LIDAR/POINTS）已在 base_link，
@@ -24,6 +30,7 @@ scan_planner_node:
     grid_map.frame_id: world
     grid_map.sensor_type: lidar
     grid_map.cloud_is_world: false
+    grid_map.merged_lidar: true
     grid_map.need_extrinsic: false
 
     # 山猫 M20 Pro 碰撞包络（车身 0.82 m x 0.506 m；上机前结合实测窄楼梯净宽复核）
@@ -47,11 +54,10 @@ scan_planner_node:
     grid_map.obstacles_inflation_z_down: 0.08
     grid_map.ground_height: -0.5
 
-    # 动态障碍快速响应 + 快速清残影（logit: p_min=-1.10, p_hit=+1.99, p_miss=-1.27, p_max=+2.20, p_occ=+1.05）：
-    #   - 自由空间突然出现障碍物：2 帧 (0.2s) 即判占据（过滤单帧飞点，比原 3 帧更快）；
-    #   - 行人/障碍移开：1 帧穿透射线 (0.1s) 即降到阈值以下清出通道
-    grid_map.p_hit: 0.88
-    grid_map.p_miss: 0.22
+    # One hit from free: logit(.25)+logit(.94)=1.65 > logit(.74).
+    # Two misses clear a new hit, three clear a saturated voxel. No ray = no free vote.
+    grid_map.p_hit: 0.94
+    grid_map.p_miss: 0.40
     grid_map.p_min: 0.25
     grid_map.p_max: 0.90
     grid_map.p_occ: 0.74

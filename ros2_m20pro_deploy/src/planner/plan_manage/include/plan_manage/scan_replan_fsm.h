@@ -51,6 +51,11 @@ namespace scan_planner
     scan_planner_msgs::msg::DataDisp data_disp_;
 
     /* parameters */
+    bool stop_before_replan_{false};
+    std::vector<Eigen::Vector3d> reference_route_;
+    double max_detour_xy_{0.0}, max_detour_z_{0.0};
+    double reference_min_spacing_{0.5};
+    double reference_reanchor_m_{0.0};
     int navi_mode_; // 1 manual select, 2 hard code
     double no_replan_thresh_, replan_thresh_;
     std::vector<Eigen::Vector3d> preset_waypoints_;

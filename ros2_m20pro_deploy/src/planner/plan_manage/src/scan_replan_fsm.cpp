@@ -35,6 +35,11 @@ namespace scan_planner
     last_freeze_update_time_ = node_->now();
 
     /*  fsm param  */
+    stop_before_replan_ = load_parameter<bool>(node_, "fsm.stop_before_replan", false);
+    max_detour_xy_ = load_parameter<double>(node_, "fsm.max_detour_xy", 0.0);
+    max_detour_z_ = load_parameter<double>(node_, "fsm.max_detour_z", 0.0);
+    reference_min_spacing_ = load_parameter<double>(node_, "fsm.reference_min_spacing", 0.5);
+    reference_reanchor_m_ = load_parameter<double>(node_, "fsm.reference_reanchor_m", 0.0);
     navi_mode_ = load_parameter<int>(node_, "fsm.navi_mode", -1);
     replan_thresh_ = load_parameter<double>(node_, "fsm.thresh_replan", -1.0);
     no_replan_thresh_ = load_parameter<double>(node_, "fsm.thresh_no_replan", -1.0);
@@ -357,7 +362,9 @@ namespace scan_planner
 
     std::vector<Eigen::Vector3d> waypoints;
     std::string path_error;
-    if (!prepareReferenceWaypoints(*msg, body_height_, 0.5, waypoints, &path_error))
+    // The editor already resamples flat segments. Keep close corner anchors
+    // on M20 instead of deleting turns through a wall.
+    if (!prepareReferenceWaypoints(*msg, body_height_, reference_min_spacing_, waypoints, &path_error))
     {
       RCLCPP_WARN(node_->get_logger(), "Ignoring initial_path: %s", path_error.c_str());
       return;
@@ -369,6 +376,7 @@ namespace scan_planner
 
     if (success)
     {
+      reference_route_ = waypoints;
       /*** FSM ***/
       if (exec_state_ == WAIT_TARGET)
       {
@@ -582,6 +590,7 @@ namespace scan_planner
         flag_random_poly_init = true;
 
       bool success = callReboundReplan(true, flag_random_poly_init);
+      if (exec_state_ == EMERGENCY_STOP) return;
       if (success)
       {
 
@@ -600,7 +609,9 @@ namespace scan_planner
     case REPLAN_TRAJ:
     {
 
-      if (planFromCurrentTraj())
+      const bool success = planFromCurrentTraj();
+      if (exec_state_ == EMERGENCY_STOP) return;
+      if (success)
       {
         replan_fail_count_ = 0;
         changeFSMExecState(EXEC_TRAJ, "FSM");
@@ -744,19 +755,22 @@ namespace scan_planner
       start_vel_ = info->velocity_traj_.evaluateDeBoorT(t_cur);
       start_acc_ = info->acceleration_traj_.evaluateDeBoorT(t_cur);
 
-      bool success = callReboundReplan(false, false);
-      if (!success)
-      {
-        success = callReboundReplan(true, false);
-        if (!success)
-        {
-          success = callReboundReplan(true, true);
-          if (!success)
-            return false;
-        }
+      // A stopped or lagging M20 cannot start a new spline from the old
+      // virtual pose. Preserve the global 3-D route and reset the local seed.
+      const bool reanchor = reference_reanchor_m_ > 0.0 &&
+          (start_pt_ - odom_pos_).head<2>().norm() > reference_reanchor_m_;
+      if (reanchor) {
+        start_pt_ = odom_pos_;
+        start_vel_ = odom_vel_;
+        const double limit = planner_manager_->pp_.max_vel_;
+        if (!start_vel_.allFinite()) start_vel_.setZero();
+        if (start_vel_.norm() > limit) start_vel_ = start_vel_.normalized() * limit;
+        start_acc_.setZero();
       }
-
-      return true;
+      if (callReboundReplan(reanchor, false)) return true;
+      if (exec_state_ == EMERGENCY_STOP) return false;
+      if (!reanchor && callReboundReplan(true, false)) return true;
+      return exec_state_ != EMERGENCY_STOP && callReboundReplan(true, true);
     }
 
     start_pt_ = odom_pos_;
@@ -833,20 +847,36 @@ namespace scan_planner
     if (exec_state_ == WAIT_TARGET || info->start_time_.seconds() < 1e-5)
       return;
 
+    // A stop spline represents the current pose. Do not replan against it
+    // while the chassis is still braking or waiting for a fresh target.
+    if (stop_before_replan_ && exec_state_ != EXEC_TRAJ && exec_state_ != REPLAN_TRAJ)
+      return;
+
     /* ---------- check trajectory ---------- */
-    constexpr double time_step = 0.01;
+    const double time_step = stop_before_replan_ ? 0.025 : 0.01;
     double t_cur = (node_->now() - info->start_time_).seconds();
     double t_2_3 = info->duration_ * 2 / 3;
     for (double t = t_cur; t < info->duration_; t += time_step)
     {
-      if (t_cur < t_2_3 && t >= t_2_3) // If t_cur < t_2_3, only the first 2/3 partition of the trajectory is considered valid and will get checked.
+      if (!stop_before_replan_ && t_cur < t_2_3 && t >= t_2_3)
         break;
 
       Eigen::Vector3d pos = info->position_traj_.evaluateDeBoorT(t);
       Eigen::Vector3d pos_next = info->position_traj_.evaluateDeBoorT(std::min(t + time_step, info->duration_));
       if (map->getInflateOccupancy(pos, estimateYawFromSegment(pos, pos_next)))
       {
-        if (planFromCurrentTraj()) // Make a chance
+        if (stop_before_replan_ && t - t_cur <= emergency_time_)
+        {
+          // Send zero before an expensive search, then wait for measured
+          // speed to fall and re-seed from odometry in GEN_NEW_TRAJ.
+          callEmergencyStop(odom_pos_);
+          flag_escape_emergency_ = false;
+          changeFSMExecState(EMERGENCY_STOP, "NEAR_OBSTACLE");
+          return;
+        }
+        const bool success = planFromCurrentTraj();
+        if (exec_state_ == EMERGENCY_STOP) return;
+        if (success)
         {
           changeFSMExecState(EXEC_TRAJ, "SAFETY");
           return;
@@ -885,6 +915,26 @@ namespace scan_planner
     {
 
       auto info = &planner_manager_->local_data_;
+      if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && max_detour_xy_ > 0.0 && max_detour_z_ > 0.0)
+      {
+        // Never send an excessive detour to the tracking controller, even
+        // when SCAN reports optimization success. Require a new reference.
+        const int steps = std::max(1, static_cast<int>(std::ceil(info->duration_ / 0.10)));
+        for (int i = 0; i <= steps; ++i)
+        {
+          const auto pt = info->position_traj_.evaluateDeBoorT(info->duration_ * i / steps);
+          if (!withinReferenceCorridor(pt, reference_route_, max_detour_xy_, max_detour_z_))
+          {
+            RCLCPP_WARN(node_->get_logger(), "Detour outside reference corridor; stopping for a new route");
+            callEmergencyStop(odom_pos_);
+            flag_escape_emergency_ = false;
+            need_hover_stop_ = true;
+            replan_fail_count_ = 0;
+            changeFSMExecState(EMERGENCY_STOP, "DETOUR_LIMIT");
+            return false;
+          }
+        }
+      }
 
       /* publish traj */
       scan_planner_msgs::msg::Bspline bspline;

@@ -40,8 +40,8 @@ step1_navigation:
     # 启用 Twist -> /NAV_CMD 桥接节点；首次上机默认 bridge_dryrun=true（仅发 /cmd_vel_dryrun）
     enable_nav_cmd_bridge: true
     bridge_dryrun: true
-    # Mode 3 统一默认使用敏捷-楼梯步态 (0x3003)，并在非 dryrun RL 静止时自动通过 /GAIT 切换
-    default_gait: "stair"
+    # 平地 0x3002，已标定楼梯间 0x3003，等反馈确认后再走。
+    default_gait: "flat"
     auto_set_gait: true
     # 真机默认启用 Web 地图选点编辑器（浏览器打开 http://10.21.31.104:8088 选 x,y 定目标/编路线/急停）
     enable_map_editor: true
@@ -80,16 +80,15 @@ step1_navigation:
     cloud_is_world: false
     need_extrinsic: false
 
-    # 安全速度与双向行驶控制（平地 vx<=0.55, 楼梯由 nav_cmd_bridge 自动收紧至 vx<=0.45；
-    # M20 Pro 双雷达 360° 感知支持双向行走：目标在后方 >110° 时直接倒退 vx<0，无需窄走廊强行 180° 掉头；
-    # 偏离当前前进/倒退轴线 >20° 时先原地对齐再起步）
+    # 平地 vx<=0.55，楼梯由 nav_cmd_bridge 自动收紧至 vx<=0.45。
+    # 默认先原地转向，回差 0.35 / 0.18 rad。
     safety_limits:
       max_vx: 0.55
       max_vx_reverse: 0.50
       max_vy: 0.35
       max_vyaw: 0.55
       heading_error_threshold: 0.35
-      allow_reverse: true
+      allow_reverse: false
 
   # --------------------------------------------------------------------------
   # PC 仿真基线配置 (mode:=sim；仅用于软件链路演练，不代表真机爬楼能力)

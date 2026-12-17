@@ -271,17 +271,22 @@ def run_ros2_mode3_simulation(args):
     controllers_yaml = os.path.join(config_dir, "controllers.yaml")
 
     # Isolated topic prefix so simulation never interferes with any other ROS 2 stack
-    ns = "/sim_m20"
+    # Spawn the binaries directly. Killing a ros2 run wrapper leaves its
+    # child on the next test's topics and can fake successful tracking.
+    from ament_index_python.packages import get_package_prefix
+    bindir = os.path.join(get_package_prefix("scan_planner"), "lib", "scan_planner")
+    ns = f"/sim_m20_{os.getpid()}"
     odom_topic = f"{ns}/odom"
     cloud_topic = f"{ns}/cloud_filtered"
     path_topic = f"{ns}/initial_path"
     bspline_topic = f"{ns}/planning/bspline"
     frozen_topic = f"{ns}/planning/go2_execution_frozen"
     cmd_topic = f"{ns}/cmd_vel"
+    output_topic = f"{ns}/dryrun" if args.with_bridge else cmd_topic
 
     # Launch REAL C++ scan_planner_node (Mode 3, planner_m20.yaml)
     planner_cmd = [
-        "ros2", "run", "scan_planner", "scan_planner_node",
+        os.path.join(bindir, "scan_planner_node"),
         "--ros-args",
         "--params-file", planner_yaml,
         "--params-file", planner_m20_yaml,
@@ -306,14 +311,18 @@ def run_ros2_mode3_simulation(args):
 
     # Launch REAL C++ closed_loop_controller (M20 stair limits)
     controller_cmd = [
-        "ros2", "run", "scan_planner", "closed_loop_controller",
+        os.path.join(bindir, "closed_loop_controller"),
         "--ros-args",
         "--params-file", controllers_yaml,
         "-p", "use_sim_time:=false",
         "-p", f"max_vx:={max_vx}",
         "-p", f"max_vy:={max_vy}",
         "-p", f"max_vyaw:={max_vyaw}",
-        "-p", "finish_dist:=0.18",
+        "-p", "finish_dist:=0.15",
+        "-p", "m20_tracking:=true",
+        "-p", "heading_error_threshold:=0.35",
+        "-p", "allow_reverse:=false",
+        "-r", f"/m20/execution_hold:={ns}/execution_hold",
         "-r", f"body_pose:={odom_topic}",
         "-r", f"planning/bspline:={bspline_topic}",
         "-r", f"planning/go2_execution_frozen:={frozen_topic}",
@@ -329,13 +338,30 @@ def run_ros2_mode3_simulation(args):
     planner_proc = subprocess.Popen(planner_cmd, stdout=planner_log, stderr=subprocess.STDOUT)
     ctrl_proc = subprocess.Popen(controller_cmd, stdout=ctrl_log, stderr=subprocess.STDOUT)
 
+    processes = [ctrl_proc, planner_proc]
+    if args.with_bridge:
+        # Feed the simulated chassis only from the dry-run output. Isolate
+        # all hardware, editor and planner topics from any running stack.
+        bridge = [os.path.join(bindir, "twist_to_nav_cmd_bridge.py"),
+                  "--ros-args", "--params-file", os.path.join(config_dir, "nav_cmd_bridge.yaml"),
+                  "-r", f"/planning/bspline:={bspline_topic}",
+                  "-p", "dryrun:=true", "-p", f"cmd_vel_topic:={cmd_topic}",
+                  "-p", f"dryrun_topic:={output_topic}", "-p", f"odom_topic:={odom_topic}",
+                  "-p", f"cloud_topic:={cloud_topic}", "-p", f"max_vx:={max_vx}",
+                  "-p", f"max_vy:={max_vy}", "-p", f"max_vyaw:={max_vyaw}"]
+        for topic in ("/initial_path", "/m20/execution_hold", "/m20/stairwell_zones",
+                      "/m20/bridge_status", "/m20/editor_estop", "/MOTION_STATE", "/MOTION_INFO",
+                      "/HES_STATUS", "/NAV_CMD", "/GAIT"):
+            bridge.extend(["-r", f"{topic}:={ns}/{topic.split('/')[-1]}"])
+        processes.append(subprocess.Popen(bridge, stdout=ctrl_log, stderr=subprocess.STDOUT))
+
     rclpy.init()
 
     class PointMassM20SimNode(Node):
         def __init__(self):
             super().__init__("m20_point_mass_sim")
             self.odom_pub = self.create_publisher(Odometry, odom_topic, qos_profile_sensor_data)
-            self.cloud_pub = self.create_publisher(PointCloud2, cloud_topic, qos_profile_sensor_data)
+            self.cloud_pub = self.create_publisher(PointCloud2, cloud_topic, 2)
             path_qos = QoSProfile(
                 depth=1,
                 reliability=ReliabilityPolicy.RELIABLE,
@@ -343,7 +369,13 @@ def run_ros2_mode3_simulation(args):
             )
             self.path_pub = self.create_publisher(Path, path_topic, path_qos)
 
-            self.cmd_sub = self.create_subscription(Twist, cmd_topic, self._on_cmd, 20)
+            self.cmd_sub = self.create_subscription(Twist, output_topic, self._on_cmd, 1)
+            self.hold_ticks = 0
+            if args.with_bridge:
+                self.hold_sub = self.create_subscription(Bool, f"{ns}/execution_hold", self._on_hold, 1)
+                from std_msgs.msg import String
+                self.zone_pub = self.create_publisher(String, f"{ns}/stairwell_zones", path_qos)
+                self.zone_pub.publish(String(data=json.dumps({"zones": zones})))
             self.bspline_sub = self.create_subscription(Bspline, bspline_topic, self._on_bspline, 10)
             self.frozen_sub = self.create_subscription(Bool, frozen_topic, self._on_frozen, 10)
 
@@ -405,6 +437,9 @@ def run_ros2_mode3_simulation(args):
             if self.frozen and not self.prev_frozen:
                 self.freeze_transitions += 1
             self.prev_frozen = self.frozen
+
+        def _on_hold(self, msg):
+            self.hold_ticks += int(msg.data and self.path_published)
 
         def _publish_initial_path(self):
             msg = Path()
@@ -550,7 +585,7 @@ def run_ros2_mode3_simulation(args):
                     f"[SIM t={elapsed:5.1f}s] pos=({self.x:+.2f},{self.y:+.2f},{self.z:+.2f}) "
                     f"prog={pct:5.1f}% goal_d={goal_dist_3d:4.2f}m replans={self.bspline_count} "
                     f"vx={self.vx:+.2f} vyaw={self.vyaw:+.2f} {'[STAIR]' if in_stair else '[FLAT]'} "
-                    f"{'[UTURN-FREEZE]' if self.frozen else ''}"
+                    f"{'[EXEC-FROZEN]' if self.frozen else ''}"
                 )
 
             # Termination checks
@@ -589,21 +624,29 @@ def run_ros2_mode3_simulation(args):
     node = PointMassM20SimNode()
     try:
         while rclpy.ok() and not node.done:
+            failed = next((proc for proc in processes if proc.poll() is not None), None)
+            if failed is not None:
+                node.done_reason = "node_exited:" + os.path.basename(failed.args[0])
+                break
             rclpy.spin_once(node, timeout_sec=0.02)
     except KeyboardInterrupt:
         node.done_reason = "interrupted"
     finally:
-        for proc in (ctrl_proc, planner_proc):
+        for proc in processes:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGINT)
-        time.sleep(0.5)
-        for proc in (ctrl_proc, planner_proc):
-            if proc.poll() is None:
-                proc.terminate()
+        for proc in processes:
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
         planner_log.close()
         ctrl_log.close()
         history = list(node.history)
         summary = _compute_summary(node, env, waypoints, history)
+        summary["bridge_dryrun"] = args.with_bridge
+        summary["execution_hold_ticks"] = node.hold_ticks
         node.destroy_node()
         rclpy.shutdown()
 
@@ -627,7 +670,7 @@ def _compute_summary(node, env, waypoints, history):
         "final_goal_err_3d_m": round(final_goal_d, 3),
         "total_bspline_replans": int(node.bspline_count),
         "replan_rate_hz": round(node.bspline_count / max(1.0, elapsed), 2),
-        "uturn_freeze_count": int(node.freeze_transitions),
+        "execution_freeze_count": int(node.freeze_transitions),
         "stairwell_entries": int(node.stairwell_entered_count),
         "rmse_3d_m": round(float(np.sqrt(np.mean(np.square(errs_3d)))), 3),
         "rmse_xy_m": round(float(np.sqrt(np.mean(np.square(errs_xy)))), 3),
@@ -846,6 +889,8 @@ def render_visuals(summary, history, env, waypoints, zones, gif_path=None, png_p
 
 def main():
     parser = argparse.ArgumentParser(description="M20 Pro Mode 3 real C++ planner + point-mass simulation & GIF recorder")
+    parser.add_argument("--with-bridge", action="store_true",
+                        help="Run real dead zones, rate limits and collision guard in isolated dryrun")
     parser.add_argument("--pcd", required=True, help="Prior 3D PCD map path")
     parser.add_argument("--route", required=True, help="Mode 3 reference route YAML path")
     parser.add_argument("--zones-json", default="", help="Optional stairwell_zones.json sidecar path")
@@ -854,10 +899,10 @@ def main():
     parser.add_argument("--output-json", default="", help="Optional JSON metrics report path")
     parser.add_argument("--body-height", type=float, default=0.50, help="M20 reference CoM height above ground (m)")
     parser.add_argument("--z-up", type=float, default=0.10, help="grid_map.obstacles_inflation_z_up (m)")
-    parser.add_argument("--max-vx", type=float, default=0.45, help="M20 stair max forward velocity (m/s)")
+    parser.add_argument("--max-vx", type=float, default=0.55, help="M20 flat max forward velocity (m/s)")
     parser.add_argument("--max-vy", type=float, default=0.35, help="M20 stair max lateral velocity (m/s)")
-    parser.add_argument("--max-vyaw", type=float, default=0.65, help="M20 stair max yaw rate (rad/s)")
-    parser.add_argument("--planning-horizon", type=float, default=2.0, help="Mode 3 local lookahead horizon (m)")
+    parser.add_argument("--max-vyaw", type=float, default=0.55, help="M20 max yaw rate (rad/s)")
+    parser.add_argument("--planning-horizon", type=float, default=2.4, help="Mode 3 local lookahead horizon (m)")
     parser.add_argument("--max-time", type=float, default=0.0, help="Max simulation time in seconds (0=auto)")
     parser.add_argument(
         "--clear-door-radius",

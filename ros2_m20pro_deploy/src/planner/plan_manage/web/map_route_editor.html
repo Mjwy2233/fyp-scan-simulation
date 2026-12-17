@@ -1387,8 +1387,8 @@
     </div>
     <div class="row" style="margin-top:10px;">
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:11.5px;color:var(--text-2);">
-        <input id="chkDoorwayFallback" type="checkbox" checked />
-        兼容旧图防火门穿透回退（防半关门阻隔 2D A*）
+        <input id="chkDoorwayFallback" type="checkbox" />
+        仅离线预览可忽略低障碍（真机始终检查）
       </label>
     </div>
     <div class="row" style="justify-content:flex-end;margin-top:12px;">
@@ -2313,6 +2313,7 @@ async function connectFloorPaths() {
     return false;
   }
   if (!res || !res.ok) {
+    applyNewWaypoints([], [], res && res.validation);
     showToast((res && res.error) || "联通失败", true);
     if (res && (res.diagnosis || res.failed_zone_id)) {
       openStairDiagModal(res.failed_zone_id, res.failed_zone_name, res.error, res.diagnosis);
@@ -2323,7 +2324,7 @@ async function connectFloorPaths() {
   state.floorPathsDirty = false;
   applyNewWaypoints(res.waypoints, res.com_waypoints, res.validation);
   refreshStateQuiet();
-  showToast(`已联通完整跨层 Mode 3 路径：${state.waypoints.length} 点 · 长 ${res.validation.stats.total_length_m}m`);
+  showToast(`Mode 3 · ${res.planning_ms} ms · ${state.waypoints.length} 点 · 长 ${res.validation.stats.total_length_m}m`);
   return true;
 }
 
@@ -2367,6 +2368,7 @@ async function planToGoalXY(gx, gy) {
     use_astar: true, ref_height: state.refHeight, allow_doorway_fallback: allowDoor,
   });
   if (!res.ok) {
+    applyNewWaypoints([], [], res.validation);
     showToast(res.error || "规划失败", true);
     if (res.diagnosis || res.failed_zone_id) {
       openStairDiagModal(res.failed_zone_id, res.failed_zone_name, res.error, res.diagnosis);
@@ -2379,7 +2381,7 @@ async function planToGoalXY(gx, gy) {
   applyNewWaypoints(res.waypoints, res.com_waypoints, res.validation);
   updateStartGoalText();
   refreshStateQuiet();
-  showToast(`Mode 3 单点规划完成：${state.waypoints.length} 点 · 长 ${res.validation.stats.total_length_m}m`);
+  showToast(`Mode 3 · ${res.planning_ms} ms · ${state.waypoints.length} 点 · 长 ${res.validation.stats.total_length_m}m`);
 }
 
 function planManualGoal() {
@@ -2758,12 +2760,14 @@ function updateRealPreflightUI() {
     setRow("pfExecRow", "pfExecVal", "warn", "⚠ 缺 /lio/odom");
   } else if (!bAlive) {
     setRow("pfExecRow", "pfExecVal", "warn", "⚠ 未见底盘桥接状态");
+  } else if (bs.guard_reason) {
+    setRow("pfExecRow", "pfExecVal", "fail", "Mode 3 速度保护 · " + bs.guard_reason);
   } else if (bs.dryrun) {
     setRow("pfExecRow", "pfExecVal", "warn", "⚠ DRYRUN 空跑 (不驱底盘)");
-  } else if (bs.motion_state != null && bs.motion_state !== 17) {
+  } else if (bs.motion_state !== 17) {
     setRow("pfExecRow", "pfExecVal", "warn", `⚠ 非 RL(17) state=${bs.motion_state}`);
   } else {
-    setRow("pfExecRow", "pfExecVal", "pass", `✓ LIVE 就绪 · RL(17)`);
+    setRow("pfExecRow", "pfExecVal", "pass", `✓ LIVE · Mode 3 · RL(17)`);
   }
 
   const eSubs = Number(live.estop_subscribers || 0);
@@ -2921,14 +2925,22 @@ function updateTopbarTelemetry() {
     document.getElementById("tbStatus").textContent = zhMap[mSt] || mSt;
   } else {
     document.getElementById("tbGait").textContent = bs
-      ? `${bs.active_gait_name || "0x3003"} (RL=${bs.motion_state ?? "--"})`
-      : "0x3003 (楼梯敏捷)";
-    const lims = (bs && bs.limits) ? bs.limits : [0.80, 0.40, 0.65];
+      ? `${bs.active_gait_name || "步态未确认"} (RL=${bs.motion_state ?? "--"})`
+      : "等待步态反馈";
+    const lims = (bs && bs.limits) ? bs.limits : [0.55, 0.35, 0.55];
     document.getElementById("tbLimits").textContent = `${lims.map(v => Number(v).toFixed(2)).join(" / ")} m/s`;
     const drifting = !!src.odom_drifting;
     const hoverStop = !!src.planner_hover_stop;
     document.getElementById("tbStatus").textContent = estop
       ? "急停触发 (E-STOP)"
+      : (bs && bs.guard_reason)
+        ? "保护停车 · " + bs.guard_reason
+      : (bs && bs.estop_wait_new_path)
+        ? "已锁止，请核查后重新下发路线"
+      : (bs && bs.awaiting_spline)
+        ? "等待新路线或局部轨迹"
+      : (bs && bs.dryrun)
+        ? "Mode 3 空跑"
       : drifting
         ? `⚠ 定位漂移 (v=${Number(src.odom_speed_mps || 0).toFixed(2)}m/s)`
         : hoverStop
