@@ -8,6 +8,19 @@
 namespace scan_planner
 {
 
+  // Cubic splines starting at rest may advance less than 0.1 mm in
+  // the first test interval. A hard-coded yaw of zero tests the footprint
+  // across a rotated corridor. Keep the test position and extend only the
+  // direction estimate, in both optimization passes.
+  static Eigen::Vector3d directionPoint(UniformBspline &traj, const Eigen::Vector3d &pos,
+                                       double t, double step, double end)
+  {
+    Eigen::Vector3d next = traj.evaluateDeBoorT(std::min(t + step, end));
+    if (step < 0.25 && (next - pos).head<2>().squaredNorm() < 1e-8)
+      next = traj.evaluateDeBoorT(std::min(t + 0.25, end));
+    return next;
+  }
+
   void BsplineOptimizer::setParam(rclcpp::Node *node)
   {
     const auto get_double = [node](const std::string &name, double default_value) {
@@ -1018,7 +1031,7 @@ namespace scan_planner
         for (double t = tm; t < tmp * 2 / 3; t += t_step) // Only check the closest 2/3 partition of the whole trajectory.
         {
           Eigen::Vector3d pos = traj.evaluateDeBoorT(t);
-          Eigen::Vector3d pos_next = traj.evaluateDeBoorT(std::min(t + t_step, tmp));
+          Eigen::Vector3d pos_next = directionPoint(traj, pos, t, t_step, tmp);
           flag_occ = grid_map_->getInflateOccupancy(pos, estimateSegmentYaw(pos, pos_next));
           if (flag_occ)
           {
@@ -1116,7 +1129,7 @@ namespace scan_planner
       for (double t = tm; t < tmp * 2 / 3; t += t_step)
       {
         Eigen::Vector3d pos = traj.evaluateDeBoorT(t);
-        Eigen::Vector3d pos_next = traj.evaluateDeBoorT(std::min(t + t_step, tmp));
+        Eigen::Vector3d pos_next = directionPoint(traj, pos, t, t_step, tmp);
         if (grid_map_->getInflateOccupancy(pos, estimateSegmentYaw(pos, pos_next)))
         {
           // cout << "Refined traj hit_obs, t=" << t << " P=" << traj.evaluateDeBoorT(t).transpose() << endl;

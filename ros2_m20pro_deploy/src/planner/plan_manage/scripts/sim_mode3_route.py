@@ -292,6 +292,7 @@ def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_
         "--params-file", planner_m20_yaml,
         "-p", "use_sim_time:=false",
         "-p", "fsm.navi_mode:=3",
+        "-p", f"fsm.bend_yaw_limit:={max_vyaw}",
         "-p", f"grid_map.frame_id:={frame_id}",
         "-p", f"grid_map.body_height:={body_height}",
         "-p", f"grid_map.obstacles_inflation_z_up:={float(args.z_up)}",

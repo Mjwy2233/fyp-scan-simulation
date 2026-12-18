@@ -135,6 +135,17 @@ private:
     traj_ = {position, position.getDerivative()};
     traj_.push_back(traj_[1].getDerivative());
     traj_duration_ = traj_[0].getTimeSum();
+    bend_ = false;
+    // Compare the two halves of the actual spline. A small sideways bow
+    // in a straight doorway must not enable stronger turn steering.
+    if (m20_tracking_ && (points.row(2).maxCoeff() - points.row(2).minCoeff()) < 0.06)
+    {
+      const Eigen::Vector3d mid = position.evaluateDeBoorT(0.5 * traj_duration_);
+      const Eigen::Vector2d in = (mid - position.evaluateDeBoorT(0.)).head<2>();
+      const Eigen::Vector2d out = (position.evaluateDeBoorT(traj_duration_) - mid).head<2>();
+      bend_ = in.norm() > 0.20 && out.norm() > 0.20 &&
+              in.dot(out) < std::cos(heading_error_threshold_) * in.norm() * out.norm();
+    }
     traj_id_ = msg->traj_id;
     lag_paused_ = false;
     exec_time_ = 0.0;
@@ -215,7 +226,13 @@ private:
         yaw_error = yaw_err_rev;
       }
     }
-    const double yaw_command = std::clamp(kp_yaw_ * yaw_error, -max_vyaw_, max_vyaw_);
+    // At speed, the slow heading loop can accumulate several centimetres
+    // of lateral error before it crosses the M20 yaw command dead zone.
+    // Blend back to normal gain at rest rather than inducing a spin.
+    const double turn_weight = bend_ ?
+        std::clamp(traj_[1].evaluateDeBoorT(t_eval).head<2>().norm() / 0.24, 0., 1.) : 0.;
+    const double gain = (1. + turn_weight) * kp_yaw_;
+    const double yaw_command = std::clamp(gain * yaw_error, -max_vyaw_, max_vyaw_);
     // Keep the exit threshold above the bridge yaw cutoff (0.22 / 1.5).
     const double align_threshold = (m20_tracking_ && aligning_)
         ? std::min(0.18, heading_error_threshold_) : heading_error_threshold_;
@@ -279,6 +296,7 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::TimerBase::SharedPtr cmd_timer_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr hold_sub_;
+  bool bend_{false};
   bool lag_paused_{false}, m20_tracking_{false}, aligning_{false}, bridge_hold_{false};
   bool receive_traj_{false};
   bool have_odom_{false};

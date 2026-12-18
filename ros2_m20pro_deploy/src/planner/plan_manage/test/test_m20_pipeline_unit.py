@@ -1329,3 +1329,74 @@ def test_spline_probe_humble_and_reader_matching():
     probe.count_publishers = lambda _: 1
     probe.spline_sub.get_publisher_count = lambda: 0
     assert not FIELD_DIAG._spline_publisher_visible(probe)
+
+
+def test_elbow_clearance_and_endpoints_in_both_editor_workflows(monkeypatch):
+    monkeypatch.syspath_prepend(os.path.dirname(__file__))
+    from sim_m20_passage import oriented_scene, plan
+
+    radii = []
+    for width in (1., 1.15, 1.35):
+        for right, degrees in ((False, 0), (True, 30), (False, 135), (True, 270)):
+            points, _, a, b, _ = oriented_scene("corner", width, .017, degrees, right)
+            route, error = plan(points, a, b)
+            assert route and not error
+            out = MAP_EDITOR.plan_multifloor_connected_route(
+                points, [dict(floor_id="floor_1", points=[a, (*b, -.5)])],
+                [dict(id="floor_1", z_floor=-.5, z_min=-1., z_max=1.)], [])
+            assert out["ok"] and out["validation"]["passed"]
+            np.testing.assert_allclose(route, out["waypoints"], atol=.0002)
+            np.testing.assert_allclose(route[0], a, atol=.0001)
+            np.testing.assert_allclose(route[-1][:2], b, atol=.0001)
+            grid = MAP_EDITOR._local_floor_grid(MAP_EDITOR.PlanningCache(points), (-4., -4.),
+                                                (4., 4.), -.5, (-3.3, 3.3), .35)
+            assert MAP_EDITOR._metric_edges_clear(grid, route, .35)
+            edges = np.diff(np.asarray(route)[:, :2], axis=0)
+            angles = np.unwrap(np.arctan2(edges[:, 1], edges[:, 0]))
+            assert np.max(np.abs(np.diff(angles))) < .25
+            if degrees == 0:
+                radii.append(2. - np.linalg.norm(edges[0]))
+    assert radii[0] < radii[1] < radii[2]
+
+
+def test_bend_does_not_override_required_points_or_close_a_blocked_leg(monkeypatch):
+    monkeypatch.syspath_prepend(os.path.dirname(__file__))
+    from sim_m20_passage import scene, plan
+
+    points, _, a, b, _ = scene("corner", 1., .017)
+    pin = (1., .017, -.5)
+    result = MAP_EDITOR.plan_multifloor_connected_route(
+        points, [dict(floor_id="floor_1", points=[a, pin, (*b, -.5)])],
+        [dict(id="floor_1", z_floor=-.5, z_min=-1., z_max=1.)], [])
+    assert result["ok"] and any(math.dist(w, pin) < 1e-5 for w in result["waypoints"])
+    wall = np.array([[x, .85, 0.] for x in np.arange(1.5, 2.51, .025)])
+    assert plan(np.vstack([points, wall]), a, b)[1]
+    floor_hole = (points[:, 1] > .6) & (points[:, 1] < 1.5) & (points[:, 2] < -.4)
+    assert plan(points[~floor_hole], a, b)[1]
+
+
+def test_editor_follows_oblique_turns_in_both_directions(monkeypatch):
+    monkeypatch.syspath_prepend(os.path.dirname(__file__))
+    from sim_m20_passage import plan
+
+    # Two 1 m strips meet on the angle bisector. Keep the same arm lengths
+    # and wall offsets while changing only the turn angle and its sign.
+    for angle in (55, 60, 70, 75, 85, 95, 105, 110, 120):
+        for sign in (-1, 1):
+            theta = math.radians(sign * angle)
+            v = np.array([math.cos(theta), math.sin(theta)])
+            normal = np.array([-v[1], v[0]])
+            cloud = []
+            for h in [-.5, *np.arange(-.475, .5, .05), .5]:
+                wall = abs(h) == .5
+                count = 100 if wall else 65
+                joint = np.array([-h * math.tan(theta/2), h])
+                xy = np.vstack([np.linspace([-3., h], joint, count),
+                                np.linspace(joint, 3.*v + h*normal, count)])
+                cloud.append(np.c_[xy, np.full(len(xy), 0. if wall else -.5)])
+            path, error = plan(np.vstack(cloud).astype(np.float32), (-2., 0., -.5), tuple(2.*v))
+            assert path and not error, (angle, sign, error)
+            edges = np.diff(np.asarray(path)[:, :2], axis=0)
+            headings = np.unwrap(np.arctan2(edges[:, 1], edges[:, 0]))
+            assert abs(headings[0]) < .01 and abs(headings[-1] - theta) < .01
+            assert np.max(np.abs(np.diff(headings))) < math.radians(16)

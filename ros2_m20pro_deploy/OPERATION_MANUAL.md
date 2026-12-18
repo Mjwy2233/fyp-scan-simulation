@@ -42,7 +42,7 @@ chmod +x deploy.sh scripts/*.sh
 ./scripts/m20_pc.sh sync-code
 ```
 
-**GOS 全量编译。** 本轮涉及 `plan_env`、`scan_planner` 及此前的 Super-LIO 改动。`build --fast` 仅重编 `scan_planner`，这次不能用。若从压缩包解压，先恢复脚本执行权限。
+**GOS 全量编译。** 本轮涉及 `bspline_opt` 和 `scan_planner`，此前还改过 `plan_env` 和 Super-LIO。`build --fast` 仅重编 `scan_planner`，这次不能用。若从压缩包解压，先恢复脚本执行权限。
 
 ```bash
 cd /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2
@@ -105,6 +105,7 @@ MAP=site_1f.pcd
 2. 对照实物检查位置、车头、楼层和高度，静止几秒观察有无漂移或突跳。ICP 成功提示不能排除长走廊错位。换起点或定位失败见第 4 节。在线导航换地图需要停机重启。
 3. 在 GOS 执行 `./scripts/m20_gos.sh check-plan 8`。应有连续 `/lio/odom`、`base_link` 非空过滤点云、桥接心跳和 `/cmd_vel_dryrun`。`guard` 为空，等待目标时可以没有样条。脚本早期启动检查只识别进程退出和部分日志错误，不等于整链路就绪。
 4. 网页点 **全部清空** 清除上一次选择。确认“起点=机器狗”，选对楼层，在可视直走廊内先选 2–3 m 的目标，点击 **一键联通多层路径**。检查地面轨迹、高度剖面、拐角和机身余量。不要反复点击折返或把目标点放在墙上。路径修改后重新联通。
+   - 平地直角弯先把目标放在出弯后的直段，留出进出弯的空间。需要指定必经点时放在前后直段，避开墙角。更新前保存的 YAML 不会自动重新拟合，需从网页重新联通并检查。
 5. **先**在第二个 GOS 终端进入部署目录并启动下方检查，等终端显示 `[SPLINE_LISTENER]`，表示诊断节点已发现样条发布器。**再**在网页点击一次 **开始执行 (下发 /initial_path)**。样条按事件发布，先点执行再开检查可能错过第一条。
 
 ```bash
@@ -310,9 +311,13 @@ python3 "$TEST/sim_m20_blocked.py" outage
 python3 "$TEST/sim_m20_passage.py" straight 1.0 --check
 python3 "$TEST/sim_m20_passage.py" cleared 1.0 --check
 python3 "$TEST/sim_m20_passage.py" unseen 1.0 --check
+python3 "$TEST/sim_m20_passage.py" corner 1.0 --check
+python3 "$TEST/sim_m20_passage.py" corner 1.0 --right --block-exit --check
 ```
 
-[窄通道与停车后复测](docs/PASSAGE_TESTS.md)列出 1 m 直廊、偏心起步、门洞和弯道的不同结果。`cleared` 要求背景回波恢复后到达，`unseen` 要求没有新空闲证据时保持停车并结束任务。**1 m 等宽直角弯在本轮闭环中未通过。** 不要把网页规划成功当成实机能转过去的保证。
+[直角弯分模块复测](docs/CORNER_TESTS.md)包含新旧轨迹图和复现命令。净宽 1 m 的平地单个直角弯在 PC 合成场景中 42/42 次到达，出口突然封死时 4/4 次停车报 `STALLED`。最紧的一次通过仅剩约 2.6 cm 保护框间隙，实车先从宽弯低风险场地复测。楼梯平台、连续弯和带突出物的门框需要单独验证。
+
+[上一版窄通道与停车后复测](docs/PASSAGE_TESTS.md)保留直廊、偏心起步、门洞和旧版弯道基线。`cleared` 要求背景回波恢复后到达，`unseen` 要求没有新空闲证据时保持停车并结束任务。
 
 自有路线用下方命令。默认输出 `data/sim_outputs/路线名_metrics.json`。模型为一阶速度滞后的运动学质点，不能模拟爬楼、侧滑、真实视场或机载负载。`sim-demo3d` 是开环演示，`sim-2d` 是 Mode 1，均不能代替 M20 验收。
 

@@ -101,6 +101,57 @@ public:
     return end - progress_;
   }
 
+  // A target position and tangent alone need not describe the intervening
+  // bend. Keep the ordered geometry when the live map allows it.
+  bool flatBend(double length, double window) const
+  {
+    const double s0 = std::max(0., progress_ - std::max(.5, window));
+    const double s1 = std::min(arc_.back(), progress_ + length + window);
+    const Point origin = at(s0);
+    const Point d = at(s1) - origin;
+    if (d.norm() < 0.6 || std::abs(d.z()) > 0.05) return false;
+    double deviation = 0.;
+    for (size_t i = segment(s0) + 1; i < arc_.size() && arc_[i] < s1; ++i)
+    {
+      const Point offset = points_[i] - origin;
+      if (std::abs(offset.z()) > 0.05) return false;
+      deviation = std::max(deviation, (offset - d * offset.dot(d) / d.squaredNorm()).norm());
+    }
+    return deviation > 0.075;
+  }
+
+  Point rounded(double offset, double window) const
+  {
+    const double s = std::clamp(progress_ + offset, 0., arc_.back());
+    window = std::min({window, s, arc_.back() - s});
+    Point result = Point::Zero();
+    for (int i = -8; i <= 8; ++i)
+      result += at(s + window * i / 8.);
+    return result / 17.;
+  }
+
+  // Estimate curvature over the footprint, not between adjacent grid points.
+  double peakCurvature(double length, double span) const
+  {
+    double peak = 0.;
+    if (!(span > 0.)) return peak;
+    const double end = std::min(remaining(), length + span);
+    for (double s = 0.; s + 2.*span <= end; s += span/2.)
+    {
+      // Use the same kernel for all three samples. Shrinking it at just
+      // one endpoint creates artificial curvature even on a circular arc.
+      const double w = std::max(0., std::min({span, progress_+s, remaining()-s-2.*span}));
+      const Point a = rounded(s, w);
+      const Point b = rounded(s + span, w);
+      const Point c = rounded(s + 2.*span, w);
+      const Point u = b-a, v = c-b;
+      const double denom = u.norm()*v.norm()*(c-a).norm();
+      if (denom > 1e-6)
+        peak = std::max(peak, 2.*std::abs(u.x()*v.y() - u.y()*v.x())/denom);
+    }
+    return peak;
+  }
+
   Point ahead(double dist) const { return at(progress_ + dist); }
 };
 }

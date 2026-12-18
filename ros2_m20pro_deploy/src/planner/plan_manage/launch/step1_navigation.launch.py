@@ -641,6 +641,7 @@ def _setup(context):
                 {
                     **common,
                     "fsm.navi_mode": navi_mode,
+                    "fsm.bend_yaw_limit": max_vyaw if is_real else 0.0,
                     "grid_map.frame_id": map_frame_id,
                     "grid_map.sensor_type": "lidar",
                     "grid_map.body_height": body_height,

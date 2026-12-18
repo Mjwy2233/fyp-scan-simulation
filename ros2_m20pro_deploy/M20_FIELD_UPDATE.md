@@ -1,6 +1,8 @@
 # M20 现场复测说明 · 2026-12-18
 
-**窄路补测**　相对 `500518d`，更新了局部射线、停车复查、Mode 3 重试和网页细栅格回退。涉及 `plan_env`，升级须完整 `./scripts/m20_gos.sh build`。PC 回归更新为 70 项通过，另有 6 项 CPU 和启动脚本测试。合成 1 m 直廊与门洞闭环到达，1 m 等宽直角弯仍会停在转角前。详见[逐场景结果与复现步骤](docs/PASSAGE_TESTS.md)。
+**本轮平地弯道复测**　升级涉及 `bspline_opt` 和 `scan_planner`，按[操作手册](OPERATION_MANUAL.md)完整执行 `./scripts/m20_gos.sh build`，从网页重新联通。PC 合成 1 m 直角弯 42/42 次到达，另有 4 次动态封路均按预期停车，`colcon` 75 项通过。最小保护框间隙 25.8 mm，实车、楼梯平台和 RK3588 耗时待测。见[轨迹、对照组与复现步骤](docs/CORNER_TESTS.md)。
+
+**上一版窄路补测（`6f9edcc`）**　相对 `500518d`，更新了局部射线、停车复查、Mode 3 重试和网页细栅格回退。涉及 `plan_env`，升级须完整 `./scripts/m20_gos.sh build`。PC 回归更新为 70 项通过，另有 6 项 CPU 和启动脚本测试。合成 1 m 直廊与门洞闭环到达，1 m 等宽直角弯仍会停在转角前。详见[逐场景结果与复现步骤](docs/PASSAGE_TESTS.md)。
 
 **前次补测**　请从[新版操作手册](OPERATION_MANUAL.md)升级。见[系统链路图与分核](docs/ARCHITECTURE.md)。新增 CPU 分组、跨 DDS 诊断和网页到速度出口的空跑检查。以下原始回归数字保留用于对照。
 

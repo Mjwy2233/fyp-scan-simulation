@@ -630,6 +630,9 @@ def _line_of_sight_free(grid, p0, p1):
     blocked = grid["inflated"]
     x, y = _world_to_grid(grid, *p0)
     ex, ey = _world_to_grid(grid, *p1)
+    if not (0 <= x < blocked.shape[1] and 0 <= y < blocked.shape[0]
+            and 0 <= ex < blocked.shape[1] and 0 <= ey < blocked.shape[0]):
+        return False
     res = grid["resolution"]
     u = (p0[0] - grid["x_min"]) / res
     v = (p0[1] - grid["y_min"]) / res
@@ -977,7 +980,7 @@ def _deduplicate_3d_waypoints(pts, min_dist=0.35):
         # Only collapse short collinear joins. Deleting a short bend can
         # reconnect the two sides of a wall that A* just routed around.
         nxt = pts[i + 1]
-        if d >= min_dist or d + math.dist(pt, nxt) - math.dist(out[-1], nxt) > 0.001:
+        if d >= min_dist or d + math.dist(pt, nxt) - math.dist(out[-1], nxt) > 1e-6:
             out.append(pt)
     last_distance = math.dist(out[-1], pts[-1])
     if len(out) > 1 and (last_distance < 0.05 or
@@ -1002,8 +1005,8 @@ def _nearest_floor_index(floors, z_val):
     return best_i
 
 
-def _refine_floor_path(cache, start, goal, z, band, radius, spacing):
-    """Retry a failed coarse search locally. Keep the physical radius and floor test."""
+def _local_floor_grid(cache, start, goal, z, band, radius):
+    """Bounded fine grid with the same physical radius and floor test."""
     # Cap both raster work and A* on the GOS. Keep the search away from crop
     # edges so a missing wall beyond the submap cannot manufacture a bypass.
     low = np.minimum(start, goal) - 2.
@@ -1023,9 +1026,10 @@ def _refine_floor_path(cache, start, goal, z, band, radius, spacing):
     ys = grid["y_min"] + (np.arange(grid["height"]) + .5) * grid["resolution"]
     grid["inflated"][:, (xs < low[0]+.8) | (xs > high[0]-.8)] = True
     grid["inflated"][(ys < low[1]+.8) | (ys > high[1]-.8), :] = True
-    path, error = plan_2d_astar_path(grid, start, goal, spacing, max_expansions=12000)
-    if error:
-        return None
+    return grid
+
+
+def _metric_edges_clear(grid, path, radius):
     # A diagonal passing two cell corners can still cut inside the requested
     # metric clearance. Check the actual resampled edges against the returns.
     obs = grid["obstacle_xy"]
@@ -1034,7 +1038,122 @@ def _refine_floor_path(cache, start, goal, z, band, radius, spacing):
         x, y = obs[:, 0] - float(a[0]), obs[:, 1] - float(a[1])
         t = np.clip((x*dx+y*dy)/max(1e-12, dx*dx+dy*dy), 0., 1.)
         if np.any((x-t*dx)**2 + (y-t*dy)**2 < radius**2):
-            return None
+            return False
+    return True
+
+
+def _corridor_direction(points, origin, direction):
+    """Refine the grid heading only if wall samples support a straight run."""
+    normal = np.array([-direction[1], direction[0]])
+    forward, side = (points-origin) @ direction, (points-origin) @ normal
+    slopes, intercepts = [], []
+    for sign in (1, -1):
+        mask = (forward > 0.) & (forward < 1.) & (side*sign > .3) & (side*sign < .85)
+        x, y = forward[mask], side[mask]
+        if len(x) < 6 or np.ptp(x) < .55:
+            continue
+        mx, my = x.mean(), y.mean()
+        x, y = x-mx, y-my
+        slope = (x @ y) / (x @ x)
+        if abs(slope) < .20 and np.std(y-slope*x) < .025:
+            slopes.append(slope)
+            intercepts.append(my - slope*mx)
+    if not slopes:
+        return origin, direction
+    slope = float(np.mean(slopes))
+    # A slight initial lateral error should not offset the entire bend.
+    if len(slopes) == 2 and abs(slopes[0]-slopes[1]) < .05:
+        origin = origin + np.clip(np.mean(intercepts), -.12, .12)*normal
+    return origin, (direction + slope*normal) / math.hypot(1., slope)
+
+
+def _fit_floor_bend(cache, path, z, band, radius, spacing, grid=None):
+    """Round one continuous turn between pinned user points using measured clearance."""
+    if len(path) < 3 or len(path) > 32:
+        return path
+    xy = np.asarray(path, dtype=float)
+    edges = np.diff(xy, axis=0)
+    lengths = np.linalg.norm(edges, axis=1)
+    if min(lengths) < 1e-4:
+        return path
+    a, b = xy[0], xy[-1]
+    # Measure direction over a run, so an individual grid step cannot
+    # define the tangent. The original user-specified endpoints stay pinned.
+
+    def first_run(pts):
+        rel = pts[1:] - pts[0]
+        dist = np.linalg.norm(rel, axis=1)
+        i = np.argmax(dist >= .60)
+        return rel[i] / dist[i]
+
+    entry, back = first_run(xy), first_run(xy[::-1])
+    if abs(entry @ back) > .82:
+        return path
+    if grid is None:
+        grid = _local_floor_grid(cache, xy.min(axis=0), xy.max(axis=0), z, band, radius)
+    if grid is None:
+        return path
+    hits = grid["obstacle_xy"]
+    if not len(hits) or len(hits) > 60000:
+        return path
+    source, u = _corridor_direction(hits, a, entry)
+    dest, reverse = _corridor_direction(hits, b, back)
+    v = -reverse
+    cosine = float(u @ v)
+    if abs(cosine) > .9:
+        return path
+    # The entry and exit lines meet at a virtual vertex. No assumption about
+    # a map axis, turn direction or corridor width.
+    arm_a, arm_b = np.linalg.solve(np.column_stack((u, v)), dest-source)
+    if min(arm_a, arm_b) < .85 or arm_a+arm_b > 1.35*lengths.sum():
+        return path
+    vertex = source + arm_a*u
+    if np.linalg.norm(xy-vertex, axis=1).min() > .85:
+        return path
+    # Limit replacement to one elbow. Do not bridge two separate turns.
+
+    def deviation(origin, axis, span):
+        vec = xy - origin
+        return np.linalg.norm(vec - np.clip(vec @ axis, 0., span)[:, None]*axis, axis=1)
+
+    if np.max(np.minimum(deviation(source, u, arm_a), deviation(dest, -v, arm_b))) > .40:
+        return path
+    nearby = hits[np.all(np.abs(hits-vertex) < 2.2, axis=1)]
+    if not len(nearby):
+        return path
+    # Use representative returns only for scoring. The final metric veto
+    # below always sees every original obstacle, including isolated points.
+    _, ids = np.unique(np.floor(nearby/.025).astype(np.int32), axis=0, return_index=True)
+    sample = nearby[ids]
+    if len(sample) > 2500:
+        return path
+    theta = math.acos(cosine)
+    tangent = math.tan(theta/2)
+    t = np.linspace(0., theta, 41)[:, None]
+    normal = (v - cosine*u) / math.sin(theta)
+    forward = np.cos(t)*u + np.sin(t)*normal
+    cx, cy = forward[:, :1], forward[:, 1:]
+    unit_arc = np.sin(t)*u + (1.-np.cos(t))*normal
+    xy_scores = []
+    for cut in np.linspace(.90*min(arm_a, arm_b, 1.45), .30, 13):
+        r = cut / tangent
+        start = vertex - cut*u
+        if (np.linalg.norm(a-source) > .03 or np.linalg.norm(b-dest) > .03) and min(arm_a, arm_b)-cut < .50:
+            continue
+        points = start + r*unit_arc
+        dx, dy = (sample[None, :, :] - points[:, None, :]).transpose(2, 0, 1)
+        # Same padded M20 footprint as the live guard. Only a ranking
+        # heuristic here. The static route and live spline checks still apply.
+        margin = np.maximum(np.abs(dx*cx + dy*cy)-.49, np.abs(dy*cx - dx*cy)-.33).min()
+        if margin > 0.:
+            xy_scores.append((float(margin), points))
+    for _, points in sorted(xy_scores, key=lambda x: -x[0]):
+        poly = [tuple(a)] + list(map(tuple, points[::5])) + [tuple(b)]
+        if not all(_line_of_sight_free(grid, x, y) for x, y in zip(poly, poly[1:])):
+            continue
+        route = resample_polyline_2d(poly, spacing)
+        if _metric_edges_clear(grid, route, radius):
+            return route
     return path
 
 
@@ -1050,11 +1169,17 @@ def _plan_floor_xy(cache, a, b, z, band, resolution, radius, spacing, use_astar,
     grid = cache.grid(z, resolution, radius, band)
     path, err = plan_2d_astar_path(grid, start, goal, spacing)
     if not err:
+        if abs(a[2]-b[2]) < .05:
+            path = _fit_floor_bend(cache, path, z, band, radius, spacing)
         return path, None
     if resolution > .05:
-        refined = _refine_floor_path(cache, start, goal, z, band, radius, spacing)
-        if refined:
-            return refined, None
+        fine = _local_floor_grid(cache, start, goal, z, band, radius)
+        if fine is not None:
+            refined, problem = plan_2d_astar_path(fine, start, goal, spacing, max_expansions=12000)
+            if not problem and _metric_edges_clear(fine, refined, radius):
+                if abs(a[2]-b[2]) < .05:
+                    refined = _fit_floor_bend(cache, refined, z, band, radius, spacing, fine)
+                return refined, None
     if not allow_doorway_fallback:
         return None, f"{label} 2D A* 规划失败: {err}"
     # Compatibility preview only. Never present a failed search as a straight connection.

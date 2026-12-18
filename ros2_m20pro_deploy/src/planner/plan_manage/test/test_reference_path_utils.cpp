@@ -125,4 +125,38 @@ TEST(M20Route, ShortensBeforeLandingAndTracksBothDirections)
   }
 }
 
+TEST(M20Route, RestrictsSmoothedCandidateToFlatTurns)
+{
+  scan_planner::M20Route route;
+  route.reset({{0.,0.,0.}, {1.,0.,0.}, {2.,0.,0.}}, 0.);
+  EXPECT_FALSE(route.flatBend(2., .22));
+  EXPECT_NEAR(route.peakCurvature(2., .22), 0., 1e-8);
+  route.reset({{0.,0.,0.}, {1.,0.,0.}, {1.,1.,.2}}, 0.);
+  EXPECT_FALSE(route.flatBend(2., .22));
+  route.reset({{0.,0.,0.}, {1.,0.,0.}, {1.,1.,0.}}, 0.);
+  EXPECT_TRUE(route.flatBend(2., .22));
+  EXPECT_LT(route.rounded(1., .22).x(), 1.);
+  EXPECT_GT(route.rounded(1., .22).y(), 0.);
+  EXPECT_NEAR(route.rounded(0., .22).norm(), 0., 1e-9);
+  EXPECT_NEAR((route.rounded(2., .22)-Eigen::Vector3d(1.,1.,0.)).norm(), 0., 1e-9);
+}
+
+TEST(M20Route, CurvatureDependsOnGeometryAndNotTurnSign)
+{
+  for (double radius : {0.65, 1.15})
+    for (double sign : {-1., 1.})
+    {
+      std::vector<Eigen::Vector3d> pts;
+      for (int i = 0; i <= 60; ++i)
+      {
+        const double theta = i * std::acos(-1.) / 120.;
+        pts.emplace_back(radius*std::sin(theta), sign*radius*(1.-std::cos(theta)), 0.);
+      }
+      scan_planner::M20Route route;
+      route.reset(pts, 0.);
+      EXPECT_TRUE(route.flatBend(route.remaining(), .22));
+      EXPECT_NEAR(route.peakCurvature(route.remaining(), .22), 1./radius, .12);
+    }
+}
+
 }  // namespace

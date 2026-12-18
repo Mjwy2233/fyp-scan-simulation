@@ -50,6 +50,7 @@ namespace scan_planner
     planning_horizon_ = load_parameter<double>(node_, "fsm.planning_horizon", -1.0);
     emergency_time_ = load_parameter<double>(node_, "fsm.emergency_time", 1.0);
     collision_replan_sec_ = load_parameter<double>(node_, "fsm.collision_replan_sec", 0.0);
+    bend_yaw_limit_ = load_parameter<double>(node_, "fsm.bend_yaw_limit", 0.0);
     if (collision_replan_sec_ > 0.0 && collision_replan_sec_ < emergency_time_)
       throw std::invalid_argument("Collision replan time must cover the emergency stop window");
     enable_fail_safe_ = load_parameter<bool>(node_, "fsm.fail_safe", true);
@@ -370,7 +371,9 @@ namespace scan_planner
     for (int i = 1; i <= steps; ++i)
     {
       const Eigen::Vector3d b = spline.evaluateDeBoorT(start + (duration - start) * i / steps);
-      const double yaw = estimateYawFromSegment(a, b);
+      const double yaw = (i == steps && (b-a).head<2>().norm() < 0.0001)
+          ? estimateYawFromSegment(spline.evaluateDeBoorT(std::max(start, duration - 0.2)), b)
+          : estimateYawFromSegment(a, b);
       if (!withinReferenceCorridor(b, reference_route_, max_detour_xy_, max_detour_z_) ||
           planner_manager_->grid_map_->getInflateOccupancy(a, yaw) != 0 ||
           (i == steps && planner_manager_->grid_map_->getInflateOccupancy(b, yaw) != 0))
@@ -1021,7 +1024,10 @@ namespace scan_planner
 
       Eigen::Vector3d pos = info->position_traj_.evaluateDeBoorT(t);
       Eigen::Vector3d pos_next = info->position_traj_.evaluateDeBoorT(std::min(t + time_step, info->duration_));
-      if (map->getInflateOccupancy(pos, estimateYawFromSegment(pos, pos_next)))
+      const double yaw = (ordered_route_ && t > 0.2 && (pos_next-pos).head<2>().norm() < 0.0001)
+          ? estimateYawFromSegment(info->position_traj_.evaluateDeBoorT(t - 0.2), pos_next)
+          : estimateYawFromSegment(pos, pos_next);
+      if (map->getInflateOccupancy(pos, yaw))
       {
         if (stop_before_replan_ && t - t_cur <= emergency_time_)
         {
@@ -1076,13 +1082,66 @@ namespace scan_planner
     }
   }
 
+  bool SCANReplanFSM::tryFlatBend()
+  {
+    const double length = std::min(planning_horizon_, route_.remaining());
+    const double window = std::clamp(self_double_cylinder_offset_, .15, .35);
+    const auto& limits = planner_manager_->pp_;
+    if (!(length >= 0.8 && length <= 4. && limits.max_vel_ > 0. && limits.max_acc_ > 0. &&
+          bend_yaw_limit_ > 0.) || !route_.flatBend(length, window) ||
+        (route_.ahead(0.) - start_pt_).norm() > 0.28) return false;
+    auto pt = [&](double s) { return route_.rounded(s, window); };
+    const double step = 0.04;
+    const Eigen::Vector3d tangent = (pt(step) - pt(0.)).normalized();
+    const double from = std::clamp(tangent.dot(start_pt_ - pt(0.)), -0.12, 0.22);
+    const Eigen::Vector3d bias = start_pt_ - pt(from);
+    // Leave some yaw authority for tracking error. Speed is set by both
+    // angular speed (v*k) and centripetal acceleration (v*v*k).
+    const double k = std::max(.01, route_.peakCurvature(length, window));
+    const double v = std::min({limits.max_vel_, .90*bend_yaw_limit_/k, std::sqrt(limits.max_acc_/k)});
+    if (v < .15) return false;  // below the chassis dead zone
+    const double v0 = std::clamp(start_vel_.dot(tangent), 0., planner_manager_->pp_.max_vel_);
+    const double v1 = length >= route_.remaining() - 1e-4 ? 0. : v;
+    const double dist = length - from;
+    const double duration = dist / v + (std::max(0., v - v0) + (v - v1)) /
+                            (2. * planner_manager_->pp_.max_acc_);
+    if (!std::isfinite(duration) || duration > 20. || std::max(v0,v1)*duration > 2.8*dist)
+      return false;
+    const int n = std::max(6, static_cast<int>(std::ceil(duration / 0.33)));
+    const double dt = duration / n;
+    Eigen::MatrixXd controls(3, n + 3);
+    for (int i = 0; i <= n; ++i)
+    {
+      const double u = i / double(n);
+      const double s = dist * u*u*(3. - 2.*u) +
+                       duration * u*(1.-u) * (v0*(1.-u) - v1*u);
+      const double b = std::clamp(s / 0.60, 0., 1.);
+      controls.col(i+1) = pt(from + s) + bias * (1. - b*b*(3. - 2.*b));
+    }
+    // Uniform cubic boundary equations enforce the actual position,
+    // velocity and acceleration of the previous spline at the splice.
+    controls.col(1) = start_pt_ - (dt * dt / 6.) * start_acc_;
+    controls.col(0) = start_pt_ - dt * start_vel_ + (dt * dt / 3.) * start_acc_;
+    controls.col(2) = start_pt_ + dt * start_vel_ + (dt * dt / 3.) * start_acc_;
+    if (v1 == 0.) controls.col(n) = controls.col(n+1);
+    controls.col(n+2) = 2. * controls.col(n+1) - controls.col(n);
+    UniformBspline curve(controls, 3, dt);
+    if (!planner_manager_->tryReferenceSpline(curve)) return false;
+    local_target_pt_ = pt(length);
+    RCLCPP_INFO(node_->get_logger(), "M20 reference bend %.2fm, %.2fs, curvature %.2f, cruise %.2f", dist, duration, k, v);
+    return true;
+  }
+
   bool SCANReplanFSM::callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj)
   {
 
-    getLocalTarget();
-
-    bool plan_success =
-        planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj);
+    bool plan_success = ordered_route_ && !flag_randomPolyTraj && tryFlatBend();
+    if (!plan_success)
+    {
+      getLocalTarget();
+      plan_success = planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_,
+          local_target_vel_, (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj);
+    }
     have_new_target_ = false;
 
     cout << "final_plan_success=" << plan_success << endl;
@@ -1228,11 +1287,15 @@ namespace scan_planner
         }
       }
       local_target_vel_.setZero();
-      if (route_.remaining() - ahead > 0.35)
+      const double after = route_.remaining() - ahead;
+      if (after > 0.02)
       {
+        // Do not impose a stop on a moving local horizon just before the
+        // actual endpoint. Preserve room to brake along the remaining arc.
         const Eigen::Vector3d dir = route_.ahead(ahead + 0.18) - route_.ahead(ahead - 0.18);
-        if (dir.norm() > 1e-4)
-          local_target_vel_ = dir.normalized() * max_vel * std::clamp(ahead / planning_horizon_, 0.45, 1.0);
+        const double cruise = max_vel * std::clamp(ahead / planning_horizon_, 0.45, 1.0);
+        if (dir.norm() > 1e-4 && max_acc > 0.)
+          local_target_vel_ = dir.normalized() * std::min(cruise, std::sqrt(2.*max_acc*after));
       }
       return;
     }

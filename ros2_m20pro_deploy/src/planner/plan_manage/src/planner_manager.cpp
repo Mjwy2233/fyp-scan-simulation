@@ -507,6 +507,15 @@ namespace scan_planner
     local_data_.traj_id_ += 1;
   }
 
+  bool SCANPlannerManager::tryReferenceSpline(UniformBspline &curve)
+  {
+    if (!accept_candidate || !checkDynamicFeasibility(curve) || !accept_candidate(curve))
+      return false;
+    updateTrajInfo(curve, node_->now());
+    continuous_failures_count_ = 0;
+    return true;
+  }
+
   bool SCANPlannerManager::checkDynamicFeasibility(UniformBspline position_traj)
   {
     UniformBspline vel_traj = position_traj.getDerivative();

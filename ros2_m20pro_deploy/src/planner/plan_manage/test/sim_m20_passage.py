@@ -18,11 +18,12 @@ import yaml
 from benchmark_m20_routes import editor
 
 
-def scene(kind, width, phase):
+def scene(kind, width, phase, approach=2., departure=2.):
     """Return PCD, solid wall rectangles, ground start, goal XY and initial yaw."""
     h = width / 2
-    far = 13. if kind == "long" else 4.
-    x, y = np.meshgrid(np.arange(-1., far+.01, .075), np.arange(-2., 3.01, .075))
+    far = 13. if kind == "long" else (approach + 2. if kind == "corner" else 4.)
+    top = departure + 1. if kind == "corner" else 3.
+    x, y = np.meshgrid(np.arange(-1., far+.01, .075), np.arange(-2., top+.01, .075))
     floor = np.c_[x.ravel(), y.ravel(), np.full(x.size, -.5)]
     start, end, yaw = (0., phase, -.5), (far-1., phase), 0.
     walls = [(-1., -2., far, phase-h), (-1., phase+h, far, 3.)]
@@ -32,8 +33,9 @@ def scene(kind, width, phase):
             start, end = (0., phase-.40, -.5), (3., phase+.40)
             yaw = math.atan2(.8, 3.)
     elif kind == "corner":
-        walls = [(-1., -2., 4., phase-h), (2.+h, phase-h, 4., 3.), (-1., phase+h, 2.-h, 3.)]
-        end = (2., 2.+phase)
+        walls = [(-1., -2., far, phase-h), (approach+h, phase-h, far, top),
+                 (-1., phase+h, approach-h, top)]
+        end = (approach, departure+phase)
     elif kind == "offset":
         start = (0., phase+.10, -.5)
     elif kind == "yaw":
@@ -46,7 +48,7 @@ def scene(kind, width, phase):
                         & (floor[:, 1] >= y0) & (floor[:, 1] <= y1))]
         for a, b, c, d in [(x0, y0, x1, y0), (x0, y1, x1, y1),
                            (x0, y0, x0, y1), (x1, y0, x1, y1)]:
-            if (a == c and a in (-1., far)) or (b == d and b in (-2., 3.)):
+            if (a == c and a in (-1., far)) or (b == d and b in (-2., top)):
                 continue
             t, z = np.meshgrid(np.linspace(0., 1., math.ceil(math.hypot(c-a, d-b)/.05)+1),
                                np.arange(-.5, .81, .05))
@@ -54,9 +56,14 @@ def scene(kind, width, phase):
     return np.vstack([floor, *blocks]).astype("<f4"), walls, start, end, yaw
 
 
-def oriented_scene(kind, width, phase, degrees):
+def oriented_scene(kind, width, phase, degrees, right=False, approach=2., departure=2., offset=0.):
     """Rotate the map and route. Wall rectangles stay in the test scene's local frame."""
-    points, walls, start, end, yaw = scene(kind, width, phase)
+    points, walls, start, end, yaw = scene(kind, width, phase, approach, departure)
+    if right:
+        points[:, 1] = 2*phase-points[:, 1]
+        end = (end[0], 2*phase-end[1])
+        walls = [(a, 2*phase-d, c, 2*phase-b) for a, b, c, d in walls]
+    start = (start[0], start[1]+offset, start[2])
     if not degrees:
         return points, walls, start, end, yaw
     if kind in ("unseen", "cleared", "persistent"):
@@ -126,16 +133,20 @@ def corner_reference(phase, radius):
             + [[2., 1.+phase+radius/2, -.5], [2., 2.+phase, -.5]])
 
 
-def run(kind, width, phase, directory, degrees=0., arc_radius=None):
+def run(kind, width, phase, directory, degrees=0., arc_radius=None, *, right=False,
+        approach=2., departure=2., offset=0., heading=0., block_exit=False):
     import sim_mode3_route as sim
 
-    points, walls, start, end, yaw = oriented_scene(kind, width, phase, degrees)
+    points, walls, start, end, yaw = oriented_scene(kind, width, phase, degrees, right, approach, departure, offset)
+    yaw += math.radians(heading)
     if arc_radius is not None:
         route = corner_reference(phase, arc_radius)
         error = editor.execution_route_error(editor.PlanningCache(points), route)
     else:
         route, error = plan(points, start, end)
     result = dict(case=kind, width=width, phase=phase, degrees=degrees, route=route, arc_radius=arc_radius)
+    if kind == "corner":
+        result.update(right=right, approach=approach, departure=departure, offset=offset, heading=heading)
     if error:
         return dict(result, status="editor_veto", error=error)
     n = len(points)
@@ -146,11 +157,31 @@ def run(kind, width, phase, directory, degrees=0., arc_radius=None):
     path.write_text(yaml.safe_dump(dict(waypoints=np.array(route).ravel().tolist())))
     args = SimpleNamespace(pcd=str(pcd), route=str(path), zones_json="", body_height=.5,
                            max_vx=.55, max_vy=.35, max_vyaw=.55, planning_horizon=2.4,
-                           z_up=.1, max_time=24. if kind == "corner" else 16.,
+                           z_up=.1, max_time=max(24., 12.+3.5*(approach+departure)) if kind == "corner" else 16.,
                            with_bridge=True, clear_door_radius=0.)
     poses = []
     crop = sim.PcdEnvironment.crop_base_link_lidar
     obstructed = kind in ("unseen", "cleared", "persistent")
+    triggered = []
+    if block_exit:
+        # A barrier absent from the prior map appears once the turn starts.
+        # Report clearance against the entire solid barrier, not just returns.
+        wall_y = phase + (-1. if right else 1.)
+        walls.append((approach-width/2, wall_y, approach+width/2, wall_y))
+        normal_crop = crop
+
+        def barrier(env, x, y, z, angle, **kwargs):
+            pts = normal_crop(env, x, y, z, angle, **kwargs)
+            if x < approach-.55 and not triggered:
+                return pts
+            if not triggered:
+                triggered.append(x)
+            dx = np.arange(-width/2, width/2+.001, .025)+approach-x
+            dy = wall_y-y
+            c, s = math.cos(angle), math.sin(angle)
+            hits = np.c_[c*dx+s*dy, -s*dx+c*dy, np.full_like(dx, -z)]
+            return np.vstack((pts, hits.astype(np.float32)))
+        crop = barrier
     if kind == "long":
         args.max_time = 42.
     if obstructed:
@@ -161,6 +192,10 @@ def run(kind, width, phase, directory, degrees=0., arc_radius=None):
     with patch.object(sim.PcdEnvironment, "crop_base_link_lidar", crop):
         summary, _, _, _, _ = sim.run_ros2_mode3_simulation(
             args, initial_yaw=yaw, observe_pose=lambda *p: poses.append(p), log_dir=directory)
+    if kind == "corner":
+        events = (directory/"sim_mode3_planner.log").read_text(errors="replace")
+        result["bend_splines"] = events.count("M20 reference bend")
+        result["splines"] = events.count("final_plan_success=1")
     if obstructed:
         events = (directory/"sim_mode3_planner.log").read_text(errors="replace")
         result["recheck"] = " REOBSERVING" in events
@@ -174,6 +209,10 @@ def run(kind, width, phase, directory, degrees=0., arc_radius=None):
     gap = min(separation(x, y, angle, w) for _, x, y, angle in poses for w in walls)
     body = min(separation(x, y, angle, w, .41, .253) for _, x, y, angle in poses for w in walls)
     reached = summary["ok"] and gap > 0.
+    if block_exit:
+        result["block_exit"] = True
+        result["trigger"] = triggered[0] if triggered else None
+        result["expected"] = bool(triggered and gap > 0 and summary["planner_status"] == "STALLED")
     if obstructed:
         # Verify safe behavior separately from whether the robot reached the goal.
         if kind == "cleared":
@@ -199,7 +238,22 @@ def main():
     parser.add_argument("--check", action="store_true",
                         help="Fail if no arrival, or unexpected behavior in an obstruction case")
     parser.add_argument("--sweep", action="store_true", help="editor only, 10 grid alignments per width")
+    parser.add_argument("--block-exit", action="store_true", help="Inject an unmapped exit barrier mid-turn")
+    parser.add_argument("--right", action="store_true", help="Mirror the corner across the approach")
+    parser.add_argument("--approach", type=float, default=2.)
+    parser.add_argument("--departure", type=float, default=2.)
+    parser.add_argument("--offset", type=float, default=0., help="Initial lateral error in meters")
+    parser.add_argument("--heading", type=float, default=0., help="Initial yaw error in degrees")
     args = parser.parse_args()
+    if args.block_exit and (args.kind != "corner" or args.arc_radius is not None or args.degrees
+                            or args.sweep or args.departure < 1.6):
+        parser.error("An exit barrier requires a nonrotated editor corner with departure >= 1.6 m")
+    custom = args.right or args.approach != 2. or args.departure != 2. or args.offset or args.heading
+    if custom and (args.kind != "corner" or args.arc_radius is not None):
+        parser.error("Use corner variations only on the editor's corner route")
+    if not (1. <= args.approach <= 6. and 1. <= args.departure <= 6. and
+            abs(args.offset) < .25 and abs(args.heading) <= 30.):
+        parser.error("Check corner dimensions and initial errors")
     if args.arc_radius is not None and (args.kind != "corner" or args.sweep or args.degrees
                                         or not .2 <= args.arc_radius <= 1.5):
         parser.error("Use --arc-radius 0.2..1.5 only for the unrotated corner without --sweep")
@@ -216,7 +270,8 @@ def main():
         if args.sweep:
             passed = 0
             for i in range(10):
-                data, _, start, end, _ = oriented_scene(args.kind, width, .002+i*.01, args.degrees)
+                data, _, start, end, _ = oriented_scene(
+                    args.kind, width, .002+i*.01, args.degrees, args.right, args.approach, args.departure, args.offset)
                 path, error = plan(data, start, end)
                 passed += bool(path) and not error
             print(f"{args.kind} {width:.2f} m: {passed}/10")
@@ -224,7 +279,9 @@ def main():
                 raise SystemExit(1)
         else:
             with tempfile.TemporaryDirectory() as root:
-                result = run(args.kind, width, args.phase, Path(root), args.degrees, args.arc_radius)
+                result = run(args.kind, width, args.phase, Path(root), args.degrees, args.arc_radius,
+                             right=args.right, approach=args.approach, departure=args.departure,
+                             offset=args.offset, heading=args.heading, block_exit=args.block_exit)
                 print("RESULT", json.dumps(result, ensure_ascii=False), flush=True)
                 if args.check and not result.get("expected", result.get("ok", False)):
                     raise SystemExit(1)
