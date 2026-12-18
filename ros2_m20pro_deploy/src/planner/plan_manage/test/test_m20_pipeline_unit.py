@@ -1280,3 +1280,52 @@ def test_newer_peer_does_not_replace_field_data(tmp_path):
     assert app.sync_maps_from_peers() == {"copied_maps": ["b.pcd"], "copied_routes": []}
     assert all((field / name).read_text() == "field" for name in names)
     assert (field / "b.pcd").read_text() == "new"
+
+
+def test_narrow_floor_retry_preserves_wall_and_support_checks(monkeypatch):
+    monkeypatch.syspath_prepend(os.path.dirname(__file__))
+    from sim_m20_passage import scene
+
+    def plan(data, start, goal):
+        cache = MAP_EDITOR.PlanningCache(data)
+        return MAP_EDITOR._plan_floor_xy(cache, start, goal, -.5, (-3.3, 3.3),
+                                         .10, .35, 1., True, False, [], "test")
+
+    for phase in (.002, .017, .032, .075):
+        for kind in ("straight", "offset", "door"):
+            cloud, _, start, goal, _ = scene(kind, 1., phase)
+            path, error = plan(cloud, start, (*goal, -.5))
+            assert not error and path[0] == pytest.approx(start[:2]) and path[-1] == pytest.approx(goal)
+    for kind in ("straight", "door"):
+        cloud, _, start, goal, _ = scene(kind, .66, .017)
+        assert plan(cloud, start, (*goal, -.5))[1]
+    cloud, _, start, goal, _ = scene("offset", 1., .017)
+    # Removing floor support and closing the entire width must both veto.
+    no_support = cloud[(cloud[:, 0] < 1.) | (cloud[:, 0] > 2.) | (cloud[:, 2] > -.4)]
+    assert plan(no_support, start, (*goal, -.5))[1]
+    wall = np.array([[1.5, y, 0.] for y in np.arange(-.5, .55, .04)])
+    assert plan(np.vstack((cloud, wall)), start, (*goal, -.5))[1]
+
+
+def test_rotation_sweeps_the_side_wall_before_a_quarter_turn(monkeypatch):
+    monkeypatch.syspath_prepend(os.path.dirname(__file__))
+    from sim_m20_passage import separation
+
+    wall = (-2., .50, 2., 2.)
+    assert separation(0., 0., math.radians(15.), wall) > .05
+    assert separation(0., .10, 0., wall) > .06
+    assert separation(0., .10, math.radians(10.), wall) < 0.
+    assert separation(0., 0., math.radians(45.), wall) < 0.
+
+
+def test_spline_probe_humble_and_reader_matching():
+    probe = types.SimpleNamespace(spline_sub=object(),
+                                  count_publishers=lambda topic: int(topic == "/planning/bspline"))
+    assert FIELD_DIAG._spline_publisher_visible(probe)
+    probe.count_publishers = lambda _: 0
+    assert not FIELD_DIAG._spline_publisher_visible(probe)
+    probe.spline_sub = types.SimpleNamespace(get_publisher_count=lambda: 1)
+    assert FIELD_DIAG._spline_publisher_visible(probe)
+    probe.count_publishers = lambda _: 1
+    probe.spline_sub.get_publisher_count = lambda: 0
+    assert not FIELD_DIAG._spline_publisher_visible(probe)

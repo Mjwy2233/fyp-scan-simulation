@@ -212,6 +212,15 @@ def run_chassis_check(duration):
     return 0 if ok else 1
 
 
+def _spline_publisher_visible(node):
+    # Humble has graph discovery but no Subscription.get_publisher_count().
+    # On either path the probe must still receive the actual spline to pass.
+    reader_count = getattr(node.spline_sub, "get_publisher_count", None)
+    if reader_count is not None:
+        return reader_count() > 0
+    return node.count_publishers("/planning/bspline") > 0
+
+
 def run_plan_check(duration, require_bspline=False):
     import rclpy
     from geometry_msgs.msg import Twist
@@ -255,8 +264,9 @@ def run_plan_check(duration, require_bspline=False):
             self.create_subscription(Twist, "/cmd_vel_dryrun", self._on_dryrun, 20)
             self.create_subscription(Bool, "/planning/go2_execution_frozen", self._on_frozen, 10)
             self.create_subscription(String, "/m20/bridge_status", self._on_bridge, 10)
+            self.spline_sub = None
             if Bspline is not None:
-                self.create_subscription(Bspline, "/planning/bspline", self._on_bspline, 10)
+                self.spline_sub = self.create_subscription(Bspline, "/planning/bspline", self._on_bspline, 10)
 
         def _on_odom(self, msg):
             p = msg.pose.pose.position
@@ -317,9 +327,22 @@ def run_plan_check(duration, require_bspline=False):
     rclpy.init()
     node = PlanProbe()
     t0 = time.monotonic()
+    announced = False
+    matched_since = None
     try:
         while rclpy.ok() and (time.monotonic() - t0) < duration:
             rclpy.spin_once(node, timeout_sec=0.05)
+            # A one-shot spline may be lost if sent while DDS is discovering
+            # the diagnostic reader. Announce the reader, never motion readiness.
+            if require_bspline and not announced and node.spline_sub is not None:
+                if not _spline_publisher_visible(node):
+                    matched_since = None
+                elif matched_since is None:
+                    matched_since = time.monotonic()
+                elif (time.monotonic() - matched_since >= .5 and node.odom_count
+                      and node.cloud_count and node.cmd_count and node.bridge_status):
+                    print("[SPLINE_LISTENER] 诊断节点已发现样条发布器，等待本次轨迹", flush=True)
+                    announced = True
     except KeyboardInterrupt:
         pass
     elapsed = max(1e-3, time.monotonic() - t0)

@@ -173,6 +173,7 @@ public:
   enum { INVALID_IDX = -10000 };
 
   // occupancy map management
+  void setFrontRecheck(bool enabled) { front_recheck_ = enabled; }
   void resetBuffer();
   void resetBuffer(Eigen::Vector3d min, Eigen::Vector3d max);
 
@@ -232,6 +233,9 @@ private:
   void updateOccupancyCallback();
   bool advanceObservationClock(std::int64_t cloud_ns);
   void fadeOccupancySlice();
+  void recheckFrontRays();
+  bool front_recheck_ = false;
+  std::uint32_t last_recheck_ms_ = 0;
   void visCallback();
 
   // main update process

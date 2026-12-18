@@ -2934,7 +2934,8 @@ function updateTopbarTelemetry() {
     const outcome = ({
       PENDING: "等待规划器接收",
       REACHED: "已到达原目标并停稳",
-      STALLED: "未取得进展，已停机，请检查路线",
+      REOBSERVING: "正在复核前方回波，通路恢复后可能自动续走",
+      STALLED: "12 秒无进展，任务已结束，请核查实物与视野后重新下发",
       START_MISMATCH: "起点与当前位置不符，请重选路线",
       GOAL_MISSED: "末段未到位，请检查终点",
       ODOM_LOST: "定位中断，已停止本次任务",

@@ -37,7 +37,8 @@ public:
   }
 
   double remaining() const { return arc_.back() - progress_; }
-  bool stalled(double now) const { return now - progress_time_ > 12.; }
+  double secondsWithoutProgress(double now) const { return now - progress_time_; }
+  bool stalled(double now) const { return secondsWithoutProgress(now) > 12.; }
 
   Point at(double s) const
   {

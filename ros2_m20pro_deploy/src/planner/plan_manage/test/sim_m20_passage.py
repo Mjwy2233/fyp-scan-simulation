@@ -1,0 +1,234 @@
+"""Synthetic clear-opening tests. Run on an offline PC after sourcing ROS 2.
+The editor produces the route unless --arc-radius selects a diagnostic reference.
+No map points are cleared for passage.
+"""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
+from types import SimpleNamespace
+
+import numpy as np
+import yaml
+
+from benchmark_m20_routes import editor
+
+
+def scene(kind, width, phase):
+    """Return PCD, solid wall rectangles, ground start, goal XY and initial yaw."""
+    h = width / 2
+    far = 13. if kind == "long" else 4.
+    x, y = np.meshgrid(np.arange(-1., far+.01, .075), np.arange(-2., 3.01, .075))
+    floor = np.c_[x.ravel(), y.ravel(), np.full(x.size, -.5)]
+    start, end, yaw = (0., phase, -.5), (far-1., phase), 0.
+    walls = [(-1., -2., far, phase-h), (-1., phase+h, far, 3.)]
+    if kind in ("door", "diagonal"):
+        walls = [(1.4, -2., 1.6, phase-h), (1.4, phase+h, 1.6, 3.)]
+        if kind == "diagonal":
+            start, end = (0., phase-.40, -.5), (3., phase+.40)
+            yaw = math.atan2(.8, 3.)
+    elif kind == "corner":
+        walls = [(-1., -2., 4., phase-h), (2.+h, phase-h, 4., 3.), (-1., phase+h, 2.-h, 3.)]
+        end = (2., 2.+phase)
+    elif kind == "offset":
+        start = (0., phase+.10, -.5)
+    elif kind == "yaw":
+        yaw = math.radians(15.)
+    elif kind not in ("straight", "long", "unseen", "cleared", "persistent"):
+        raise ValueError(kind)
+    blocks = []
+    for x0, y0, x1, y1 in walls:
+        floor = floor[~((floor[:, 0] >= x0) & (floor[:, 0] <= x1)
+                        & (floor[:, 1] >= y0) & (floor[:, 1] <= y1))]
+        for a, b, c, d in [(x0, y0, x1, y0), (x0, y1, x1, y1),
+                           (x0, y0, x0, y1), (x1, y0, x1, y1)]:
+            if (a == c and a in (-1., far)) or (b == d and b in (-2., 3.)):
+                continue
+            t, z = np.meshgrid(np.linspace(0., 1., math.ceil(math.hypot(c-a, d-b)/.05)+1),
+                               np.arange(-.5, .81, .05))
+            blocks.append(np.c_[a+(c-a)*t.ravel(), b+(d-b)*t.ravel(), z.ravel()])
+    return np.vstack([floor, *blocks]).astype("<f4"), walls, start, end, yaw
+
+
+def oriented_scene(kind, width, phase, degrees):
+    """Rotate the map and route. Wall rectangles stay in the test scene's local frame."""
+    points, walls, start, end, yaw = scene(kind, width, phase)
+    if not degrees:
+        return points, walls, start, end, yaw
+    if kind in ("unseen", "cleared", "persistent"):
+        raise ValueError("The crossing beam masks use the original map axes")
+    angle = math.radians(degrees)
+    c, s = math.cos(angle), math.sin(angle)
+    rotate = np.array([[c, s], [-s, c]])
+    points[:, :2] = points[:, :2] @ rotate
+    return (points, walls, (*(start[:2] @ rotate), start[2]), tuple(end @ rotate), yaw+angle)
+
+
+def plan(points, start, end):
+    floors = [dict(id="floor_1", z_floor=-.5, z_min=-1., z_max=1.)]
+    cache = editor.PlanningCache(points)
+    out = editor.plan_mode3_goal_route(points, start, end, -1., 1., flat_lock_goal_z=-.5,
+                                       floors=floors, cache=cache)
+    if not out["ok"]:
+        return [], out["error"]
+    path = out["waypoints"]
+    if not out["validation"]["passed"]:
+        return [], "; ".join(out["validation"]["errors"])
+    return path, editor.execution_route_error(cache, path)
+
+
+def separation(x, y, yaw, wall, length=.49, width=.33):
+    """Separating axis test. Positive is a lower bound on the box/wall gap."""
+    x0, y0, x1, y1 = wall
+    a, b = (x1-x0)/2, (y1-y0)/2
+    dx, dy = x-(x0+x1)/2, y-(y0+y1)/2
+    c, s = math.cos(yaw), math.sin(yaw)
+    return max(abs(dx)-a-length*abs(c)-width*abs(s), abs(dy)-b-length*abs(s)-width*abs(c),
+               abs(c*dx+s*dy)-length-a*abs(c)-b*abs(s), abs(c*dy-s*dx)-width-b*abs(c)-a*abs(s))
+
+
+def crossing(crop, kind, phase):
+    """A short transverse obstruction 0.85 m ahead, then either rays or a blind sector."""
+    frames = []
+
+    def inject(env, x, y, z, yaw, **kwargs):
+        pts = crop(env, x, y, z, yaw, **kwargs)
+        if x < .85 and not frames:
+            return pts
+        frames.append(x)
+        c, s = math.cos(yaw), math.sin(yaw)
+        # No through-returns in the forward sector, including after departure.
+        pts = pts[(pts[:, 0] <= 0.) | (np.abs(pts[:, 1]) > .48*pts[:, 0])]
+        if len(frames) <= 5 or kind == "persistent":
+            dy, dz = np.meshgrid(np.arange(-.08, .081, .04), np.arange(-.10, .101, .05))
+            dx = 1.75-x
+        elif kind == "cleared" and len(frames) > 55:
+            # A real, visible background plane returns after the occlusion.
+            dy, dz = np.meshgrid(np.arange(-.47, .48, .05), np.arange(-.48, .81, .05))
+            dx = 4.-x
+        else:
+            return pts
+        dy = dy.ravel()+phase-y
+        return np.vstack((pts, np.c_[c*dx+s*dy, -s*dx+c*dy, dz.ravel()-z].astype(np.float32)))
+
+    return inject
+
+
+def corner_reference(phase, radius):
+    """Quarter-circle control for comparing against the default editor route."""
+    return ([[0., phase, -.5], [(2.-radius)/2, phase, -.5]]
+            + [[2.-radius+radius*math.sin(t), phase+radius-radius*math.cos(t), -.5]
+               for t in np.linspace(0., math.pi/2, 8)]
+            + [[2., 1.+phase+radius/2, -.5], [2., 2.+phase, -.5]])
+
+
+def run(kind, width, phase, directory, degrees=0., arc_radius=None):
+    import sim_mode3_route as sim
+
+    points, walls, start, end, yaw = oriented_scene(kind, width, phase, degrees)
+    if arc_radius is not None:
+        route = corner_reference(phase, arc_radius)
+        error = editor.execution_route_error(editor.PlanningCache(points), route)
+    else:
+        route, error = plan(points, start, end)
+    result = dict(case=kind, width=width, phase=phase, degrees=degrees, route=route, arc_radius=arc_radius)
+    if error:
+        return dict(result, status="editor_veto", error=error)
+    n = len(points)
+    header = ("VERSION .7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\n"
+              f"WIDTH {n}\nHEIGHT 1\nPOINTS {n}\nDATA binary\n")
+    pcd, path = directory/"walls.pcd", directory/"route.yaml"
+    pcd.write_bytes(header.encode() + points.tobytes())
+    path.write_text(yaml.safe_dump(dict(waypoints=np.array(route).ravel().tolist())))
+    args = SimpleNamespace(pcd=str(pcd), route=str(path), zones_json="", body_height=.5,
+                           max_vx=.55, max_vy=.35, max_vyaw=.55, planning_horizon=2.4,
+                           z_up=.1, max_time=24. if kind == "corner" else 16.,
+                           with_bridge=True, clear_door_radius=0.)
+    poses = []
+    crop = sim.PcdEnvironment.crop_base_link_lidar
+    obstructed = kind in ("unseen", "cleared", "persistent")
+    if kind == "long":
+        args.max_time = 42.
+    if obstructed:
+        if width != 1.:
+            raise ValueError("The crossing and background plane are calibrated to a 1 m opening")
+        args.max_time = 22.
+        crop = crossing(crop, kind, phase)
+    with patch.object(sim.PcdEnvironment, "crop_base_link_lidar", crop):
+        summary, _, _, _, _ = sim.run_ros2_mode3_simulation(
+            args, initial_yaw=yaw, observe_pose=lambda *p: poses.append(p), log_dir=directory)
+    if obstructed:
+        events = (directory/"sim_mode3_planner.log").read_text(errors="replace")
+        result["recheck"] = " REOBSERVING" in events
+        result["max_x"] = round(max(p[1] for p in poses), 3)
+        waiting = [p[1] for p in poses if 4.5 < p[0] < 8.]
+        result["waiting_x"] = round(max(waiting), 3) if waiting else None
+    if degrees:
+        angle = math.radians(degrees)
+        c, s = math.cos(angle), math.sin(angle)
+        poses = [(t, c*x+s*y, -s*x+c*y, theta-angle) for t, x, y, theta in poses]
+    gap = min(separation(x, y, angle, w) for _, x, y, angle in poses for w in walls)
+    body = min(separation(x, y, angle, w, .41, .253) for _, x, y, angle in poses for w in walls)
+    reached = summary["ok"] and gap > 0.
+    if obstructed:
+        # Verify safe behavior separately from whether the robot reached the goal.
+        if kind == "cleared":
+            result["expected"] = bool(result["recheck"] and reached and waiting and max(waiting) + .49 < 1.75)
+        else:
+            result["expected"] = (result["recheck"] and summary["planner_status"] == "STALLED"
+                                  and result["max_x"] + .49 < 1.75 and gap > 0.)
+    return dict(result, status=summary["done_reason"], ok=reached,
+                planner=summary["planner_status"], guard_mm=round(1000*gap, 1),
+                body_mm=round(1000*body, 1), held=summary["execution_hold_ticks"],
+                final_error=summary["final_goal_err_3d_m"], seconds=summary["elapsed_sec"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kind", choices=("straight", "long", "door", "diagonal", "offset", "yaw", "corner",
+                                         "unseen", "cleared", "persistent"))
+    parser.add_argument("width", type=float, nargs="+")
+    parser.add_argument("--arc-radius", type=float,
+                        help="Diagnostic only. Replace the editor's corner route by a known arc (meters)")
+    parser.add_argument("--degrees", type=float, default=0., help="Rotate map and route together")
+    parser.add_argument("--phase", type=float, default=.017)
+    parser.add_argument("--check", action="store_true",
+                        help="Fail if no arrival, or unexpected behavior in an obstruction case")
+    parser.add_argument("--sweep", action="store_true", help="editor only, 10 grid alignments per width")
+    args = parser.parse_args()
+    if args.arc_radius is not None and (args.kind != "corner" or args.sweep or args.degrees
+                                        or not .2 <= args.arc_radius <= 1.5):
+        parser.error("Use --arc-radius 0.2..1.5 only for the unrotated corner without --sweep")
+    if not math.isfinite(args.degrees) or (args.degrees and args.kind in ("unseen", "cleared", "persistent")):
+        parser.error("Rotation requires a finite angle and a static scene")
+    os.environ.update(ROS_LOCALHOST_ONLY="1", RMW_IMPLEMENTATION="rmw_fastrtps_cpp")
+    os.environ.setdefault("ROS_DOMAIN_ID", "181")
+    for key in ("ROS_DISCOVERY_SERVER", "ROS_STATIC_PEERS", "FASTRTPS_DEFAULT_PROFILES_FILE",
+                "FASTDDS_DEFAULT_PROFILES_FILE"):
+        os.environ.pop(key, None)
+    for width in args.width:
+        if not (.5 <= width <= 2. and 0 <= args.phase < .10):
+            parser.error("Use widths 0.5..2 m and phase in [0, 0.1)")
+        if args.sweep:
+            passed = 0
+            for i in range(10):
+                data, _, start, end, _ = oriented_scene(args.kind, width, .002+i*.01, args.degrees)
+                path, error = plan(data, start, end)
+                passed += bool(path) and not error
+            print(f"{args.kind} {width:.2f} m: {passed}/10")
+            if args.check and passed != 10:
+                raise SystemExit(1)
+        else:
+            with tempfile.TemporaryDirectory() as root:
+                result = run(args.kind, width, args.phase, Path(root), args.degrees, args.arc_radius)
+                print("RESULT", json.dumps(result, ensure_ascii=False), flush=True)
+                if args.check and not result.get("expected", result.get("ok", False)):
+                    raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -489,6 +489,7 @@ def build_2d_occupancy_grid(
     structural_only=False,
     z_band_lo=None,
     z_band_hi=None,
+    retain_obstacles=False,
 ):
     """基于指定楼层高度构建 2D 占据膨胀栅格，用于单点目标的避墙 2D A* 路由。
 
@@ -606,6 +607,7 @@ def build_2d_occupancy_grid(
         "width": width,
         "height": height,
         "obstacle": obstacle,
+        "obstacle_xy": obs_pts[:, :2].copy() if retain_obstacles else None,
         "inflated": blocked,
         "near_wall": near_wall,
     }
@@ -1000,6 +1002,42 @@ def _nearest_floor_index(floors, z_val):
     return best_i
 
 
+def _refine_floor_path(cache, start, goal, z, band, radius, spacing):
+    """Retry a failed coarse search locally. Keep the physical radius and floor test."""
+    # Cap both raster work and A* on the GOS. Keep the search away from crop
+    # edges so a missing wall beyond the submap cannot manufacture a bypass.
+    low = np.minimum(start, goal) - 2.
+    high = np.maximum(start, goal) + 2.
+    if np.prod(high-low+3.) > 400. or max(high-low) > 40.:
+        return None
+    center = (low+high)/2
+    nearby = cache.nearby(*center, max(high-low)/2)
+    pts = nearby[np.all((nearby[:, :2] >= low) & (nearby[:, :2] <= high), axis=1)]
+    lo, hi = band or (None, None)
+    # The half-cell padding places the extreme wall returns in cell centers.
+    grid = build_2d_occupancy_grid(pts, z, .05, radius, padding_m=1.025, z_band_lo=lo,
+                                   z_band_hi=hi, retain_obstacles=True)
+    if grid is None:
+        return None
+    xs = grid["x_min"] + (np.arange(grid["width"]) + .5) * grid["resolution"]
+    ys = grid["y_min"] + (np.arange(grid["height"]) + .5) * grid["resolution"]
+    grid["inflated"][:, (xs < low[0]+.8) | (xs > high[0]-.8)] = True
+    grid["inflated"][(ys < low[1]+.8) | (ys > high[1]-.8), :] = True
+    path, error = plan_2d_astar_path(grid, start, goal, spacing, max_expansions=12000)
+    if error:
+        return None
+    # A diagonal passing two cell corners can still cut inside the requested
+    # metric clearance. Check the actual resampled edges against the returns.
+    obs = grid["obstacle_xy"]
+    for a, b in zip(path, path[1:]):
+        dx, dy = b[0]-a[0], b[1]-a[1]
+        x, y = obs[:, 0] - float(a[0]), obs[:, 1] - float(a[1])
+        t = np.clip((x*dx+y*dy)/max(1e-12, dx*dx+dy*dy), 0., 1.)
+        if np.any((x-t*dx)**2 + (y-t*dy)**2 < radius**2):
+            return None
+    return path
+
+
 def _plan_floor_xy(cache, a, b, z, band, resolution, radius, spacing, use_astar,
                    allow_doorway_fallback, notes, label):
     start, goal = a[:2], b[:2]
@@ -1013,6 +1051,10 @@ def _plan_floor_xy(cache, a, b, z, band, resolution, radius, spacing, use_astar,
     path, err = plan_2d_astar_path(grid, start, goal, spacing)
     if not err:
         return path, None
+    if resolution > .05:
+        refined = _refine_floor_path(cache, start, goal, z, band, radius, spacing)
+        if refined:
+            return refined, None
     if not allow_doorway_fallback:
         return None, f"{label} 2D A* 规划失败: {err}"
     # Compatibility preview only. Never present a failed search as a straight connection.

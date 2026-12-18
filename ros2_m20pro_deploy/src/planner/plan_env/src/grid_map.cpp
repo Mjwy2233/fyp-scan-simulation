@@ -586,6 +586,42 @@ void GridMap::projectDepthImage()
   }
 }
 
+void GridMap::recheckFrontRays()
+{
+  // Only while Mode 3 is stopped without progress. The fast raycaster
+  // terminates rays at a previously visited cell. Two rays sharing that
+  // cell can diverge again before reaching the robot, leaving stale hits.
+  if (!front_recheck_ || !mp_.merged_lidar_ || md_.last_hit_ms_.empty()) return;
+  const auto now = steadyMillis();
+  if (now - last_recheck_ms_ < 200) return;
+  last_recheck_ms_ = now;
+  const auto world_to_body = md_.ray_q_.conjugate();
+  const int stride = std::max(1, (md_.proj_points_cnt + 2999) / 3000);
+  for (int i = 0; i < md_.proj_points_cnt; i += stride)
+  {
+    const Eigen::Vector3d ray = md_.proj_points_[i] - md_.ray_pos_;
+    const Eigen::Vector3d local = world_to_body * ray;
+    if (local.x() < 0.60 || std::abs(local.y()) > 0.6 * local.x() ||
+        std::abs(local.z()) > 0.5 * local.x()) continue;
+    const double length = ray.norm();
+    const double end = std::min({mp_.fading_keep_radius_, mp_.max_ray_length_, length - 0.10});
+    const Eigen::Vector3d unit = ray / length;
+    // Sample only real beam interiors. No vote for a missing return, a
+    // neighboring cell or a cell already considered in the current scan.
+    for (double d = 0.50; d <= end; d += 0.5 * mp_.resolution_)
+    {
+      const Eigen::Vector3d sample = md_.ray_pos_ + d * unit;
+      Eigen::Vector3i id;
+      posToIndex(sample, id);
+      if (!isInMap(id)) break;
+      const int addr = toAddress(id);
+      if (md_.last_hit_ms_[addr] && md_.count_hit_and_miss_[addr] == 0 &&
+          md_.occupancy_buffer_[addr] > mp_.min_occupancy_log_)
+        setCacheOccupancy(sample, 0);  // same hold, miss probability and inflation update
+    }
+  }
+}
+
 void GridMap::raycastProcess()
 {
   // if (md_.proj_points_.size() == 0)
@@ -707,6 +743,8 @@ void GridMap::raycastProcess()
   posToIndex(Eigen::Vector3d(min_x, min_y, min_z), md_.local_bound_min_);
   boundIndex(md_.local_bound_min_);
   boundIndex(md_.local_bound_max_);
+
+  recheckFrontRays();
 
   // update occupancy cached in queue
   Eigen::Vector3d local_range_min = md_.ray_pos_ - mp_.local_update_range_;
@@ -1061,7 +1099,11 @@ void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr 
     const bool in_local_range =
         fabs(devi(0)) <= mp_.local_update_range_(0) && fabs(devi(1)) <= mp_.local_update_range_(1) &&
         fabs(devi(2)) <= mp_.local_update_range_(2);
-    if (!in_local_range && ray_length <= mp_.max_ray_length_)
+    // A background return past the +/-3 m rolling box still observes the
+    // interior. Previously 3-5 m returns were discarded, while >5 m rays
+    // survived. raycastProcess clips outside endpoints as misses, not hits.
+    if (!in_local_range && ray_length <= mp_.max_ray_length_ &&
+        !(mp_.merged_lidar_ && !isInMap(pt_world)))
       continue;
 
     if (md_.proj_points_cnt >= static_cast<int>(md_.proj_points_.size()))

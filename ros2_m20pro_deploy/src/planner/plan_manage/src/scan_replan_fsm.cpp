@@ -391,6 +391,8 @@ namespace scan_planner
   void SCANReplanFSM::endRoute(const std::string& state)
   {
     callEmergencyStop(odom_pos_);
+    observing_ = false;
+    planner_manager_->grid_map_->setFrontRecheck(false);
     have_target_ = trigger_ = need_hover_stop_ = false;
     replan_fail_count_ = 0;
     reportRoute(state);
@@ -439,6 +441,8 @@ namespace scan_planner
       route_.reset(waypoints, node_->now().seconds());
       visualization_->displayGlobalPathList(waypoints, 0.1, 0);
       have_target_ = have_new_target_ = true;
+      observing_ = false;
+      planner_manager_->grid_map_->setFrontRecheck(false);
       settled_ = need_hover_stop_ = false;
       replan_fail_count_ = 0;
       retry_after_ = 0.;
@@ -507,7 +511,20 @@ namespace scan_planner
     last_odom_stamp_ = stamp;
     last_odom_sec_ = node_->now().seconds();
     if (ordered_route_ && have_target_)
-      settled_ = route_.observe(odom_pos_, odom_vel_.norm(), msg->twist.twist.angular.z, last_odom_sec_);
+    {
+      const double yaw_rate = msg->twist.twist.angular.z;
+      settled_ = route_.observe(odom_pos_, odom_vel_.norm(), yaw_rate, last_odom_sec_);
+      // Extra observations do not command motion, advance the route or
+      // reset the 12 s watchdog. A new return still wins in the same scan.
+      const bool stopped = odom_vel_.norm() < 0.06 && std::abs(yaw_rate) < 0.10;
+      const bool recheck = stopped && route_.secondsWithoutProgress(last_odom_sec_) >= 2.;
+      if (recheck != observing_)
+      {
+        observing_ = recheck;
+        planner_manager_->grid_map_->setFrontRecheck(recheck);
+        reportRoute(recheck ? "REOBSERVING" : "TRACKING");
+      }
+    }
     have_odom_ = true;
     publishSelfInflationMarker();
     if (navi_mode_ == NAVI_MODE::PRESET_TARGET && !preset_started_)
@@ -681,13 +698,13 @@ namespace scan_planner
       // start_yaw_(0)         = atan2(rot_x(1), rot_x(0));
       // start_yaw_(1) = start_yaw_(2) = 0.0;
 
-      bool flag_random_poly_init;
-      if (timesOfConsecutiveStateCalls().first == 1)
-        flag_random_poly_init = false;
-      else
-        flag_random_poly_init = true;
-
-      bool success = callReboundReplan(true, flag_random_poly_init);
+      // A previously blocked corridor may now be clear. A random first
+      // seed after waiting can turn a straight restart into a wall sweep.
+      const bool repeated = timesOfConsecutiveStateCalls().first != 1;
+      bool success = callReboundReplan(true, !ordered_route_ && repeated);
+      if (!success && ordered_route_ && exec_state_ != EMERGENCY_STOP &&
+          repeated && replan_fail_count_ % 4 == 3)
+        success = callReboundReplan(true, true);
       if (exec_state_ == EMERGENCY_STOP) return;
       if (success)
       {

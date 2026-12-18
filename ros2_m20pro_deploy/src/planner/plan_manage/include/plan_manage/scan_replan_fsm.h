@@ -54,7 +54,7 @@ namespace scan_planner
 
     /* parameters */
     M20Route route_;
-    bool ordered_route_{false}, settled_{false};
+    bool ordered_route_{false}, settled_{false}, observing_{false};
     int64_t route_stamp_{0};
     double last_odom_sec_{-1.0}, last_odom_stamp_{-1.0}, retry_after_{0.};
     bool admissible(UniformBspline& spline, double start, bool joining);

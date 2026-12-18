@@ -102,25 +102,29 @@ def main():
             plan = api("connect_floor_paths", {"floor_paths": [
                 {"floor_id": "floor_1", "points": [[0, 0, -.5], [3, 0, -.5]]}]})
             assert plan["ok"], plan
-            check = subprocess.Popen([sys.executable, "src/planner/plan_manage/scripts/m20_field_diag.py",
-                                      "--mode", "plan", "--duration", "4.0", "--require-bspline"],
-                                     cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            # The first spline is a one-shot publication. Wait for the diagnostic
-            # subscriptions to be discovered instead of guessing DDS startup time.
-            deadline = time.monotonic() + 2.8
-            while time.monotonic() < deadline and check.poll() is None:
-                if all(any(info.node_name == "m20_plan_diag"
-                           for info in node.get_subscriptions_info_by_topic(topic))
-                       for topic in ("/planning/bspline", "/lio/odom", "/m20/lidar/points_filtered", "/cmd_vel")):
-                    time.sleep(.15)
-                    break
-                time.sleep(.05)
-            else:
-                report, _ = check.communicate(timeout=6.)
-                raise RuntimeError(f"Diagnostic subscriptions missing before dispatch: {report}")
-            sent = api("publish_path", {"waypoints": plan["waypoints"]})
-            assert sent["ok"] and sent["subscribers"], sent
-            report, _ = check.communicate(timeout=6.)
+            diag = out / "plan-check.log"
+            with diag.open("w") as log_file:
+                check = subprocess.Popen([sys.executable, "src/planner/plan_manage/scripts/m20_field_diag.py",
+                                          "--mode", "plan", "--duration", "7.0", "--require-bspline"],
+                                         cwd=root, stdout=log_file, stderr=subprocess.STDOUT)
+            # The reader itself must see the publisher. A third node's graph
+            # can list both endpoints before they have discovered one another.
+            try:
+                deadline = time.monotonic() + 6.
+                while time.monotonic() < deadline and check.poll() is None:
+                    if "[SPLINE_LISTENER]" in diag.read_text():
+                        break
+                    time.sleep(.05)
+                else:
+                    raise RuntimeError(f"Diagnostic did not match spline: {diag.read_text()}")
+                sent = api("publish_path", {"waypoints": plan["waypoints"]})
+                assert sent["ok"] and sent["subscribers"], sent
+                check.wait(timeout=9.)
+            finally:
+                if check.poll() is None:
+                    check.terminate()
+                    check.wait(timeout=3.)
+            report = diag.read_text()
             assert check.returncode == 0 and "PASSED" in report, report
             live = api("state")["live"]
             assert live["bspline_pts"] and max(commands, default=0.) > 0, live

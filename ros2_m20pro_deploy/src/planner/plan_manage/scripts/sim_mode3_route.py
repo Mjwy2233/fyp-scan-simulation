@@ -233,7 +233,7 @@ def load_sidecar_zones(pcd_path, routes_dir=None, zones_json=None):
 # ==============================================================================
 # 4. Real ROS 2 Mode 3 Simulation Runner
 # ==============================================================================
-def run_ros2_mode3_simulation(args):
+def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_dir="/tmp"):
     import rclpy
     from geometry_msgs.msg import PoseStamped, Twist
     from nav_msgs.msg import Odometry, Path
@@ -335,8 +335,8 @@ def run_ros2_mode3_simulation(args):
     print(f"[SIM] Route: {args.route} ({len(waypoints)} wps, {env.total_ref_len:.2f} m, z: {waypoints[0][2]:+.2f} -> {waypoints[-1][2]:+.2f} m)")
     print(f"[SIM] Launching REAL C++ scan_planner_node (Mode 3) + closed_loop_controller (vx<={max_vx}, vy<={max_vy}, vyaw<={max_vyaw})...")
 
-    planner_log = open("/tmp/sim_mode3_planner.log", "w", encoding="utf-8")
-    ctrl_log = open("/tmp/sim_mode3_controller.log", "w", encoding="utf-8")
+    planner_log = open(os.path.join(log_dir, "sim_mode3_planner.log"), "w", encoding="utf-8")
+    ctrl_log = open(os.path.join(log_dir, "sim_mode3_controller.log"), "w", encoding="utf-8")
     planner_proc = subprocess.Popen(planner_cmd, stdout=planner_log, stderr=subprocess.STDOUT)
     ctrl_proc = subprocess.Popen(controller_cmd, stdout=ctrl_log, stderr=subprocess.STDOUT)
 
@@ -390,7 +390,8 @@ def run_ros2_mode3_simulation(args):
             self.y = float(w0[1])
             self.ground_z = float(w0[2])
             self.z = self.ground_z + body_height
-            self.yaw = math.atan2(w1[1] - w0[1], w1[0] - w0[0])
+            self.yaw = (math.atan2(w1[1] - w0[1], w1[0] - w0[0])
+                        if initial_yaw is None else float(initial_yaw))
             self.vx = 0.0
             self.vy = 0.0
             self.vyaw = 0.0
@@ -515,6 +516,9 @@ def run_ros2_mode3_simulation(args):
             self.x += vx_w * dt
             self.y += vy_w * dt
             self.yaw = math.atan2(math.sin(self.yaw + self.vyaw * dt), math.cos(self.yaw + self.vyaw * dt))
+
+            if observe_pose is not None:
+                observe_pose(elapsed, self.x, self.y, self.yaw)
 
             # Update 3D terrain elevation from real PCD anchored to local reference progress
             self.progress_idx, ref_pt, ref_err_3d = env.nearest_ref_point(

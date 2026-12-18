@@ -105,14 +105,14 @@ MAP=site_1f.pcd
 2. 对照实物检查位置、车头、楼层和高度，静止几秒观察有无漂移或突跳。ICP 成功提示不能排除长走廊错位。换起点或定位失败见第 4 节。在线导航换地图需要停机重启。
 3. 在 GOS 执行 `./scripts/m20_gos.sh check-plan 8`。应有连续 `/lio/odom`、`base_link` 非空过滤点云、桥接心跳和 `/cmd_vel_dryrun`。`guard` 为空，等待目标时可以没有样条。脚本早期启动检查只识别进程退出和部分日志错误，不等于整链路就绪。
 4. 网页点 **全部清空** 清除上一次选择。确认“起点=机器狗”，选对楼层，在可视直走廊内先选 2–3 m 的目标，点击 **一键联通多层路径**。检查地面轨迹、高度剖面、拐角和机身余量。不要反复点击折返或把目标点放在墙上。路径修改后重新联通。
-5. **先**在第二个 GOS 终端进入部署目录并启动下方检查，等约 1–2 s 让订阅建立。**再**在网页点击一次 **开始执行 (下发 /initial_path)**。样条按事件发布，先点执行再开检查可能错过第一条。
+5. **先**在第二个 GOS 终端进入部署目录并启动下方检查，等终端显示 `[SPLINE_LISTENER]`，表示诊断节点已发现样条发布器。**再**在网页点击一次 **开始执行 (下发 /initial_path)**。样条按事件发布，先点执行再开检查可能错过第一条。
 
 ```bash
 cd /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2
 ./scripts/m20_gos.sh check-plan 12 --require-bspline
 ```
 
-检查 `/planning/bspline`、`/cmd_vel`、`/cmd_vel_dryrun` 和桥接状态。看速度是否与目标方向一致，测试网页急停并确认空跑输出归零。只在安全时解除。中断任务后须重新下发。真机静止空跑不会给里程计虚构位移，约 12 s 无进展可能报 `STALLED`。需要模拟到达请用第 7 节。静态空跑没有验证轮速、刹停和实际转向。
+如果直到检查结束仍没有提示，先排查里程计、过滤点云、控制器、桥接和样条发布器，再重跑检查。这条提示仅用于选择下发时机，必须实际收到样条才算通过。检查 `/planning/bspline`、`/cmd_vel`、`/cmd_vel_dryrun` 和桥接状态。看速度是否与目标方向一致，测试网页急停并确认空跑输出归零。只在安全时解除。中断任务后须重新下发。真机静止空跑不会给里程计虚构位移，约 2 s 无进展且已停稳会进入 `REOBSERVING`，约 12 s 无进展可能报 `STALLED`。需要模拟到达请用第 7 节。静态空跑没有验证轮速、刹停和实际转向。
 
 <a id="live"></a>
 ## 3　切换实车与收尾
@@ -307,7 +307,12 @@ python3 "$TEST/sim_m20_hit_memory.py"
 python3 "$TEST/sim_m20_blocked.py" pole
 python3 "$TEST/sim_m20_blocked.py" cleared
 python3 "$TEST/sim_m20_blocked.py" outage
+python3 "$TEST/sim_m20_passage.py" straight 1.0 --check
+python3 "$TEST/sim_m20_passage.py" cleared 1.0 --check
+python3 "$TEST/sim_m20_passage.py" unseen 1.0 --check
 ```
+
+[窄通道与停车后复测](docs/PASSAGE_TESTS.md)列出 1 m 直廊、偏心起步、门洞和弯道的不同结果。`cleared` 要求背景回波恢复后到达，`unseen` 要求没有新空闲证据时保持停车并结束任务。**1 m 等宽直角弯在本轮闭环中未通过。** 不要把网页规划成功当成实机能转过去的保证。
 
 自有路线用下方命令。默认输出 `data/sim_outputs/路线名_metrics.json`。模型为一阶速度滞后的运动学质点，不能模拟爬楼、侧滑、真实视场或机载负载。`sim-demo3d` 是开环演示，`sim-2d` 是 Mode 1，均不能代替 M20 验收。
 
@@ -346,7 +351,8 @@ unset M20_CPU_PROFILE
 | `check` 通过，`check-plan` 失败 | 前者查原始输入，后者查定位、过滤云、跨 DDS 桥接和空跑输出。核对 `ROS_DOMAIN_ID`、时间戳、`base_link`、可靠 QoS、`guard_reason` 与 CPU。 |
 | `START_MISMATCH` | 从当前位置重新联通。网页起点三维距离限 0.60 m、高差限 0.35 m，规划器另核对水平与高度。 |
 | `ODOM_LOST`、`cloud_timeout` 或 `cloud_stamp` | 停稳排除断流、时间滞后、重复时间戳、定位跳变。恢复后看 `estop_wait_new_path`，核实安全再重新下发。 |
-| 障碍移开仍绕或停 | 对照原图、局部占据、`guard_reason` 与观测方向。滚动栅格先保护 4 s。无空闲射线时，1.4 m 外单次命中约 6.1 s、饱和约 8 s 后退回未知，输入中断暂停。1.4 m 内可能持续绕行，先停稳并确认实物及视场，勿靠等超时放行。近距速度保护独立保留约 4 s。网页点消失不能证明可通行。 |
+| 障碍移开仍绕或停 | 对照原图、局部占据、`guard_reason` 与观测方向。滚动栅格先保护 4 s。无空闲射线时，1.4 m 外单次命中约 6.1 s、饱和约 8 s 后退回未知，输入中断暂停。1.4 m 内缺少穿过旧位置的射线，可能持续绕行或停车。近距速度保护独立保留约 4 s。网页点消失不能证明可通行。 |
+| `REOBSERVING` | 约 2 s 无进展且停稳后额外复查前方射线，不自动转身。有效观测恢复后可能自行续走。若已报 `STALLED`，任务已结束，确认实物与视野后重新联通再下发。重新下发不会清图。 |
 | `BLOCKED`、`STALLED`、`GOAL_MISSED` | 分别核对安全候选、约 12 s 内是否有 0.10 m 进展、末段真实误差。持续封路时停稳重选路线，不会自动切全局路线。 |
 | 无法切步态或楼梯口停住 | 检查 RL(17)、`gait_confirmed`、楼梯框、地图与 JSON 前缀、当前层与桥接回传边界。不要强行全程设成楼梯步态。 |
 | 日志被刷屏或重连后不知状态 | `logs step0`、`logs step1`、`logs imu`、`logs reloc`、`logs editor` 可加 `-f`。内嵌网页看 `step1`。过滤掉的 DDS 行可查 `../data/logs/` 原文件。 |
