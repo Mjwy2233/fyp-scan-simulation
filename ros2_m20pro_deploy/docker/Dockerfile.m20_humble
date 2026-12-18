@@ -29,6 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     cmake \
     git \
+    procps \
     pkg-config \
     libeigen3-dev \
     libpcl-dev \

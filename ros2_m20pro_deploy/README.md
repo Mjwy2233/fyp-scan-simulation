@@ -1,12 +1,10 @@
-> **山猫 M20 Pro + Super-LIO 部署分支 `ros2-m20pro-deploy`**
+# M20 Pro · Super-LIO 与 SCAN-Planner
 
-> **2026-12-18 更新**　请先读 [M20 现场复测说明](M20_FIELD_UPDATE.md)。此次修改涉及 Super-LIO、GridMap 和跟踪控制，需要全量编译。默认平地步态，已标定楼梯区切换步态。旧图存在被拦截的路线，先做空跑验证。
+本目录对应 `ros2-m20pro-deploy`。现场请从[操作手册](OPERATION_MANUAL.md)开始，已有部署需全量编译。旧图示例路线未通过当前通道检查。
 
-> - **导师接手与工程交接总览（目录结构 / 全链路架构框图 / 调优记录 / 完整复现步骤）**：请先看 **[SUPERVISOR_HANDOVER.md](SUPERVISOR_HANDOVER.md)**  
-> - **新手标准化纯操作手册（分终端完整命令 / 录图 / 拉包 / 网页控制台 / 仿真 / 重定位 / 实机）**：请直接看 **[OPERATION_MANUAL.md](OPERATION_MANUAL.md)**  
-> - **实地三阶段安全验收执行清单**：请查看 **[FIELD_TEST_3STAGE_PLAN.md](FIELD_TEST_3STAGE_PLAN.md)**  
-> - **山猫 M20 Pro 真机部署方案（GOS 隔离 Docker + Super-LIO）**：请审阅 **[DEPLOYMENT_PLAN.md](DEPLOYMENT_PLAN.md)**  
-> - 下方为上游原版 `SCAN-Planner ROS 2` 说明文档（保持原样）。
+- [系统架构与变更](docs/ARCHITECTURE.md)含三张链路图、传感器与执行话题、障碍记忆、换轨和 RK3588 线程分组。
+- [现场复测记录](M20_FIELD_UPDATE.md)列出仿真条件、误差和待实测项目。
+- [历史交接](SUPERVISOR_HANDOVER.md)、[三阶段记录](FIELD_TEST_3STAGE_PLAN.md)和[早期部署方案](DEPLOYMENT_PLAN.md)供追溯。以下保留上游 ROS 2 项目说明。
 
 ---
 

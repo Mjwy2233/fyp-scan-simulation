@@ -3,18 +3,18 @@
 # Step 1 prior-map relocalization + Mode 3 3D reference-path navigation (Lynx M20 Pro)
 #
 # 核心方案约定:
-#   - 全程统一 navi_mode=3 + 一条连续 3D 参考路径 YAML（平地 z 恒定，楼梯 z 沿踏面上升）
-#   - 定位唯一走 Super-LIO 重定位 (m20_relocation.launch.py)，先验 map.pcd 只给重定位和 RViz
+#   - 真机默认 navi_mode=3，网页或预载 YAML 发布连续三维地面航点
+#   - 默认由 Super-LIO 重定位，网页使用同一张 PCD 选点并校验通道
 #   - /LIDAR/POINTS 与 /IMU 均已在 base_link；规划器显式 cloud_is_world=false, need_extrinsic=false
 #   - 规划器前经 base_link_cloud_filter_node 做自遮挡裁剪并规范 frame_id="base_link"
-#   - 严禁修改 SCAN-Planner 核心规划/避障/控制器 C++ 算法
+#   - M20 专用路线、避障与控制逻辑见 docs/ARCHITECTURE.md
 # ==============================================================================
 
 step1_navigation:
   default_mode: "sim"
 
   # --------------------------------------------------------------------------
-  # 先验点云地图（仅给 Super-LIO 重定位与 RViz 显示，不参与规划器碰撞检测）
+  # 先验点云地图（重定位、网页和可选 RViz 使用，局部碰撞检查另用实时栅格）
   # --------------------------------------------------------------------------
   prior_map:
     pcd_file: ""
@@ -26,9 +26,9 @@ step1_navigation:
   # 山猫 M20 Pro 真机导航链路配置 (mode:=real)
   # --------------------------------------------------------------------------
   real_robot:
-    # 全程统一 Mode 3（不平地/楼梯切换模式）
+    # 全程统一 Mode 3（平地与楼梯共用规划模式，桥接按区切步态）
     navi_mode: 3
-    # 默认 3D 参考路径 YAML（建议通过命令行 reference_path_file:=<route.yaml> 或 deploy.sh --route 传入）
+    # 留空时等待网页。显式指定 YAML 会在里程计就绪后自动下发。
     reference_path_file: ""
 
     # GOS 直连 /LIDAR/POINTS，默认关闭 dual_lidar_fusion（严禁改原厂 send_separately）
@@ -101,7 +101,7 @@ step1_navigation:
     sim_init_y: 5.5
     sim_init_z: 0.50
 
-    # 旧 goal_3d_bridge 默认关闭（仅保留作可选仿真交互工具，真机主线使用 route.yaml + reference_path_publisher）
+    # 旧 goal_3d_bridge 默认关闭（仅保留作可选仿真交互工具，真机默认使用网页，--route 时由 reference_path_publisher 下发）
     enable_3d_goal_bridge: false
     floor_change_z_threshold: 0.8
     stair_anchors:

@@ -1,4 +1,4 @@
-"""Feed one real GridMap hit and 4.6 seconds of free rays through its voxel."""
+"""Check free, unobserved and re-observed voxels on the real M20 GridMap."""
 
 import os
 import signal
@@ -37,11 +37,14 @@ def main():
     msg.fields = [PointField(name=c, offset=i*4, datatype=PointField.FLOAT32, count=1)
                   for i, c in enumerate("xyz")]
     seen = []
+    start = time.monotonic()
 
     def observe(grid):
-        present = any(abs(struct.unpack_from("<f", grid.data, i*grid.point_step)[0] - 1.025) < .01
-                      for i in range(grid.width))
-        seen.append((time.monotonic(), present))
+        xy = [struct.unpack_from("<ff", grid.data, i * grid.point_step) for i in range(grid.width)]
+        front = any(abs(x - 1.025) < .01 for x, _ in xy)
+        side = any(abs(y - 1.025) < .01 for _, y in xy)
+        rear = any(abs(x + .975) < .01 for x, _ in xy)
+        seen.append((time.monotonic() - start, front, side, rear))
 
     sub = node.create_subscription(PointCloud2, "grid_map/occupancy", observe, qos_profile_sensor_data)
     with tempfile.TemporaryFile() as log:
@@ -56,19 +59,32 @@ def main():
                 pose.publish(odom)
                 time.sleep(.05)
             start = time.monotonic()
-            for i in range(47):
+            seen.clear()
+            for i in range(65):
                 pose.publish(odom)
                 msg.header.stamp = node.get_clock().now().to_msg()
-                msg.data = struct.pack("<fff", 1.0 if i == 0 else 2.0, 0., 0.)
+                # Only the front has continuous free evidence. The side leaves the
+                # FOV for 5.7 s. A second rear hit at 1.2 s refreshes its hold.
+                points = [(1. if i == 0 else 2., 0., 0.),
+                          (-1. if i in (0, 12) else -2., 0., 0.)]
+                if i == 0 or i >= 57:
+                    points.append((0., 1. if i == 0 else 2., 0.))
+                msg.width = len(points)
+                msg.row_step = msg.width * msg.point_step
+                msg.data = b"".join(struct.pack("<fff", *pt) for pt in points)
                 laser.publish(msg)
                 while time.monotonic() < start + .1*(i+1):
                     rclpy.spin_once(node, timeout_sec=.01)
-            positive = [t-start for t, occupied in seen if occupied]
-            if not positive or not 3.95 <= max(positive) < 4.6 or seen[-1][1]:
-                raise RuntimeError(f"Unexpected occupied times {positive}")
-            if any(not occupied and .3 < t-start < 4.0 for t, occupied in seen):
-                raise RuntimeError("Obstacle vanished during the four-second hold")
-            print(f"GridMap last occupied observation at {max(positive):.2f} s, then cleared")
+            last = []
+            for index, name, earliest, latest in [(1, "front", 4., 4.6), (2, "blind side", 5.7, 6.3),
+                                                  (3, "rear", 5.2, 5.9)]:
+                positive = [frame[0] for frame in seen if frame[index]]
+                if not positive or not earliest - .06 <= max(positive) < latest or seen[-1][index]:
+                    raise RuntimeError(f"{name} unexpected occupied times {positive}")
+                if any(not frame[index] and .3 < frame[0] < earliest - .01 for frame in seen):
+                    raise RuntimeError(f"{name} disappeared before hold and clearing evidence")
+                last.append(f"{name} {max(positive):.2f}s")
+            print("GridMap last occupied, then cleared: " + ", ".join(last))
         finally:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGINT)

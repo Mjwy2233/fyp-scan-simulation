@@ -61,13 +61,29 @@ def evaluate_plan_gate(
         reasons.append(f"/lio/odom 出现单帧大跳变 ({max_odom_jump_m:.2f}m > 0.35m)")
     if cloud_count < 3:
         reasons.append(f"/m20/lidar/points_filtered 帧数不足 ({cloud_count})")
-    elif cloud_frame and cloud_frame != "base_link":
+    elif cloud_frame != "base_link":
         reasons.append(f"过滤点云 frame_id='{cloud_frame}' != 'base_link'")
     if require_bspline and bspline_count < 1:
         reasons.append("未收到 /planning/bspline 规划轨迹（请确认已下发 /initial_path 且起点无碰）")
     if require_bspline and cmd_vel_count < 3:
         reasons.append(f"未收到控制器 /cmd_vel 输出 (frames={cmd_vel_count})")
     return len(reasons) == 0, reasons
+
+
+def bridge_issues(status, age, dryrun_count):
+    """Check the last bridge heartbeat seen from the planner's DDS domain."""
+    if not isinstance(status, dict) or age > 1.25 or type(status.get("dryrun")) is not bool:
+        return ["未收到有效且新鲜的 /m20/bridge_status，请检查跨 DDS 通信和桥接版本"]
+    issues = []
+    if status.get("guard_reason") != "":
+        issues.append(f"速度保护未就绪 guard_reason={status.get('guard_reason', 'missing')}")
+    if any(status.get(flag) for flag in ("hard_estop", "soft_estop", "editor_estop")):
+        issues.append("急停仍处于激活状态")
+    if status["dryrun"] and dryrun_count < 3:
+        issues.append("空跑桥未收到足够的 /cmd_vel_dryrun 帧")
+    if not status["dryrun"] and status.get("motion_state") != STATE_RL_CONTROL:
+        issues.append("实车桥未确认 RL(17)")
+    return issues
 
 
 def _quat_to_yaw_deg(qx, qy, qz, qw):
@@ -97,7 +113,7 @@ def run_chassis_check(duration):
             self.measured_vel = (0.0, 0.0, 0.0)
             self.measured_heights = []
             self.hes_count = 0
-            self.hard_estop = False
+            self.hard_estop = None
             self.bridge_status = None
 
             self.create_subscription(MotionInfo, "/MOTION_INFO", self._on_info, qos_profile_sensor_data)
@@ -155,6 +171,9 @@ def run_chassis_check(duration):
         node.motion_info_count, node.motion_state, node.hard_estop
     )
 
+    if not node.hes_count:
+        reasons.append("未收到 /HES_STATUS，硬急停状态未知，请现场核实")
+        ok = False
     print("========== Lynx M20 Pro Chassis Pre-Flight Report (FastDDS) ==========")
     print(f"Duration          : {elapsed:.2f} s")
     print(f"/MOTION_INFO      : {info_hz:.2f} Hz (frames={node.motion_info_count}, expected ~20 Hz)")
@@ -228,6 +247,7 @@ def run_plan_check(duration, require_bspline=False):
             self.frozen = False
             self.frozen_hits = 0
             self.bridge_status = None
+            self.bridge_received = 0.0
 
             self.create_subscription(Odometry, "/lio/odom", self._on_odom, qos_profile_sensor_data)
             self.create_subscription(PointCloud2, "/m20/lidar/points_filtered", self._on_cloud, 10)
@@ -287,7 +307,10 @@ def run_plan_check(duration, require_bspline=False):
 
         def _on_bridge(self, msg):
             try:
-                self.bridge_status = json.loads(msg.data)
+                status = json.loads(msg.data)
+                if isinstance(status, dict):
+                    self.bridge_status = status
+                    self.bridge_received = time.monotonic()
             except Exception:
                 pass
 
@@ -316,6 +339,11 @@ def run_plan_check(duration, require_bspline=False):
         require_bspline=require_bspline,
     )
 
+    reasons.extend(bridge_issues(node.bridge_status, time.monotonic() - node.bridge_received,
+                                 node.dryrun_count))
+    if node.cloud_pts == 0:
+        reasons.append("最近一帧过滤点云为空")
+    ok = not reasons
     print("========== Lynx M20 Pro Live Planning & Stairwell Diag ==========")
     print(f"Duration             : {elapsed:.2f} s")
     print(
@@ -329,7 +357,7 @@ def run_plan_check(duration, require_bspline=False):
             f"(est ground z={z - 0.50:+.3f} m)"
         )
     print(
-        f"/m20/lidar/filtered  : {node.cloud_count / elapsed:.2f} Hz (frames={node.cloud_count}, "
+        f"/m20/lidar/points_filtered : {node.cloud_count / elapsed:.2f} Hz (frames={node.cloud_count}, "
         f"frame='{node.cloud_frame}', pts={node.cloud_pts})"
     )
     print(
@@ -357,7 +385,9 @@ def run_plan_check(duration, require_bspline=False):
             f"/m20/bridge_status   : dryrun={bs.get('dryrun')}, state={bs.get('motion_state')}, "
             f"gait={bs.get('active_gait_name')} (ok={bs.get('gait_confirmed')}), "
             f"in_stairwell={bs.get('in_stairwell')} ({bs.get('active_stairwell_zone_name') or '-'}), "
-            f"zones={bs.get('stairwell_zone_count')}, limits={bs.get('limits')}"
+            f"zones={bs.get('stairwell_zone_count')}, limits={bs.get('limits')}, "
+            f"guard={bs.get('guard_reason')!r}, cloud_age={bs.get('cloud_age_sec')}s, "
+            f"odom_lag={bs.get('odom_stamp_lag_sec')}s, wait_new_path={bs.get('estop_wait_new_path')}"
         )
     else:
         print("/m20/bridge_status   : (not received over CycloneDDS yet; run check-chassis for FastDDS view)")

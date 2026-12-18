@@ -93,6 +93,8 @@ struct MappingParameters {
   /* mapping sensor input */
   string sensor_type_;
   bool cloud_is_world_;
+  int visualization_stride_ = 1;
+  int visualization_tick_ = 0;
   bool merged_lidar_ = false;
   std::uint32_t hit_memory_ms_ = 0;
   bool need_extrinsic_;

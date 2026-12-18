@@ -2,9 +2,9 @@
 
 Step 1 prior-map relocalization & unified Mode 3 3D reference-path navigation launch.
 
-核心设计落实 (对应 §3.1, §4 A0 / B / C / D / E / F):
-  1. 全程统一 `navi_mode:=3` + 一条连续 3D 参考路径 (`reference_path_publisher.py` -> `/initial_path`)，
-     平地段 z 恒定、楼梯段 z 沿踏面上升，不做平地/楼梯模式切换。
+核心设计落实 (见 docs/ARCHITECTURE.md):
+  1. 全程统一 `navi_mode:=3` + 一条连续 3D 参考路径 (网页或预载 YAML -> `/initial_path`)，
+     按地面航点高度连续跟踪，桥接层按楼梯标定区切换步态。
   2. `mode:=real` 强制落实 `base_link` 约定：
      - `grid_map.cloud_is_world:=false`、`grid_map.need_extrinsic:=false`（显式覆写，绝不回退 true）；
      - 在规划器前串接 `base_link_cloud_filter_node` 对 `/LIDAR/POINTS` 做机身自遮挡裁剪并规范
@@ -14,7 +14,7 @@ Step 1 prior-map relocalization & unified Mode 3 3D reference-path navigation la
      - 不加载 `go2_description` / Go2 URDF；
      - 启动 `twist_to_nav_cmd_bridge.py`（默认 `bridge_dryrun:=true` 仅发 `/cmd_vel_dryrun`，
        确认安全验收通过后显式传 `bridge_dryrun:=false` 才发布 `/NAV_CMD`）。
-  3. 严格保持 SCAN-Planner 原版核心规划、避障与控制器 C++ 代码 0 行改动。
+  3. 使用 M20 的有序路线、局部换轨与到达检查，详见 docs/ARCHITECTURE.md。
 """
 
 import os
@@ -148,31 +148,33 @@ def _setup(context):
     ]
 
     # --------------------------------------------------------------------------
-    # 1. 先验点云地图发布（仅用于 RViz 可视化，不参与规划器碰撞检测）
+    # 1. 先验点云地图发布（供仿真和 RViz 使用，实机导航无 RViz 时跳过）
     # --------------------------------------------------------------------------
     map_frame_id = (
         real_cfg.get("planner_frame_id", "world")
         if is_real
         else prior_cfg.get("frame_id", "world")
     )
-    actions.append(
-        Node(
-            package="map_generator",
-            executable="map_pub",
-            name="map_pub",
-            namespace="map_generator",
-            output="screen",
-            parameters=[
-                {
-                    "use_sim_time": use_sim_time,
-                    "file_name": pcd_map_file,
-                    "frame_id": map_frame_id,
-                    "publish_rate": float(prior_cfg.get("publish_rate", 0.2)),
-                    "downsample_res": float(prior_cfg.get("downsample_res", 0.1)),
-                }
-            ],
+    # Web and localization read the PCD directly. The simulator needs global_cloud.
+    if not is_real or enable_rviz:
+        actions.append(
+            Node(
+                package="map_generator",
+                executable="map_pub",
+                name="map_pub",
+                namespace="map_generator",
+                output="screen",
+                parameters=[
+                    {
+                        "use_sim_time": use_sim_time,
+                        "file_name": pcd_map_file,
+                        "frame_id": map_frame_id,
+                        "publish_rate": float(prior_cfg.get("publish_rate", 0.2)),
+                        "downsample_res": float(prior_cfg.get("downsample_res", 0.1)),
+                    }
+                ],
+            )
         )
-    )
 
     # --------------------------------------------------------------------------
     # 2. 按 sim / real 组装感知、base_link 过滤、Super-LIO 重定位、TF 与底盘桥接
@@ -642,6 +644,8 @@ def _setup(context):
                     "grid_map.frame_id": map_frame_id,
                     "grid_map.sensor_type": "lidar",
                     "grid_map.body_height": body_height,
+                    # Only the visualization clouds. Keep TF, occupancy and safety timers intact.
+                    "grid_map.visualization_stride": 5 if is_real and not enable_rviz else 1,
                     "grid_map.cloud_is_world": cloud_is_world,
                     "grid_map.need_extrinsic": need_extrinsic,
                 }
@@ -797,7 +801,7 @@ def generate_launch_description():
             DeclareLaunchArgument("mode", default_value="",
                                   description="运行模式: sim (PC仿真) 或 real (山猫M20 Pro真机)"),
             DeclareLaunchArgument("pcd_map_file", default_value="",
-                                  description="Step 0 先验 PCD 地图绝对路径 (仅给 Super-LIO 重定位与 RViz)"),
+                                  description="Step 0 先验 PCD 地图绝对路径 (Super-LIO 重定位、网页与可选 RViz)"),
             DeclareLaunchArgument("navi_mode", default_value="",
                                   description="导航模式 (真机主线默认 3 = 全程 3D 参考路径)"),
             DeclareLaunchArgument("reference_path_file", default_value="",

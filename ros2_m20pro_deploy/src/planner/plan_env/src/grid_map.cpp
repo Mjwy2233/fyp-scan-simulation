@@ -56,6 +56,9 @@ void GridMap::initMap(rclcpp::Node *node)
   load_parameter(node_, "grid_map.p_occ", mp_.p_occ_, -1.0);
   load_parameter(node_, "grid_map.max_ray_length", mp_.max_ray_length_, -0.1);
 
+  load_parameter(node_, "grid_map.visualization_stride", mp_.visualization_stride_, 1);
+  if (mp_.visualization_stride_ < 1)
+    throw std::invalid_argument("Invalid grid_map.visualization_stride");
   load_parameter(node_, "grid_map.vis_height", mp_.vis_height_, 0.3);
   load_parameter(node_, "grid_map.show_occ_time", mp_.show_occ_time_, false);
 
@@ -767,8 +770,13 @@ Eigen::Vector3d GridMap::closetPointInMap(const Eigen::Vector3d &pt, const Eigen
 void GridMap::visCallback()
 {
 
-  publishMap();
-  publishMapInflate(true);
+  // Each visualization cloud walks the full voxel array on the planner executor.
+  if (mp_.visualization_tick_ == 0)
+  {
+    publishMap();
+    publishMapInflate(true);
+  }
+  mp_.visualization_tick_ = (mp_.visualization_tick_ + 1) % mp_.visualization_stride_;
   publishSlidingMapFrame();
   publishSlidingMapBBox();
   publishDepthCloud();

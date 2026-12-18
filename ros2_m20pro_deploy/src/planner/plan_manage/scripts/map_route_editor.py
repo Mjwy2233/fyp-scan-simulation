@@ -4,7 +4,7 @@
 Interactive top-down PCD map point & route editor for SCAN-Planner Mode 3.
 
 双模式运行 / Dual-Mode Operation:
-  1. 离线模式（Windows / Linux / macOS 任意电脑，无需 ROS 2，仅需 Python 3 + NumPy）:
+  1. 离线模式（Windows / Linux / macOS 任意电脑，无需 ROS 2，需要 Python 3、NumPy 和 PyYAML）:
        python map_route_editor.py --pcd path/to/map.pcd --offline
      在浏览器打开 http://127.0.0.1:8088，即可分层浏览先验点云地图、鼠标点击或手输 (x, y)
      选点（自动反算地面高度 z 与离墙距离）、测试单点 2D A* / 跨层楼梯骨架路径规划、
@@ -14,7 +14,7 @@ Interactive top-down PCD map point & route editor for SCAN-Planner Mode 3.
      电脑连上机器狗 WiFi 后浏览器打开 http://10.21.31.104:8088，除离线全部功能外，
      还可实时查看 /lio/odom 机器狗位姿、/planning/bspline 规划轨迹、/m20/bridge_status
      （RL 状态与 0x3003 楼梯步态确认），一键向 /initial_path 下发目标路径、
-     下发 3D /initialpose 重定位初值，或点击红色急停按钮立刻归零 /NAV_CMD。
+     下发 3D /initialpose 重定位初值，或发送网页软件急停请求。紧急情况优先使用实体急停。
 """
 
 import argparse
@@ -2191,7 +2191,11 @@ class Ros2EditorBridge:
     def _on_occ_inflate(self, msg):
         now_m = time.monotonic()
         with self._lock:
-            if (now_m - self._latest_occ_mono) < 0.25:
+            if (now_m - self._latest_occ_mono) < 0.20:
+                return
+            if not msg.width and not msg.data:
+                self._latest_occ_xy = []
+                self._latest_occ_mono = now_m
                 return
             rp = self._latest_odom
         if rp is None or msg.point_step < 12 or not msg.data:
@@ -2457,7 +2461,7 @@ class EditorAppState:
         return _uniq_existing(map_cands, self.maps_dir), _uniq_existing(route_cands, self.routes_dir)
 
     def sync_maps_from_peers(self):
-        """启动与刷新时非破坏性地双向发现并补齐缺失/更新的 .pcd 与 .stairwell_zones.json。"""
+        """启动与刷新时非破坏性地双向发现并补齐缺失的 .pcd 与 .stairwell_zones.json。"""
         copied_maps = []
         copied_routes = []
         if os.path.isdir(self.maps_dir) and os.access(self.maps_dir, os.W_OK):
@@ -2472,14 +2476,7 @@ class EditorAppState:
                         dst_f = os.path.join(self.maps_dir, entry)
                         if not os.path.isfile(src_f):
                             continue
-                        need_copy = not os.path.isfile(dst_f)
-                        if not need_copy:
-                            try:
-                                if os.path.getmtime(src_f) > os.path.getmtime(dst_f) + 1.0:
-                                    need_copy = True
-                            except OSError:
-                                pass
-                        if need_copy:
+                        if not os.path.exists(dst_f):
                             try:
                                 shutil.copy2(src_f, dst_f)
                                 copied_maps.append(entry)
@@ -2854,7 +2851,7 @@ def _check_pose_drift(live):
 
 
 def _check_route_start_proximity(rp, wps, body_height, max_dz_m=1.2, max_dist_m=3.0):
-    """硬门禁校验：防止跨错楼层 (dz>1.2m) 或忘记清空旧路线 (dist>3.0m) 误发车。"""
+    """校验起点，在线执行调用方传入 0.35 m 高差和 0.60 m 三维距离。"""
     if rp is None or not wps:
         return False, "", None, None
     rgz = float(rp["z"]) - float(body_height)

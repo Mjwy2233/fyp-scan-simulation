@@ -7,7 +7,7 @@
 #   - 严格保持环境隔离：仅在当前独立 ROS 2 工作空间内执行 `colcon build` 与局部 `source`，
 #     绝不修改宿主机 `/opt/ros/*`、全局 Python 环境或 `~/.bashrc`。
 #   - 支持 `--mode sim`（电脑端仿真链路演练）与 `--mode real`（山猫 M20 Pro 真机部署）。
-#   - 真机全程统一使用 Mode 3（连续 3D 参考路径 YAML）+ Super-LIO 重定位 + base_link 过滤 +
+#   - 真机全程统一使用 Mode 3（网页或 YAML 发布连续 3D 参考路径）+ Super-LIO 重定位 + base_link 过滤 +
 #     `Twist -> /NAV_CMD` 桥接（默认 `--dryrun` 空跑，需显式 `--live-chassis` 才发 `/NAV_CMD`）。
 #
 # 常用运行示例 / Usage Examples:
@@ -79,7 +79,7 @@ Options:
   --build-only                仅完成隔离构建后退出，不拉起节点
   --check-env                 仅执行只读环境与依赖自检
   --no-rviz                   不启动 RViz2 (RK3588 真机建议启用以降低 CPU 占用)
-  --pcd <path>                指定先验 PCD 地图绝对路径 (仅给重定位与 RViz)
+  --pcd <path>                指定先验 PCD 地图绝对路径 (重定位、网页与可选 RViz)
   --route <path>              指定 Mode 3 连续 3D 地面路线 YAML 路径 (同 --reference-path)
   --reference-path <path>     同 --route，透传至 reference_path_file
   --body-height <m>           覆盖机身原点离地高度 (M20 默认 0.50，需与路线录制一致)
@@ -247,25 +247,32 @@ build_workspace() {
     "${WS_ROOT}/src/planner/plan_manage/scripts"/*.py 2>/dev/null || true
 
   cd "${WS_ROOT}"
+  # Do not let each real-robot package start an independent full CPU build.
+  local build_args=()
+  if [[ "${MODE}" == "real" ]]; then
+    build_args+=(--executor sequential)
+    export MAKEFLAGS="${MAKEFLAGS:--j2}"
+    export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
+  fi
   if [[ "${scope}" == "fast" ]]; then
     echo "[BUILD] Incrementally building package 'scan_planner'..."
     local test_flag="-DBUILD_TESTING=ON"
     [[ "${MODE}" == "real" ]] && test_flag="-DBUILD_TESTING=OFF"
     # shellcheck disable=SC2086
-    colcon build ${symlink_flag} \
+    colcon build ${symlink_flag} "${build_args[@]}" \
       --packages-select scan_planner \
       --cmake-args -DCMAKE_BUILD_TYPE=Release "${test_flag}" "-DRMW_IMPLEMENTATION=${RMW_IMPLEMENTATION}"
   elif [[ "${MODE}" == "real" ]]; then
     echo "[BUILD] Building real-robot packages (drdds, basic, super_lio, planner, map_generator)..."
     # shellcheck disable=SC2086
-    colcon build ${symlink_flag} \
+    colcon build ${symlink_flag} "${build_args[@]}" \
       --packages-select drdds basic super_lio scan_planner_msgs plan_env \
         path_searching bspline_opt traj_utils scan_planner map_generator \
       --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF "-DRMW_IMPLEMENTATION=${RMW_IMPLEMENTATION}"
   else
     echo "[BUILD] Building full isolated workspace (drdds, basic, super_lio, planner, simulator)..."
     # shellcheck disable=SC2086
-    colcon build ${symlink_flag} \
+    colcon build ${symlink_flag} "${build_args[@]}" \
       --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON "-DRMW_IMPLEMENTATION=${RMW_IMPLEMENTATION}"
   fi
 }
@@ -322,6 +329,16 @@ fi
 # ------------------------------------------------------------------------------
 # 4. 启动对应流水线
 # ------------------------------------------------------------------------------
+launch_step() {
+  local launch_file="$1"
+  if [[ "${MODE}" == "real" && "${STEP}" != "demo3d" && -n "${M20_CPU_PROFILE:-}" ]]; then
+    cd "${WS_ROOT}"
+    LAUNCH_ARGS+=("launch-prefix:=python3 scripts/m20_cpu.py")
+  fi
+  echo "[LAUNCH] ros2 launch scan_planner ${launch_file} ${LAUNCH_ARGS[*]}"
+  exec ros2 launch scan_planner "${launch_file}" "${LAUNCH_ARGS[@]}"
+}
+
 if [[ "${STEP}" == "step0" ]]; then
   LAUNCH_ARGS=(
     "mode:=${MODE}"
@@ -332,8 +349,7 @@ if [[ "${STEP}" == "step0" ]]; then
   [[ -n "${ENABLE_IMU_RELAY}" ]] && LAUNCH_ARGS+=("enable_imu_relay:=${ENABLE_IMU_RELAY}")
   [[ -n "${IMU_TOPIC}" ]] && LAUNCH_ARGS+=("imu_topic:=${IMU_TOPIC}")
   [[ -n "${PCD_FILE}" ]] && LAUNCH_ARGS+=("sim_pcd_file:=${PCD_FILE}")
-  echo "[LAUNCH] ros2 launch scan_planner step0_mapping.launch.py ${LAUNCH_ARGS[*]}"
-  exec ros2 launch scan_planner step0_mapping.launch.py "${LAUNCH_ARGS[@]}"
+  launch_step step0_mapping.launch.py
 
 elif [[ "${STEP}" == "demo3d" ]]; then
   DEMO_PCD="${PCD_FILE:-${WS_ROOT}/map.pcd}"
@@ -347,8 +363,7 @@ elif [[ "${STEP}" == "demo3d" ]]; then
     "enable_dual_lidar_fusion:=true"
     "enable_rviz:=${ENABLE_RVIZ}"
   )
-  echo "[LAUNCH] ros2 launch scan_planner step1_navigation.launch.py ${LAUNCH_ARGS[*]}"
-  exec ros2 launch scan_planner step1_navigation.launch.py "${LAUNCH_ARGS[@]}"
+  launch_step step1_navigation.launch.py
 
 else
   LAUNCH_ARGS=(
@@ -373,6 +388,5 @@ else
   [[ -n "${STAIR_SKELETON}" ]] && LAUNCH_ARGS+=("stair_skeleton_file:=${STAIR_SKELETON}")
   [[ -n "${INIT_POSE}" ]] && LAUNCH_ARGS+=("init_pose:=${INIT_POSE}")
   [[ -n "${ZONES_FILE}" ]] && LAUNCH_ARGS+=("stairwell_zones_file:=${ZONES_FILE}")
-  echo "[LAUNCH] ros2 launch scan_planner step1_navigation.launch.py ${LAUNCH_ARGS[*]}"
-  exec ros2 launch scan_planner step1_navigation.launch.py "${LAUNCH_ARGS[@]}"
+  launch_step step1_navigation.launch.py
 fi

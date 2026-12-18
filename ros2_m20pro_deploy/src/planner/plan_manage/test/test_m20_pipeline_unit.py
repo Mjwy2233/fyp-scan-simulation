@@ -1243,3 +1243,33 @@ def test_floor_transfer_needs_matching_box_and_bridge_ack():
     zones[0]["x_max"] = 1.
     assert MAP_EDITOR.transfer_error(route, floors, zones, .5, ack)
     assert not MAP_EDITOR.transfer_error([(0.,0.,0.), (3.,0.,.4)], floors, [], .5, {})
+
+
+def test_field_bridge_check_rejects_stale_blocked_and_missing_dryrun():
+    data = dict(dryrun=True, guard_reason="")
+    check = FIELD_DIAG.bridge_issues
+    assert not check(data, .4, 5)
+    assert check(data, 1.3, 5) and check(None, 0, 10)
+    assert check(data, .4, 0) and check({}, 0, 10)
+    assert check(dict(data, guard_reason="cloud_timeout"), .4, 5)
+    assert check(dict(data, editor_estop=True), .4, 5)
+    assert check(dict(data, dryrun=False), .4, 0)
+    assert not check(dict(data, dryrun=False, motion_state=17), .4, 0)
+
+
+def test_newer_peer_does_not_replace_field_data(tmp_path):
+    field, peer = tmp_path / "field", tmp_path / "peer"
+    field.mkdir()
+    peer.mkdir()
+    names = ["a.pcd", "a.stairwell_zones.json", "a.yaml"]
+    for name in names:
+        (field / name).write_text("field")
+        os.utime(field / name, (1, 1))
+        (peer / name).write_text("example")
+    (peer / "b.pcd").write_text("new")
+    app = MAP_EDITOR.EditorAppState.__new__(MAP_EDITOR.EditorAppState)
+    app.maps_dir = app.routes_dir = str(field)
+    app.map_search_dirs = app.route_search_dirs = [str(field), str(peer)]
+    assert app.sync_maps_from_peers() == {"copied_maps": ["b.pcd"], "copied_routes": []}
+    assert all((field / name).read_text() == "field" for name in names)
+    assert (field / "b.pcd").read_text() == "new"

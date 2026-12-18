@@ -6,7 +6,7 @@
 #   - 全部核心逻辑直接运行在机器狗 GOS (RK3588 ARM64) 的持久化 Docker 容器内，
 #     电脑仅作 SSH 遥控终端，方便导师/同伴直接连狗复现，无需本地算力。
 #   - 自动使用持久后台容器（无 --rm）+ nohup 后台运行建图/重定位/导航/录包，
-#     彻底避免混凝土楼梯间 WiFi 闪断导致建图丢数据或进程被杀。
+#     SSH 断开后进程仍在运行，停机需明确执行相应命令。
 #   - 内置真机实测验证的跨版本 DDS 方案：
 #       * 主栈 (Super-LIO / 规划器 / 录包): rmw_cyclonedds_cpp + docker/cyclonedds_m20.xml
 #       * IMU 转发 (m20_imu_relay.py): rmw_fastrtps_cpp (/IMU -> /m20/imu, ~200 Hz)
@@ -41,9 +41,13 @@ GOS_HOST="${M20_GOS_HOST:-10.21.31.104}"
 CONTAINER_NAME="${M20_CONTAINER_NAME:-scan_planner_m20pro}"
 IMAGE_NAME="${M20_DOCKER_IMAGE:-m20-scan-planner:humble-arm64}"
 CPUSET="${M20_CPUSET:-4-7}"
+CPU_PROFILE="${M20_CPU_PROFILE:-split}"
+case "${CPU_PROFILE}" in
+  split|shared|off) ;;
+  *) echo "[WARN] Invalid M20_CPU_PROFILE. Using shared." >&2; CPU_PROFILE=shared ;;
+esac
 DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
 DEFAULT_PCD="/ws/data/maps/stair_new2_204719.pcd"
-DEFAULT_ROUTE="/ws/data/routes/stage3_1f_to_2f_full.yaml"
 DEFAULT_BODY_HEIGHT="0.50"
 
 IN_CONTAINER=false
@@ -75,13 +79,13 @@ print_help() {
 
 核心流程命令:
   up                                  启动/确保 GOS 持久容器 (CPUs 4-7) 与 /IMU->/m20/imu 转发
-  build [--fast]                      容器内编译真机包 (默认全量 10 包; 加 --fast 仅秒级增量编 scan_planner)
+  build [--fast]                      容器内编译真机包 (默认全量 10 包; 加 --fast 仅增量编 scan_planner)
   check [seconds]                     S1 传感器体检 (核查 /LIDAR/POINTS ~10Hz 与 /m20/imu ~200Hz, 默认 5s)
   check-chassis [seconds]             底盘控制前提体检 (FastDDS 核查 /MOTION_INFO RL=17、步态、高度、/HES_STATUS)
   check-plan [seconds] [--require-bspline]
                                       实地规划/楼梯间自规划活检 (核查 /lio/odom、过滤点云、/planning/bspline、/cmd_vel)
 
-  map-start [<你的地图名>]            Step 0 后台防断网建图 + rosbag2 (不传后缀 .pcd)
+  map-start [<你的地图名>]            Step 0 后台建图 + rosbag2 (缺省名 site_日期_时间)
   map-stop  [<你的地图名>]            发送 SIGINT 等待 Super-LIO 落盘与 rosbag2 完整收尾，自动校验地图
                                       (不传地图名时自动读取上次 map-start 记录的地图名)
 
@@ -94,12 +98,13 @@ print_help() {
 
   nav-dryrun [--pcd <你的地图.pcd>] [--route <你的路线.yaml>] [--gait stair|flat] [--init-pose x,y,z,r,p,yaw] [--port 8088]
                                       S1b 空跑预演 (仅发 /cmd_vel_dryrun；不传 --route 时由网页交互选点发车)
-  nav-live   [--pcd <你的地图.pcd>] [--route <你的路线.yaml>] [--gait stair|flat] [--init-pose x,y,z,r,p,yaw] [--port 8088]
+  nav-live   --pcd <你的地图.pcd> [--route <你的路线.yaml>] [--gait stair|flat] [--init-pose x,y,z,r,p,yaw] [--port 8088]
                                       实车闭环导航 (默认 flat，已标定楼梯区切 stair，--gait stair 设置全程楼梯)
 
 运维与观测命令:
   stop                                优雅停止当前建图/重定位/导航/编辑器/录包进程 (保留容器与 IMU 转发)
   down [--rm-container]               停止全部节点与 IMU 转发 (加 --rm-container 一并移除容器)
+  cpu                                 查看可用核、分组计划及在跑进程的线程亲和性和 CPU 占用
   status                              查看容器、活跃进程、已存地图/路线/rosbag 与日志路径
   logs [step0|step1|reloc|editor|imu|bag] [-f|--follow]
                                       查看最近日志 (自动过滤 CycloneDDS 33网段刷屏；加 -f 实时跟踪)
@@ -109,7 +114,8 @@ print_help() {
   M20_GOS_HOST=10.21.31.104                        M20_WS_HOST_DIR=/var/opt/robot/data/fyp_nav_ws
   M20_DATA_HOST_DIR=/var/opt/robot/data/fyp_nav_ws/data
   M20_CONTAINER_NAME=scan_planner_m20pro           M20_DOCKER_IMAGE=m20-scan-planner:humble-arm64
-  M20_CPUSET=4-7                                   ROS_DOMAIN_ID=0
+  M20_CPUSET=4-7 (仅新容器)                        ROS_DOMAIN_ID=0
+  M20_CPU_PROFILE=split|shared|off (默认 split)
 EOF
 }
 
@@ -144,7 +150,7 @@ resolve_gos_route() {
 }
 
 sync_repo_data() {
-  # 自动将仓库内与宿主机 /ws/data 下的 PCD 与路线/楼梯间配置做非破坏性增量同步（仅补齐缺失或较新文件）
+  # 自动将仓库内与宿主机 /ws/data 下的 PCD 与路线/楼梯间配置做非破坏性增量同步（仅补齐缺失文件，现场同名文件优先）
   local repo_maps="${CONTAINER_REPO_DIR}/data/maps"
   local repo_routes="${CONTAINER_REPO_DIR}/data/routes"
   local ws_maps="/ws/data/maps"
@@ -158,12 +164,16 @@ sync_repo_data() {
   mkdir -p "${ws_maps}" "${ws_routes}"
   if [[ -d "${repo_maps}" ]]; then
     for f in "${repo_maps}"/*.pcd; do
-      [[ -f "$f" ]] && cp -u "$f" "${ws_maps}/" 2>/dev/null || true
+      if [[ -f "$f" && ! -e "${ws_maps}/${f##*/}" ]]; then
+        cp -n "$f" "${ws_maps}/" || echo "[WARN] Could not seed $f" >&2
+      fi
     done
   fi
   if [[ -d "${repo_routes}" ]]; then
     for f in "${repo_routes}"/*.stairwell_zones.json "${repo_routes}"/*.yaml; do
-      [[ -f "$f" ]] && cp -u "$f" "${ws_routes}/" 2>/dev/null || true
+      if [[ -f "$f" && ! -e "${ws_routes}/${f##*/}" ]]; then
+        cp -n "$f" "${ws_routes}/" || echo "[WARN] Could not seed $f" >&2
+      fi
     done
   fi
 }
@@ -217,6 +227,7 @@ ensure_container() {
 run_in_container() {
   local cmd="$1"
   local full_cmd="set -eo pipefail
+export M20_CPU_PROFILE=${CPU_PROFILE}
 export ROS_DOMAIN_ID=${DOMAIN_ID}
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 if [[ -f ${CONTAINER_REPO_DIR}/docker/cyclonedds_m20.xml ]]; then
@@ -241,6 +252,7 @@ ${cmd}"
 run_in_container_tty() {
   local cmd="$1"
   local full_cmd="set -eo pipefail
+export M20_CPU_PROFILE=${CPU_PROFILE}
 export ROS_DOMAIN_ID=${DOMAIN_ID}
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 if [[ -f ${CONTAINER_REPO_DIR}/docker/cyclonedds_m20.xml ]]; then
@@ -268,7 +280,7 @@ if ps -eo comm=,args= | awk '\''$1 ~ /^python/ && $0 ~ /m20_imu_relay\.py/ {ok=1
 else
   echo "[GOS] Starting background FastDDS IMU relay (/IMU -> /m20/imu)..."
   nohup env -u FASTRTPS_DEFAULT_PROFILES_FILE RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
-    python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/m20_imu_relay.py \
+    python3 scripts/m20_cpu.py python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/m20_imu_relay.py \
       --input /IMU --output /m20/imu \
     </dev/null >/ws/data/logs/imu_relay.log 2>&1 &
   sleep 2
@@ -372,16 +384,35 @@ python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/m20_field_diag.py 
 }
 
 cmd_map_start() {
-  local raw_name="${1:-building_1f_2f}"
+  local raw_name="${1:-site_$(date +%Y%m%d_%H%M%S)}"
   local map_stem="${raw_name%.pcd}"
   local map_file="${map_stem}.pcd"
+  if [[ ! "${map_stem}" =~ ^[[:alnum:]_-][[:alnum:]_.-]*$ ]]; then
+    echo "[ERROR] Use a simple map name without spaces or directories." >&2
+    exit 2
+  fi
 
   ensure_container
+  run_in_container "
+if [[ -e /ws/data/maps/${map_file} ]]; then
+  echo '[ERROR] Map already exists. Use a new name for each mapping run.' >&2
+  exit 1
+fi
+"
   ensure_imu_relay
   stop_workloads
-
   run_in_container "
-rm -f /ws/data/maps/PCD/scans_*.pcd 2>/dev/null || true
+# The previous process can finish writing the file while stopping.
+if [[ -e /ws/data/maps/${map_file} ]]; then
+  echo '[ERROR] Map already exists. Use a new name for each mapping run.' >&2
+  exit 1
+fi
+# Super-LIO reuses PCD/ for fragments. Preserve the previous run, including crash recovery data.
+if [[ -d /ws/data/maps/PCD ]]; then
+  BACKUP=\$(mktemp -d /ws/data/maps/fragments.XXXXXXXX)
+  mv /ws/data/maps/PCD \"\$BACKUP/\"
+  echo \"[GOS] Previous fragments: \$BACKUP/PCD\"
+fi
 printf '%s\n' '${map_stem}' > /ws/data/logs/.active_map_name
 STAMP=\$(date +%Y%m%d_%H%M%S)
 BAG_PATH=\"/ws/data/bags/${map_stem}_\${STAMP}\"
@@ -389,25 +420,35 @@ BAG_PATH=\"/ws/data/bags/${map_stem}_\${STAMP}\"
 if [[ -x /ws/SCAN-Planner-Ros2/install/scan_planner/lib/scan_planner/odom_to_tf.py ]] || \
    [[ -f /ws/SCAN-Planner-Ros2/install/scan_planner/share/scan_planner/launch/step0_mapping.launch.py ]]; then
   echo \"[GOS] Launching Step 0 mapping pipeline via step0_mapping.launch.py (map=${map_file})...\"
-  nohup ros2 launch scan_planner step0_mapping.launch.py \
+  nohup ros2 launch scan_planner step0_mapping.launch.py \"launch-prefix:=python3 scripts/m20_cpu.py\" \
     mode:=real enable_rviz:=false enable_imu_relay:=false \
     map_dir:=/ws/data/maps map_name:=${map_stem} \
     bag_dir:=/ws/data/bags record_bag:=true \
     </dev/null >/ws/data/logs/step0_mapping.log 2>&1 &
 else
   echo \"[GOS] scan_planner not built yet; launching Super-LIO mapping + rosbag2 directly...\"
-  nohup ros2 launch super_lio m20_mapping.launch.py \
+  nohup ros2 launch super_lio m20_mapping.launch.py \"launch-prefix:=python3 scripts/m20_cpu.py\" \
     imu_topic:=/m20/imu save_map:=true save_map_dir:=/ws/data/maps map_name:=${map_file} rviz:=false \
     </dev/null >/ws/data/logs/step0_mapping.log 2>&1 &
-  nohup ros2 bag record -o \"\${BAG_PATH}\" /LIDAR/POINTS /m20/imu /lio/odom /tf /tf_static \
+  MAPPING_PID=\$!
+  nohup python3 scripts/m20_cpu.py ros2 bag record -o \"\${BAG_PATH}\" /LIDAR/POINTS /m20/imu /lio/odom /tf /tf_static \
     </dev/null >/ws/data/logs/step0_bag.log 2>&1 &
 fi
 
+LAUNCH_PID=\$!
 sleep 4
+if [[ -n \"\${MAPPING_PID:-}\" ]] && ! kill -0 \"\$MAPPING_PID\" 2>/dev/null; then
+  echo '[ERROR] Super-LIO exited. Check logs step0 and stop remaining workloads.' >&2
+  exit 1
+fi
 echo '--- Recent Step 0 log (filtered) ---'
 grep -v 'ddsi_udp_conn_write' /ws/data/logs/step0_mapping.log | tail -n 20 || true
 echo '------------------------------------'
-echo \"[OK] Step 0 mapping running in background (survives WiFi drop).\"
+if ! kill -0 \"\$LAUNCH_PID\" 2>/dev/null || grep -Eq 'process has died|Caught exception in launch|executable .* not found' /ws/data/logs/step0_mapping.log; then
+  echo '[ERROR] Startup failed. Check step0_mapping.log and stop remaining workloads.' >&2
+  exit 1
+fi
+echo 'Step 0 launch started. Verify mapping and bag with status.'
 echo \"     1) Stay still until the log shows Map init done, then teleoperate slowly.\"
 echo \"     2) When done, run: ./scripts/m20_gos.sh map-stop ${map_stem}\"
 "
@@ -439,6 +480,11 @@ for i in \$(seq 1 45); do
   sleep 1
 done
 
+if [[ -n \"\${ALIVE}\" ]]; then
+  echo '[ERROR] Merge or recording is still active. Check status before reading the map.' >&2
+  exit 1
+fi
+
 echo '--- Super-LIO save & timing summary ---'
 grep -v 'ddsi_udp_conn_write' /ws/data/logs/step0_mapping.log | tail -n 25 || true
 echo '---------------------------------------'
@@ -451,7 +497,11 @@ echo \"  PCD    : ${map_path}\"
 [[ -n \"\${LATEST_BAG}\" ]] && echo \"  Rosbag : \${LATEST_BAG}\"
 echo '  Pull to PC:'
 echo \"    ./scripts/m20_pc.sh pull-map ${map_stem}.pcd\"
-[[ -n \"\${LATEST_BAG}\" ]] && echo \"    ./scripts/m20_pc.sh pull-bag \$(basename \"\${LATEST_BAG}\")\"
+if [[ -n \"\${LATEST_BAG}\" ]]; then
+  echo \"    ./scripts/m20_pc.sh pull-bag \$(basename \"\${LATEST_BAG}\")\"
+else
+  echo '[WARN] No matching bag found. Check status and logs step0.' >&2
+fi
 "
 }
 
@@ -485,17 +535,22 @@ if [[ ! -f \"${pcd_arg}\" ]]; then
   exit 1
 fi
 echo '[GOS] Launching background Super-LIO relocalization on ${pcd_arg} (init_pose=${init_pose:-0,0,0,0,0,0})...'
-nohup ros2 launch super_lio m20_relocation.launch.py \
+nohup ros2 launch super_lio m20_relocation.launch.py \"launch-prefix:=python3 scripts/m20_cpu.py\" \
   imu_topic:=/m20/imu save_map_dir:=${map_dir} map_name:=${map_name} ${init_arg} rviz:=false \
   </dev/null >/ws/data/logs/reloc.log 2>&1 &
+LAUNCH_PID=\$!
 if [[ -f /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/odom_to_tf.py ]]; then
-  nohup python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/odom_to_tf.py \
+  nohup python3 scripts/m20_cpu.py python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/odom_to_tf.py \
     --ros-args -p odom_topic:=/lio/odom -p parent_frame:=world -p child_frame:=base_link \
     </dev/null >/ws/data/logs/odom_to_tf.log 2>&1 &
 fi
 sleep 4
 grep -v 'ddsi_udp_conn_write' /ws/data/logs/reloc.log | tail -n 20 || true
-echo '[OK] Relocalization running in background. Check /lio/odom or run ./scripts/m20_gos.sh route-record'
+if ! kill -0 \"\$LAUNCH_PID\" 2>/dev/null || grep -Eq 'process has died|Caught exception in launch|executable .* not found' /ws/data/logs/reloc.log; then
+  echo '[ERROR] Startup failed. Check reloc.log and stop remaining workloads.' >&2
+  exit 1
+fi
+echo 'Relocalization launch started. Check /lio/odom and pose alignment.'
 "
 }
 
@@ -532,13 +587,13 @@ if ! ps -eo comm=,args= | awk '\$1 != \"bash\" && \$1 != \"sh\" && \$1 != \"awk\
   echo '       ./scripts/m20_gos.sh reloc-start ${pcd_arg}'
   exit 1
 fi
-python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/route_recorder.py \
+python3 scripts/m20_cpu.py python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/route_recorder.py \
   --odom /lio/odom --body-height ${DEFAULT_BODY_HEIGHT} --frame-id world \
   --auto-dist ${auto_dist} --output \"${out_yaml}\"
 
 if [[ -f \"${out_yaml}\" ]]; then
   echo '[GOS] Generating reversed return route: ${rev_yaml}'
-  python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/route_recorder.py \
+  python3 scripts/m20_cpu.py python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/route_recorder.py \
     --reverse-from \"${out_yaml}\" --output \"${rev_yaml}\"
   echo '[GOS] Validating forward route...'
   if [[ -f \"${pcd_arg}\" ]]; then
@@ -579,13 +634,18 @@ sleep 1
 ps -eo pid=,comm=,args= | awk '\$2 != \"bash\" && \$2 != \"sh\" && \$2 != \"awk\" && \$0 ~ /map_route_editor\.py/ {print \$1}' | xargs -r kill -TERM 2>/dev/null || true
 sleep 1
 echo \"[GOS] Starting Web Map Route Editor on port ${port} (pcd=${pcd_arg})...\"
-nohup python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/map_route_editor.py \
+nohup python3 scripts/m20_cpu.py python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/map_route_editor.py \
   --pcd \"${pcd_arg}\" --maps-dir /ws/data/maps --routes-dir /ws/data/routes \
   --body-height ${DEFAULT_BODY_HEIGHT} --frame-id world --odom /lio/odom --port \"${port}\" \
   </dev/null >/ws/data/logs/editor.log 2>&1 &
+LAUNCH_PID=\$!
 sleep 2
 tail -n 15 /ws/data/logs/editor.log || true
-echo \"[OK] Open in browser: http://${GOS_HOST}:${port}\"
+if ! kill -0 \"\$LAUNCH_PID\" 2>/dev/null || grep -Eq 'process has died|Caught exception in launch|executable .* not found' /ws/data/logs/editor.log; then
+  echo '[ERROR] Startup failed. Check editor.log and stop remaining workloads.' >&2
+  exit 1
+fi
+echo 'Open in browser: http://${GOS_HOST}:${port}'
 "
 }
 
@@ -628,6 +688,10 @@ cmd_nav() {
   [[ -z "${pcd}" && ${#positional[@]} -ge 1 ]] && pcd="${positional[0]}"
   [[ -z "${route}" && ${#positional[@]} -ge 2 ]] && route="${positional[1]}"
 
+  if [[ "${mode_kind}" == "live" && -z "${pcd}" ]]; then
+    echo "[ERROR] nav-live requires an explicit field map (--pcd). No example map will be selected." >&2
+    exit 2
+  fi
   pcd="$(resolve_gos_pcd "${pcd}")"
   route="$(resolve_gos_route "${route}")"
   if [[ -n "${stair_skeleton}" && "${stair_skeleton}" != /* ]]; then
@@ -647,7 +711,7 @@ cmd_nav() {
     echo "   1. NOS (10.21.31.106) original planner.service is STOPPED."
     echo "   2. Robot is in Navigation Mode + RL(17) and stationary for gait switch."
     echo "   3. Safety spotter holds remote controller & E-stop at all times."
-    echo "   4. Emergency stop anytime: Web red E-STOP / remote E-stop / ./scripts/m20_gos.sh stop"
+    echo "   4. Use the physical E-stop for emergencies. Web and SSH depend on the network."
     echo "========================================================================"
   fi
 
@@ -701,11 +765,16 @@ nohup ./deploy.sh --mode real --step step1 --skip-build --no-rviz --no-imu-relay
   --gait \"${gait}\" ${bridge_flag}${extra_flags_escaped} --real-confirm \
   </dev/null >/ws/data/logs/step1_nav.log 2>&1 &
 
+LAUNCH_PID=\$!
 sleep 4
 echo '--- Recent Step 1 log (filtered) ---'
 grep -v 'ddsi_udp_conn_write' /ws/data/logs/step1_nav.log | tail -n 25 || true
 echo '------------------------------------'
-echo '[OK] Step 1 navigation running in background (survives WiFi drop).'
+if ! kill -0 \"\$LAUNCH_PID\" 2>/dev/null || grep -Eq 'process has died|Caught exception in launch|executable .* not found' /ws/data/logs/step1_nav.log; then
+  echo '[ERROR] Startup failed. Check step1_nav.log and stop remaining workloads.' >&2
+  exit 1
+fi
+echo 'Step 1 launch started. Verify localization, bridge and check-plan before execution.'
 if [[ \"${no_editor}\" != \"true\" ]]; then
   echo \"     Web Map Editor : http://${GOS_HOST}:${editor_port}\"
 fi
@@ -820,6 +889,7 @@ case "${SUBCMD}" in
   nav-live)     cmd_nav "live" "$@" ;;
   stop)         stop_workloads ;;
   down)         cmd_down "$@" ;;
+  cpu)          run_in_container 'python3 scripts/m20_cpu.py --report' ;;
   status)       cmd_status ;;
   logs)         cmd_logs "$@" ;;
   shell)        cmd_shell ;;

@@ -81,7 +81,7 @@ print_help() {
 【5. 离线 ARM64 Docker 镜像与实机远程辅助】
   build-arm64-image [out.tar.gz]             构建并导出 GOS (RK3588 ARM64) 离线 Docker 镜像包
   push-arm64-image [in.tar.gz]               上传 ARM64 镜像包至 GOS (${GOS_WS}/)
-  nos-planner <stop|start|status>            停止/恢复/查询 NOS (${NOS_HOST}) 原厂 planner.service
+  nos-planner <stop|start|status|is-active>            停止/恢复/查询 NOS (${NOS_HOST}) 原厂 planner.service
   gos <m20_gos_subcommand...>                通过 SSH 直接远程调用 GOS 上的 ./scripts/m20_gos.sh
 
 环境变量覆盖 (可选):
@@ -176,11 +176,12 @@ cmd_test() {
   cd "${REPO_DIR}"
   echo "[TEST] Running Python unit tests..."
   PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -v \
+    scripts/test_m20_cpu.py \
     src/planner/plan_manage/test/test_m20_pipeline_unit.py \
     src/planner/plan_manage/test/test_reference_path_publisher_unit.py
   if [[ "${run_colcon}" == "true" ]]; then
-    echo "[TEST] Running full colcon test suite for scan_planner (gtest + pytest + launch_testing)..."
-    colcon test --packages-select scan_planner --event-handlers console_direct+
+    echo "[TEST] Running full colcon test suite for scan_planner and super_lio (gtest + pytest + launch_testing)..."
+    colcon test --packages-select scan_planner super_lio --event-handlers console_direct+
     colcon test-result --verbose
   fi
 }
@@ -357,6 +358,8 @@ cmd_sim_2d() {
   if [[ "${no_rviz}" == "false" && ( -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ) ]]; then
     ros2 launch scan_planner rviz.launch.py rviz_config:=default.rviz &
     local rviz_pid=$!
+    # The local variable no longer exists when the EXIT trap runs.
+    # shellcheck disable=SC2064
     trap "kill ${rviz_pid} 2>/dev/null || true" EXIT INT TERM
   fi
   ros2 launch scan_planner run.launch.py \
@@ -540,8 +543,8 @@ cmd_sync_code() {
   echo "[OK] Repository synced. Next on GOS (${GOS_USER}@${GOS_HOST}):"
   echo "     ssh ${GOS_USER}@${GOS_HOST}"
   echo "     cd ${GOS_REPO_DIR}"
-  echo "     ./scripts/m20_gos.sh build --fast   # 仅改 scan_planner/网页/配置时秒级增量编译"
-  echo "     ./scripts/m20_gos.sh build          # 首次部署或改动 Super-LIO/drdds 时全量编译"
+  echo "     ./scripts/m20_gos.sh build --fast   # 仅限 scan_planner 包改动"
+  echo "     ./scripts/m20_gos.sh build          # 首次部署或改动 plan_env、Super-LIO、drdds 等包时全量编译"
 }
 
 cmd_build_arm64_image() {
@@ -599,9 +602,13 @@ cmd_nos_planner() {
       state="$(ssh "${NOS_USER}@${NOS_HOST}" "systemctl is-active planner.service || true" | tr -d '\r\n')"
       echo "[NOS] planner.service = ${state:-unknown}"
       if [[ "${state}" == "inactive" || "${state}" == "dead" ]]; then
-        echo "      [OK] 原厂规划已停止，可以安全运行 nav-live。"
+        echo "      [OK] 原厂规划已停止。仍需核对重定位、RL(17)、急停与空跑结果。"
       elif [[ "${state}" == "active" ]]; then
         echo "      [WARN] 原厂规划正在运行，实车 nav-live 前请先执行: ./scripts/m20_pc.sh nos-planner stop"
+        return 1
+      else
+        echo "[ERROR] 无法确认原厂规划已停止，请检查 SSH 和服务状态。" >&2
+        return 1
       fi
       ;;
     status)
