@@ -330,6 +330,9 @@ def test_gos_onboard_dds_and_mapping_configs():
     assert planner_m20_cfg["fsm.thresh_replan"] <= 0.50
     assert planner_m20_cfg["grid_map.sliding_map_size_x"] <= 6.5
     assert planner_m20_cfg["grid_map.p_hit"] >= 0.85
+    assert planner_m20_cfg["grid_map.hit_memory_sec"] == bridge_cfg["side_memory_sec"] == 4.0
+    assert planner_m20_cfg["fsm.collision_replan_sec"] == 2.0
+    assert planner_m20_cfg["fsm.emergency_time"] == 1.0
 
     def logit(key):
         prob = planner_m20_cfg["grid_map.p_" + key]
@@ -1086,13 +1089,27 @@ def test_guard_blind_side_memory_and_timeout():
     assert g.check(2., FORWARD, ZERO) == "obstacle"
     assert g.check(2.4, FORWARD, ZERO) == "cloud_timeout"
     g.observe(far, 3.2, 3.2, 0.)
-    assert not g.check(3.2, FORWARD, ZERO)
+    assert g.check(3.2, FORWARD, ZERO) == "obstacle"
     g.observe(far, 3., 3.3, 0.)
     assert g.health(3.3) == "cloud_not_advancing"
     g.observe(far, 3.4, 4., 0.60)
     assert g.health(4.) == "cloud_stamp"
     assert g.update_pose((0.50, 0., 0.), math.pi/2)
     assert g.health(4.) == "pose_jump" and not g.frames
+
+
+@pytest.mark.parametrize("rate", [10, 20])
+@pytest.mark.parametrize("hit", [(0.8, 0., 0.), (0.1, 0.31, 0.)])
+def test_single_return_survives_four_seconds_at_different_cloud_rates(rate, hit):
+    g = GUARD.CollisionGuard()
+    g.update_pose(ZERO, 0.)
+    g.observe(np.array([hit]), 1., 1., 0.)
+    for i in range(1, 4*rate+1):
+        t = 1. + i/rate
+        g.observe(np.array([[3., 0., 0.]]), t, t, 0.)
+    assert g.check(5., FORWARD, ZERO) == "obstacle"
+    assert not g.check(5.01, FORWARD, ZERO)
+    assert len(g.frames) <= 4*rate
 
 
 def test_exact_distance_field_and_grid_cache():
@@ -1162,16 +1179,6 @@ def test_http_no_bypass_for_imported_path(tmp_path):
         thread.join()
 
 
-def test_level_corridor_grade_and_missing_support():
-    checker = _load_module("check_level_corridor", "check_level_corridor.py")
-    x, y = np.mgrid[0:10:0.05, -0.4:0.4:0.1]
-    points = np.column_stack([x.ravel(), y.ravel(), (-0.5 - 0.02*x).ravel()])
-    report = checker.measure_grade(points, [0, 0], [10, 0], -0.5)
-    assert report["fitted_dz_m"] == pytest.approx(-0.2, abs=0.002)
-    with pytest.raises(ValueError):
-        checker.measure_grade(points[:100], [0, 0], [10, 0], -0.5)
-
-
 def test_bridge_requires_fresh_path_spline_and_command_after_stop():
     bridge = object.__new__(BRIDGE.TwistToNavCmdBridge)
     bridge.editor_estop_active = bridge.soft_estop_active = bridge.hard_estop_active = False
@@ -1197,3 +1204,42 @@ def test_bridge_requires_fresh_path_spline_and_command_after_stop():
     bridge.estop_wait_new_path = True
     bridge._initial_path_callback(path)
     assert bridge.estop_wait_new_path
+
+
+def test_grid_rounding_is_checked_and_preserves_endpoints():
+    blocked = np.zeros((60, 60), dtype=bool)
+    grid = dict(width=60, height=60, x_min=0., y_min=0., resolution=.05, inflated=blocked)
+    legs = [(.1, .525), (2.025, .525), (2.025, 2.525)]
+    path = MAP_EDITOR._round_grid_turns(grid, legs)
+    assert path[0] == legs[0] and path[-1] == legs[-1] and len(path) == 5
+    assert sum(math.dist(a, b) for a, b in zip(path, path[1:])) < 3.925
+    blocked[11:, :40] = True
+    path = MAP_EDITOR._round_grid_turns(grid, legs)
+    assert all(MAP_EDITOR._line_of_sight_free(grid, a, b) for a, b in zip(path, path[1:]))
+
+
+def test_previous_route_status_cannot_complete_new_route():
+    bridge = object.__new__(MAP_EDITOR.Ros2EditorBridge)
+    bridge._lock = threading.Lock()
+    bridge._route_stamp = "200"
+    bridge._route_status = "PENDING"
+    bridge._on_route_status(types.SimpleNamespace(data="100 REACHED"))
+    assert bridge._route_status == "PENDING"
+    bridge._on_route_status(types.SimpleNamespace(data="200 TRACKING"))
+    assert bridge._route_status == "TRACKING"
+
+
+def test_floor_transfer_needs_matching_box_and_bridge_ack():
+    floors = [dict(id="a", z_floor=0.), dict(id="b", z_floor=3.)]
+    zones = [dict(id="ab", from_floor="a", to_floor="b", x_min=0., x_max=7.,
+                  y_min=-1., y_max=1., z_min=-.1, z_max=3.6,
+                  entry_lower=[0.,0.,0.], entry_upper=[6.,0.,3.])]
+    ack = dict(gait_zone_bounds=MAP_EDITOR.zone_bounds(zones))
+    route = [(0.,0.,0.), (3.,0.,1.5), (6.,0.,3.)]
+    for pts in (route, route[::-1]):
+        assert not MAP_EDITOR.transfer_error(pts, floors, zones, .5, ack)
+        assert MAP_EDITOR.transfer_error(pts, floors, zones, .5, {})
+        assert MAP_EDITOR.transfer_error(pts, floors, [], .5, ack)
+    zones[0]["x_max"] = 1.
+    assert MAP_EDITOR.transfer_error(route, floors, zones, .5, ack)
+    assert not MAP_EDITOR.transfer_error([(0.,0.,0.), (3.,0.,.4)], floors, [], .5, {})

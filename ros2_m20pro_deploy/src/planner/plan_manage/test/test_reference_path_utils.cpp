@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <plan_manage/reference_path_utils.h>
+#include <plan_manage/m20_route.h>
 
 namespace
 {
@@ -77,6 +78,51 @@ TEST(ReferencePathUtils, RejectsNonFiniteCoordinates)
   std::vector<Eigen::Vector3d> waypoints;
   EXPECT_FALSE(scan_planner::prepareReferenceWaypoints(path, 0.4, 0.5, waypoints));
   EXPECT_TRUE(waypoints.empty());
+}
+
+TEST(M20Route, StopsAtOriginalGoalOnFreshSamplesOnly)
+{
+  scan_planner::M20Route route;
+  route.reset({{0.,0.,0.},{0.6,0.,0.}}, 0.);
+  const Eigen::Vector3d goal(0.6, 0., 0.);
+  EXPECT_FALSE(route.observe(goal, 0.4, 0., 0.1));
+  EXPECT_FALSE(route.observe(goal, 0., 0.25, 0.2));
+  EXPECT_FALSE(route.observe(goal, 0., 0., 0.3));
+  EXPECT_FALSE(route.observe(goal, 0., 0., 1.0));  // gap resets dwell
+  EXPECT_FALSE(route.observe({0.6,0.,0.25}, 0., 0., 1.1));
+  EXPECT_FALSE(route.observe(goal, 0., 0., 1.2));
+  EXPECT_FALSE(route.observe(goal, 0., 0., 1.4));
+  EXPECT_TRUE(route.observe(goal, 0., 0., 1.65));
+}
+
+TEST(M20Route, OverlappingReturnDoesNotSkipOutboundLeg)
+{
+  scan_planner::M20Route route;
+  route.reset({{0.,0.,0.},{3.,0.,0.},{3.,1.,0.},{0.,1.,0.},{0.,0.,0.}}, 0.);
+  for (int i = 0; i <= 125; i++)
+    EXPECT_FALSE(route.observe({0.,0.,0.}, 0., 0., 0.1*i));
+  EXPECT_NEAR(route.remaining(), 8., 1e-6);
+  EXPECT_TRUE(route.stalled(12.5));
+  EXPECT_DOUBLE_EQ(route.lookahead(2.4), 2.4);
+}
+
+TEST(M20Route, ShortensBeforeLandingAndTracksBothDirections)
+{
+  std::vector<Eigen::Vector3d> pts{{0.,0.,0.},{2.,0.,1.},{2.,1.,1.},{0.,1.,2.}};
+  for (int dir = 0; dir < 2; ++dir)
+  {
+    scan_planner::M20Route route;
+    route.reset(pts, 0.);
+    double t = 0.;
+    for (size_t i = 0; i + 1 < pts.size(); ++i)
+      for (int j = 0; j < 10; ++j)
+      {
+        EXPECT_FALSE(route.observe(pts[i] + 0.1*j*(pts[i+1]-pts[i]), 0.3, 0., t += 0.1));
+        if (i == 0 && j == 6) { EXPECT_LT(route.lookahead(2.4), 1.7); }
+      }
+    EXPECT_LT(route.remaining(), 0.3);
+    std::reverse(pts.begin(), pts.end());
+  }
 }
 
 }  // namespace

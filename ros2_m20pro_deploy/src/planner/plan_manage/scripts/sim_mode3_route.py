@@ -305,6 +305,7 @@ def run_ros2_mode3_simulation(args):
         "-r", f"sensor_pose:={odom_topic}",
         "-r", f"cloud:={cloud_topic}",
         "-r", f"initial_path:={path_topic}",
+        "-r", f"planning/route_status:={ns}/route_status",
         "-r", f"planning/bspline:={bspline_topic}",
         "-r", f"planning/go2_execution_frozen:={frozen_topic}",
     ]
@@ -318,7 +319,8 @@ def run_ros2_mode3_simulation(args):
         "-p", f"max_vx:={max_vx}",
         "-p", f"max_vy:={max_vy}",
         "-p", f"max_vyaw:={max_vyaw}",
-        "-p", "finish_dist:=0.15",
+        "-p", "finish_dist:=0.10",
+        "-p", "max_tracking_lag:=0.14",
         "-p", "m20_tracking:=true",
         "-p", "heading_error_threshold:=0.35",
         "-p", "allow_reverse:=false",
@@ -370,10 +372,12 @@ def run_ros2_mode3_simulation(args):
             self.path_pub = self.create_publisher(Path, path_topic, path_qos)
 
             self.cmd_sub = self.create_subscription(Twist, output_topic, self._on_cmd, 1)
+            from std_msgs.msg import String
+            self.route_status = ""
+            self.route_sub = self.create_subscription(String, f"{ns}/route_status", self._on_result, 10)
             self.hold_ticks = 0
             if args.with_bridge:
                 self.hold_sub = self.create_subscription(Bool, f"{ns}/execution_hold", self._on_hold, 1)
-                from std_msgs.msg import String
                 self.zone_pub = self.create_publisher(String, f"{ns}/stairwell_zones", path_qos)
                 self.zone_pub.publish(String(data=json.dumps({"zones": zones})))
             self.bspline_sub = self.create_subscription(Bspline, bspline_topic, self._on_bspline, 10)
@@ -402,7 +406,6 @@ def run_ros2_mode3_simulation(args):
             self.path_published = False
             self.start_wall = time.monotonic()
             self.last_step_wall = self.start_wall
-            self.goal_reached_wall = None
             self.done = False
             self.done_reason = "running"
 
@@ -420,6 +423,9 @@ def run_ros2_mode3_simulation(args):
 
             self.sim_timer = self.create_timer(0.01, self._step_physics)   # 100 Hz
             self.cloud_timer = self.create_timer(0.10, self._pub_lidar)    # 10 Hz
+
+        def _on_result(self, msg):
+            self.route_status = msg.data.split()[-1]
 
         def _on_cmd(self, msg):
             self.cmd_vx = max(-max_vx, min(max_vx, float(msg.linear.x)))
@@ -589,15 +595,10 @@ def run_ros2_mode3_simulation(args):
                 )
 
             # Termination checks
-            if goal_dist_3d < 0.35 and self.progress_idx >= len(env.ref_dense) - 15:
-                if self.goal_reached_wall is None:
-                    self.goal_reached_wall = now_wall
-                elif now_wall - self.goal_reached_wall >= 1.2:
-                    self.done = True
-                    self.done_reason = "goal_reached"
-                    return
-            else:
-                self.goal_reached_wall = None
+            if self.route_status == "REACHED":
+                self.done = True
+                self.done_reason = "goal_reached" if goal_dist_3d <= 0.25 else "false_arrival"
+                return
 
             # Stall detection (> 14s without moving > 0.12m after path published)
             if self.path_published:
@@ -658,10 +659,11 @@ def _compute_summary(node, env, waypoints, history):
     errs_xy = [h["err_xy"] for h in history] or [0.0]
     errs_z = [h["err_z"] for h in history] or [0.0]
     elapsed = history[-1]["t"] if history else 0.0
-    final_goal_d = history[-1]["goal_dist_3d"] if history else 999.0
+    final_goal_d = math.dist((node.x, node.y, node.ground_z), waypoints[-1])
     progress_pct = round(100.0 * float(env.ref_s[node.progress_idx]) / max(0.1, env.total_ref_len), 1)
     return {
         "ok": node.done_reason == "goal_reached",
+        "planner_status": node.route_status,
         "done_reason": node.done_reason,
         "elapsed_sec": round(elapsed, 2),
         "ref_length_m": round(env.total_ref_len, 2),

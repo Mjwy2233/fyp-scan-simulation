@@ -150,7 +150,7 @@ sudo docker load < /var/opt/robot/data/fyp_nav_ws/m20-scan-planner-arm64.tar.gz
 ### 2.1 录图前现场准备
 1. 目标楼层楼梯间防火门全部用门挡**撑到全开**；
 2. 操作员全程站在机器狗**正后方 ≥ 1.5 m** 跟随，避免挡住后雷达；
-3. 将狗放在 1F 宽阔起点，启动录图后**原地静止 5 秒**，再以 `≤ 0.35 m/s` 缓慢匀速遥控走完全程。
+3. 将狗放在 1F 宽阔起点，启动录图后**原地静止至日志出现 `Map init done`**，再以 `≤ 0.35 m/s` 缓慢匀速遥控走完全程。
 
 ### 2.2 启动录图
 
@@ -166,7 +166,7 @@ cd /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2
 # 2. 启动后台防断网建图 + 同步 rosbag2 录制（<你的地图名> 不带 .pcd 后缀）
 ./scripts/m20_gos.sh map-start <你的地图名>
 
-# 3. 查看日志确认初始化完成（看到 "KF init done" 与 "Map init done" 后静止满 5 秒再起步）
+# 3. 查看日志确认初始化完成（看到 "Map init done" 后即可起步）
 ./scripts/m20_gos.sh logs step0 -f
 # 按 Ctrl+C 仅退出日志查看，不会停止后台建图！
 ```
@@ -359,6 +359,10 @@ cd /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2
 
 ## 7. 功能 6：实机操作与 Mode 3 避障跟随路径
 
+**当前版本**　首次部署必须全量编译。优先用已核对地图和网页单点目标。导航在线时切图需重启对应的定位与导航。`--gait stair` 会让区外也用楼梯步态。旧图 stage1 至 stage3 不能直接执行。
+
+网页下发后先看“等待规划器接收”，再看跟踪、保护和终态。只有当前任务的规划器回执“已到达原目标并停稳”才代表完成。任务未到位、定位丢失、起点不符、长期无进展均需现场复核。详见[现场复测说明](M20_FIELD_UPDATE.md)。
+
 > **实机操作 4 条安全铁律（严守「先空跑、后上车」）**：
 > 1. 实车 `nav-live` 前必须先**停止 NOS 原厂 `planner.service`**，防止双源抢控 `/NAV_CMD`；
 > 2. 遥控器保持机器狗处于 **导航模式 + RL 控制 (`state=17`)**；
@@ -405,8 +409,8 @@ cd /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2
 # 方式 A：网页交互选点发车（不预传 --route，最常用）
 ./scripts/m20_gos.sh nav-dryrun --pcd <你的地图.pcd> --gait flat --port 8088
 
-# 方式 B：预加载已有路线自动校验演练（爬楼梯把 --gait flat 换为 --gait stair）
-# ./scripts/m20_gos.sh nav-dryrun --pcd <你的地图.pcd> --route <你的路线.yaml> --gait stair --port 8088
+# 方式 B：预加载已有路线自动校验演练（保留区域切换）
+# ./scripts/m20_gos.sh nav-dryrun --pcd <你的地图.pcd> --route <你的路线.yaml> --gait flat --port 8088
 ```
 
 打开 `http://10.21.31.104:8088` 核对：
@@ -426,18 +430,18 @@ cd /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2
 # 情况 1：纯平层走廊导航与避障测试（--gait flat，带入当前小狗坐标可免去重新定位）
 ./scripts/m20_gos.sh nav-live --pcd <你的地图.pcd> --gait flat --init-pose "<初始位姿>" --port 8088
 
-# 情况 2：跨楼层爬楼梯导航（--gait stair，进楼梯间包围盒自动锁爬楼限速）
-# ./scripts/m20_gos.sh nav-live --pcd <你的地图.pcd> --gait stair --init-pose "<初始位姿>" --port 8088
+# 情况 2：跨楼层爬楼梯导航（平地用 flat，已标定楼梯区自动切换）
+# ./scripts/m20_gos.sh nav-live --pcd <你的地图.pcd> --gait flat --init-pose "<初始位姿>" --port 8088
 
 # 情况 3：直接自动执行已校验好的路线 YAML（追加 --route <你的路线.yaml>）
-# ./scripts/m20_gos.sh nav-live --pcd <你的地图.pcd> --route <你的路线.yaml> --gait stair --port 8088
+# ./scripts/m20_gos.sh nav-live --pcd <你的地图.pcd> --route <你的路线.yaml> --gait flat --port 8088
 ```
 
 等约 5 秒后，在电脑浏览器按 **`F5` 刷新 `http://10.21.31.104:8088`**：
 1. 点「**刷新自检**」，核对右侧 `PREFLIGHT`：**重定位**绿色、`LIVE 就绪 · RL(17)` 绿色、**急停链路**绿色；
 2. 核对顶栏步态自动切到 `agile_flat(0x3002)` 或 `agile_stair(0x3003)`；
 3. 在地图上点选「单点目标」或「选平层路径 → 一键联通多层路径」（或载入已有 `<你的路线.yaml>`）→ 确认路径无穿墙 → 安全员握稳遥控器急停 → 点击绿色「**▶ 开始执行**」；
-4. **避障测试**：在走廊前方放一个高度 > 0.35 m 的纸箱（与墙留 ≥ 0.9 m 通道），下发直线路径即可观察机器狗实时绕开障碍物并回归原路径。
+4. **避障复测**先在隔离平地用软障碍测试。记录换轨、制动和回线。通路不足时应停住，禁止以调小膨胀或删地图点来换取通行。
 
 ### 附：现场手动遥控示教录路线（可选，替代网页选点）
 

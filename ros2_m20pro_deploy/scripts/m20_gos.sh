@@ -408,7 +408,7 @@ echo '--- Recent Step 0 log (filtered) ---'
 grep -v 'ddsi_udp_conn_write' /ws/data/logs/step0_mapping.log | tail -n 20 || true
 echo '------------------------------------'
 echo \"[OK] Step 0 mapping running in background (survives WiFi drop).\"
-echo \"     1) Keep robot stationary 5s for gravity init, then teleop slowly along 1F -> stairs -> 2F.\"
+echo \"     1) Stay still until the log shows Map init done, then teleoperate slowly.\"
 echo \"     2) When done, run: ./scripts/m20_gos.sh map-stop ${map_stem}\"
 "
 }
@@ -689,7 +689,7 @@ if [[ -n \"${route}\" ]]; then
     exit 1
   fi
   echo '[GOS] Validating preloaded route before launch...'
-  python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/validate_route.py \
+  python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/validate_route.py --check-corridor \
     --route \"${route}\" --pcd \"${pcd}\"
 else
   echo '[GOS] Interactive Web Editor mode: robot will hold in WAIT_TARGET until you send a goal/path from browser.'

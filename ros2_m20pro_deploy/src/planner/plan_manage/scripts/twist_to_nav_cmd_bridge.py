@@ -38,7 +38,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 from m20_collision_guard import CollisionGuard, cloud_xyz  # noqa: E402
-from stairwell_planner import find_active_stairwell_zone, normalize_stairwell_zone  # noqa: E402
+from stairwell_planner import find_active_stairwell_zone, normalize_stairwell_zone, zone_bounds  # noqa: E402
 
 try:
     from drdds.msg import Gait, MotionInfo, MotionState, NavCmd, StdMsgInt32
@@ -489,7 +489,7 @@ class TwistToNavCmdBridge(Node):
         self.motion_info_mono = 0.0
         self.guard = CollisionGuard(
             timeout=float(self.declare_parameter("cloud_timeout_sec", 0.35).value),
-            memory=float(self.declare_parameter("side_memory_sec", 2.0).value),
+            memory=float(self.declare_parameter("side_memory_sec", 4.0).value),
             reaction=float(self.declare_parameter("reaction_sec", 0.25).value),
             decel=float(self.declare_parameter("brake_decel", 0.65).value),
         )
@@ -1051,6 +1051,7 @@ class TwistToNavCmdBridge(Node):
             "active_stairwell_zone_id": self.active_stairwell_zone_id,
             "active_stairwell_zone_name": self.active_stairwell_zone_name,
             "stairwell_zone_count": len(self.stairwell_zones),
+            "gait_zone_bounds": zone_bounds(self.stairwell_zones) if self.zone_adaptive_mode else [],
             "active_speed_profile": self.active_speed_profile,
         }
         msg = String()

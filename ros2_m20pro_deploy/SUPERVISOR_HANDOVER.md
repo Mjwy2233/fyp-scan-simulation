@@ -29,7 +29,7 @@
 5. **已通过的验证记录**：
    - **自动化测试**：`scan_planner` 28 项 Python 单元测试 + C++ gtest + ROS 2 Launch 集成测试全部通过；
    - **真实 C++ Mode 3 闭环仿真**：基于实测多楼层 PCD（1F 平层 + 1F→2F 折返楼梯）闭环仿真通过并输出轨迹指标与动图；
-   - **山猫 M20 Pro 实机验证**：已完成 Step 0 实机多楼层建图、先验地图重定位（机载真实 `/lio/odom` 延迟 `~70 ms`）、`nav-live` 平层走廊闭环跟随（3D 跟踪误差 `~0.02 m`）及实时动态避障验证，并针对现场发现的避障延迟完成了 4 项端到端提速优化。
+   - **旧版山猫 M20 Pro 实机记录，待新版本复核**：已完成 Step 0 实机多楼层建图、先验地图重定位（机载真实 `/lio/odom` 延迟 `~70 ms`）、`nav-live` 平层走廊闭环跟随（3D 跟踪误差 `~0.02 m`）及实时动态避障验证，并针对现场发现的避障延迟完成了 4 项端到端提速优化。
 
 ---
 
@@ -155,31 +155,9 @@ flowchart LR
 
 ## 4. 核心规划原理、改动边界与实机关键调优
 
-### 4.1 核心算法零改动边界说明
+### 4.1 当前改动边界
 
-- **严格 0 行改动模块**（与上游 `main` 分支完全一致）：
-  - `src/planner/plan_env/`（3D 滑动体素地图与射线追踪）
-  - `src/planner/path_searching/`（投影 A\*）
-  - `src/planner/bspline_opt/`（均匀 B-spline 轨迹优化）
-  - `src/planner/traj_utils/`
-  - `src/planner/plan_manage/src/{scan_planner_node.cpp, scan_replan_fsm.cpp, planner_manager.cpp, open_loop_controller.cpp, go2_kinematic_sim.cpp, go2_gait_publisher.cpp}`
-  - `src/planner/plan_manage/config/planner.yaml`（全部默认数值保持原版，仅补全中文注释；真机参数通过独立叠加文件 `planner_m20.yaml` 生效）
-- **可控实机扩展点**：
-  - `src/planner/plan_manage/src/closed_loop_controller.cpp`：追加了 M20 实机安全扩展（轨迹走完后自动释放旧目标防复燃、机身滞后超 `max_tracking_lag` 时冻结轨迹时间轴防切角撞墙、支持可选倒车滞回 `allow_reverse`，均默认兼容原版仿真）；
-  - 其余全部 M20 适配均以独立新增节点/脚本/配置实现（`base_link_cloud_filter_node.cpp`、`twist_to_nav_cmd_bridge.py`、`map_route_editor.py`、`stairwell_planner.py` 等）。
-- **一键自查命令**（在【PC / WSL 终端】执行）：
-  ```bash
-  cd <你的电脑仓库路径>
-  git diff --stat main -- \
-    src/planner/plan_env src/planner/path_searching src/planner/bspline_opt src/planner/traj_utils \
-    src/planner/plan_manage/src/scan_planner_node.cpp \
-    src/planner/plan_manage/src/scan_replan_fsm.cpp \
-    src/planner/plan_manage/src/planner_manager.cpp \
-    src/planner/plan_manage/src/open_loop_controller.cpp \
-    src/planner/plan_manage/src/go2_kinematic_sim.cpp \
-    src/planner/plan_manage/src/go2_gait_publisher.cpp
-  # 预期输出为空（0 行改动）
-  ```
+M20 覆盖参数启用按三维弧长跟踪的 Mode 3，另有局部规划候选检查、停稳确认、滚动地图命中保护和底盘速度保护。涉及 `plan_env`、`plan_manage` 和 `super_lio`。定位及步态接口不变。旧版的实测记录只用于问题追溯，当前验收状态以[现场复测说明](M20_FIELD_UPDATE.md)为准。
 
 ### 4.2 Mode 3 统一导航与关键几何约定
 
@@ -250,7 +228,7 @@ cd fyp-scan-simulation/ros2_m20pro_deploy
 
 ### 步骤 C：录图（Step 0 建图 + Rosbag2）与拉取数据回电脑
 
-1. **启动录图**（撑开防火门、人站狗后 ≥ 1.5 m、起步前原地静止 5 秒）：
+1. **启动录图**（撑开防火门、人站狗后 ≥ 1.5 m、保持静止至日志出现 `Map init done`）：
    - **执行位置：【机器狗 GOS 终端】**（先 `ssh user@10.21.31.104`）
      ```bash
      cd /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2
@@ -310,7 +288,7 @@ cd <你的电脑仓库路径>
      # ./scripts/m20_gos.sh editor <你的地图.pcd> 8088
      ```
    - 浏览器打开 `http://10.21.31.104:8088`，如不在原点则点「🧭 设起点/重定位」拖拽实际位置与朝向（静止 2 秒收敛），手动遥控走 1~2 m 核对位姿同步无飘移。
-3. **切换实车闭环运行 `nav-live`**（平层用 `--gait flat`，爬楼梯用 `--gait stair`；安全员手握实体遥控器急停）：
+3. **切换实车闭环运行 `nav-live`**（用 `--gait flat` 并标定楼梯区域；安全员手握实体遥控器急停）：
    - **执行位置：【机器狗 GOS 终端】**
      ```bash
      cd /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2
@@ -318,8 +296,8 @@ cd <你的电脑仓库路径>
      # 网页交互选点发车（传入当前核对好的 <初始位姿> 可免去二次重定位）
      ./scripts/m20_gos.sh nav-live --pcd <你的地图.pcd> --gait flat --init-pose "<初始位姿>" --port 8088
 
-     # 如直接自动跑预校验路线 YAML，追加 --route <你的路线.yaml>（爬楼梯改 --gait stair）
-     # ./scripts/m20_gos.sh nav-live --pcd <你的地图.pcd> --route <你的路线.yaml> --gait stair --init-pose "<初始位姿>" --port 8088
+     # 如直接自动跑预校验路线 YAML，追加 --route <你的路线.yaml>
+     # ./scripts/m20_gos.sh nav-live --pcd <你的地图.pcd> --route <你的路线.yaml> --gait flat --init-pose "<初始位姿>" --port 8088
      ```
    - 浏览器按 `F5` 刷新 `http://10.21.31.104:8088` → 点「刷新自检」确认绿色 `LIVE 就绪 · RL(17)` → 选点或载入路线并「一键连通多层路径」→ 点击绿色「**▶ 开始执行**」。
 4. **安全停机与恢复原厂服务**：
@@ -340,10 +318,10 @@ cd <你的电脑仓库路径>
 
 ### 6.1 交接前自检清单
 
-- [x] **核心算法零改动**：`plan_env / path_searching / bspline_opt / traj_utils` 与原版核心规划器节点 0 行改动；
+- [ ] 在 GOS 全量编译并重新验证实时负载、步态反馈、轨迹换接和停车。
 - [x] **零硬编码个人路径**：所有脚本自动解析 `REPO_DIR`，支持任意目录克隆与环境变量覆盖 IP/路径；
 - [x] **全脚本纯 LF 换行符 + 语法零错误**：`deploy.sh`、`scripts/*.sh`、`src/planner/plan_manage/scripts/*.py` 全部通过检查；
-- [x] **自动化测试全通过**：`./scripts/m20_pc.sh test` 28/28 通过；
+- [x] PC 自动化回归结果见[现场复测说明](M20_FIELD_UPDATE.md)。
 - [x] **文档职责清晰分离**：操作手册 [OPERATION_MANUAL.md](OPERATION_MANUAL.md) 仅保留实操流程；本文档承载架构、调优与交接全貌；三阶段现场验收表保留在 [FIELD_TEST_3STAGE_PLAN.md](FIELD_TEST_3STAGE_PLAN.md)。
 
 ### 6.2 后续研究与工程可扩展方向

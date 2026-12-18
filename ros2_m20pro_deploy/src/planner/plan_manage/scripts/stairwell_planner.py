@@ -470,6 +470,12 @@ def point_in_stairwell_zone(x, y, z, zone, margin_xy=0.0, margin_z=0.0):
     return (x_min <= float(x) <= x_max) and (y_min <= float(y) <= y_max) and (z_min <= float(z) <= z_max)
 
 
+def zone_bounds(zones):
+    """Compact, comparable snapshot of the exact boxes used by the gait bridge."""
+    keys = ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")
+    return [[z["id"], *(round(float(z[key]), 3) for key in keys)] for z in zones]
+
+
 def find_active_stairwell_zone(x, y, z, zones, margin_xy=0.25, margin_z=0.35):
     """返回包含当前机器人位姿 (x, y, z) 的首个楼梯间区域；不在楼梯间内时返回 None。"""
     for zone in zones or []:

@@ -66,6 +66,7 @@ protected:
   ROSWrapper::Ptr data_wrapper_;
   MeasureGroup measures_;
   StaticImuWindow init_window_;
+  std::deque<LidarData> seed_frames_;
   
   bool flg_init_ = false;
   bool flg_first_scan_ = true;

@@ -9,6 +9,8 @@
 #include <nav_msgs/msg/path.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <plan_manage/m20_route.h>
 #include <vector>
 #include <visualization_msgs/msg/marker.hpp>
 
@@ -51,7 +53,16 @@ namespace scan_planner
     scan_planner_msgs::msg::DataDisp data_disp_;
 
     /* parameters */
+    M20Route route_;
+    bool ordered_route_{false}, settled_{false};
+    int64_t route_stamp_{0};
+    double last_odom_sec_{-1.0}, last_odom_stamp_{-1.0}, retry_after_{0.};
+    bool admissible(UniformBspline& spline, double start, bool joining);
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr result_pub_;
+    void reportRoute(const std::string& state);
+    void endRoute(const std::string& state);
     bool stop_before_replan_{false};
+    double collision_replan_sec_{0.0};
     std::vector<Eigen::Vector3d> reference_route_;
     double max_detour_xy_{0.0}, max_detour_z_{0.0};
     double reference_min_spacing_{0.5};
@@ -105,7 +116,7 @@ namespace scan_planner
     /* helper functions */
     bool callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj); // front-end and back-end method
     bool callEmergencyStop(Eigen::Vector3d stop_pos);                          // front-end and back-end method
-    bool planFromCurrentTraj();
+    bool planFromCurrentTraj(bool anchor_to_odom = false);
     void setStartStateFromOdomOrCurrentTraj();
 
     /* return value: std::pair< Times of the same state be continuously called, current continuously called state > */

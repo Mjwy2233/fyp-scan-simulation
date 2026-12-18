@@ -52,6 +52,7 @@ from stairwell_planner import (  # noqa: E402
     detect_floors_and_heights,
     find_active_stairwell_zone,
     normalize_stairwell_zone,
+    zone_bounds,
     plan_stairwell_3d_voxel_astar,
 )
 from validate_map import _dtype_char, parse_pcd_header  # noqa: E402
@@ -669,6 +670,28 @@ def resample_polyline_2d(pts, spacing=1.0):
     return out
 
 
+def _round_grid_turns(grid, pts):
+    """Bounded quadratic fillets on an A* leg. Never move user waypoints."""
+    out = [pts[0]]
+    for a, b, c in zip(pts, pts[1:], pts[2:]):
+        u, v = math.dist(a, b), math.dist(b, c)
+        cut = min(0.55, 0.40 * min(u, v))
+        replacement = [b]
+        for radius in (cut, cut * 0.60):
+            if radius < 0.18:
+                break
+            entry = tuple(y + radius * (x-y) / u for x, y in zip(a, b))
+            exit_pt = tuple(y + radius * (z-y) / v for y, z in zip(b, c))
+            mid = tuple(0.25 * (x + 2*y + z) for x, y, z in zip(entry, b, exit_pt))
+            arc = [out[-1], entry, mid, exit_pt, c]
+            if all(_line_of_sight_free(grid, x, y) for x, y in zip(arc, arc[1:])):
+                replacement = arc[1:-1]
+                break
+        out.extend(replacement)
+    out.append(pts[-1])
+    return out
+
+
 def plan_2d_astar_path(grid, start_xy, goal_xy, spacing=1.0, max_expansions=150000):
     """在 2D 膨胀占据栅格上执行 8 邻域 A* + 视线拉直 + 均匀重采样。"""
     if grid is None:
@@ -763,13 +786,27 @@ def plan_2d_astar_path(grid, start_xy, goal_xy, spacing=1.0, max_expansions=1500
     anchor = 0
     while anchor < len(cells) - 1:
         far = len(cells) - 1
-        while far > anchor and not _line_of_sight_free(grid, candidates[anchor], candidates[far]):
-            far -= 1
+        # Avoid a quadratic scan on a long obstructed corridor. Only accept
+        # tested chords. Visibility need not be monotone around two corners,
+        # so prune any redundant bend again on the next pass.
+        if not _line_of_sight_free(grid, candidates[anchor], candidates[far]):
+            lo, hi = anchor, far
+            while hi - lo > 8:
+                mid = (lo + hi) // 2
+                if _line_of_sight_free(grid, candidates[anchor], candidates[mid]):
+                    lo = mid
+                else:
+                    hi = mid
+            far = hi - 1
+            while far > lo and not _line_of_sight_free(grid, candidates[anchor], candidates[far]):
+                far -= 1
         if far == anchor:
             return None, "选点靠近不可通行的栅格边缘，请重新选点"
+        while len(world_pts) >= 2 and _line_of_sight_free(grid, world_pts[-2], candidates[far]):
+            world_pts.pop()
         world_pts.append(candidates[far])
         anchor = far
-    return resample_polyline_2d(world_pts, spacing=spacing), None
+    return resample_polyline_2d(_round_grid_turns(grid, world_pts), spacing=spacing), None
 
 
 def validate_waypoints_list(
@@ -870,6 +907,27 @@ def validate_waypoints_list(
             "min_clearance_m": round(min_clr, 3) if min_clr is not None else None,
         },
     }
+
+
+def transfer_error(waypoints, floors, zones, body_height, bridge_status):
+    """Check both directions at each known floor transition, including imported paths."""
+    if len(floors) < 2:
+        return ""
+    ordered = sorted(floors, key=lambda f: f["z_floor"])
+    for lower, upper in zip(ordered, ordered[1:]):
+        mid = (lower["z_floor"] + upper["z_floor"]) * 0.5
+        for a, b in zip(waypoints, waypoints[1:]):
+            if not min(a[2], b[2]) < mid <= max(a[2], b[2]):
+                continue
+            t = (mid-a[2]) / (b[2]-a[2])
+            x, y = (a[i] + t*(b[i]-a[i]) for i in range(2))
+            pair = [z for z in zones if z.get("from_floor") == lower["id"] and
+                    z.get("to_floor") == upper["id"] and z.get("entry_lower") and z.get("entry_upper")]
+            if not find_active_stairwell_zone(x, y, mid + body_height, pair):
+                return "跨层路线未经过已标定的楼梯间，请核对上下层入口和范围"
+            if bridge_status.get("gait_zone_bounds") != zone_bounds(zones):
+                return "底盘桥接尚未确认最新楼梯区域，请核对步态配置及通信后再执行"
+    return ""
 
 
 def execution_route_error(cache, waypoints):
@@ -2006,6 +2064,8 @@ class Ros2EditorBridge:
         self._latest_odom_speed = 0.0
         self._latest_odom_stamp_lag = None
         self._odom_history = deque(maxlen=60)
+        self._route_stamp = None
+        self._route_status = ""
         self._latest_bridge_status = None
         self._latest_bridge_mono = 0.0
         self._latest_bspline_pts = []
@@ -2037,6 +2097,8 @@ class Ros2EditorBridge:
         self._odom_sub = self._node.create_subscription(
             Odometry, odom_topic, self._on_odom, qos_profile_sensor_data
         )
+        self._route_sub = self._node.create_subscription(
+            String, "planning/route_status", self._on_route_status, 10)
         self._status_sub = self._node.create_subscription(
             String, bridge_status_topic, self._on_bridge_status, 10
         )
@@ -2104,6 +2166,12 @@ class Ros2EditorBridge:
             self._latest_odom_stamp_lag = stamp_lag
             if not self._odom_history or (now_m - self._odom_history[-1][0]) >= 0.10:
                 self._odom_history.append((now_m, float(p.x), float(p.y), float(p.z)))
+
+    def _on_route_status(self, msg):
+        stamp, _, state = msg.data.partition(" ")
+        with self._lock:
+            if stamp == self._route_stamp:
+                self._route_status = state
 
     def _on_bridge_status(self, msg):
         try:
@@ -2195,6 +2263,7 @@ class Ros2EditorBridge:
                 "odom_drift_1s_m": round(float(drift_1s), 3),
                 "odom_stamp_lag_sec": self._latest_odom_stamp_lag,
                 "bridge_status": self._latest_bridge_status,
+                "route_status": self._route_status,
                 "bridge_age_sec": status_age,
                 "bridge_alive": status_age is not None and status_age < 1.25,
                 "bspline_pts": bsp,
@@ -2225,6 +2294,9 @@ class Ros2EditorBridge:
             pose.pose.position.z = float(z)
             pose.pose.orientation.w = 1.0
             msg.poses.append(pose)
+        with self._lock:
+            self._route_stamp = str(msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec)
+            self._route_status = "PENDING"
         self._path_pub.publish(msg)
         return self._planner_count()
 
@@ -3610,6 +3682,12 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                 if parsed.path == "/api/load_pcd":
                     raw_name = body.get("filename", "")
                     cand = app_state.resolve_map_path(raw_name)
+                    if (app_state.ros_bridge and app_state.pcd_path and
+                            os.path.realpath(cand) != os.path.realpath(app_state.pcd_path) and
+                            app_state.ros_bridge.get_live_state().get("planner_subscribers")):
+                        self._send_json({"ok": False, "error": "规划器正在使用当前地图，请停机后用新地图重启导航"},
+                                        HTTPStatus.BAD_REQUEST)
+                        return
                     info = app_state.load_pcd(cand)
                     self._send_json({"ok": True, **info, "available_maps": app_state.list_available_maps()})
                     return
@@ -3647,12 +3725,15 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                         pts = app_state.points
                         cache = app_state.planning_cache
                         bh = app_state.body_height
+                        floors = list(app_state.floors)
+                        zones = list(app_state.stairwell_zones)
                     report = validate_waypoints_list(wps, frame_id=app_state.frame_id, pcd_points=pts, cache=cache)
                     if report["passed"]:
                         rp = live_now["robot_pose"]
                         anchor = (rp["x"], rp["y"], rp["z"] - bh)
                         check_pts = [anchor, *wps] if math.dist(anchor, wps[0]) > 0.05 else wps
-                        problem = execution_route_error(cache, check_pts)
+                        problem = (execution_route_error(cache, check_pts) or
+                                   transfer_error(check_pts, floors, zones, bh, bs_now))
                         if problem:
                             report["errors"].append(problem)
                             report["passed"] = False
@@ -3717,8 +3798,9 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                             )
                             self._send_json({"ok": False, "error": prox_msg}, HTTPStatus.BAD_REQUEST)
                             return
-                    if cache is not app_state.planning_cache:
-                        self._send_json({"ok": False, "error": "地图已切换，请重新规划"}, HTTPStatus.BAD_REQUEST)
+                    if (cache is not app_state.planning_cache or floors != app_state.floors or
+                            zones != app_state.stairwell_zones):
+                        self._send_json({"ok": False, "error": "地图或楼梯配置已变更，请重新规划"}, HTTPStatus.BAD_REQUEST)
                         return
                     z_subs = app_state._sync_zones_to_ros()
                     subs = app_state.ros_bridge.publish_path(wps, frame_id=app_state.frame_id)

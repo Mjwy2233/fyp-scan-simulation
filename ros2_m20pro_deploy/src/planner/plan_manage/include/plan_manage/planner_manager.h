@@ -1,6 +1,7 @@
 #ifndef _PLANNER_MANAGER_H_
 #define _PLANNER_MANAGER_H_
 
+#include <functional>
 #include <stdlib.h>
 
 #include <bspline_opt/bspline_optimizer.h>
@@ -25,6 +26,8 @@ namespace scan_planner
 
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
+    // Optional platform checks after optimization and before replacing the active spline.
+    std::function<bool(UniformBspline &)> accept_candidate;
     /* main planning interface */
     bool reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel, Eigen::Vector3d start_acc,
                        Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, bool flag_polyInit, bool flag_randomPolyTraj);

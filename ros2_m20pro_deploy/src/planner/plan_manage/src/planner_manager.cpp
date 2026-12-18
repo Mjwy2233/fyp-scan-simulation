@@ -303,6 +303,8 @@ namespace scan_planner
 
     t_refine = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
 
+    if (accept_candidate && !accept_candidate(pos)) return false;
+
     // save planned results
     updateTrajInfo(pos, node_->now());
 

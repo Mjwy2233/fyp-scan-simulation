@@ -12,7 +12,7 @@
 ## 1. 核心架构升级要点
 
 1. **全程 Mode 3 统一导航（平地 + 楼梯不切模式）**：
-   - 全程统一 `navi_mode:=3` + 一条人工示教录制的连续 3D 地面参考路径 YAML（平地段 `z` 恒定，楼梯段 `z` 沿踏面单调变化），消除平地/楼梯切模式与折返路由的不确定性。
+   - 网页选点或加载已核对的地面航点，以 Mode 3 追踪同一条三维路线。可标定楼梯入口和出口。
    - 新增 [route_recorder.py](src/planner/plan_manage/scripts/route_recorder.py)（减一次 `body_height`、平地锁高、`--reverse-from` 一键生成 2F→1F 反向路线）与 [validate_route.py](src/planner/plan_manage/scripts/validate_route.py)（坐标系、NaN、间距、30° 坡度与先验图包围盒离线校验）。
 2. **将 `Super-LIO` 完整纳入仓库（`src/localization/`）并适配 M20**：
    - 锁定并整合 [Liansheng-Wang/Super-LIO](https://github.com/Liansheng-Wang/Super-LIO) `ros2` 分支（提交 `f89f48d`，GPL-3.0，详见 [src/localization/UPSTREAM_PIN.md](src/localization/UPSTREAM_PIN.md)）。
@@ -22,7 +22,7 @@
    - 新增 C++17 节点 [base_link_cloud_filter_node.cpp](src/planner/plan_manage/src/base_link_cloud_filter_node.cpp) 做零 TF / 零外参机身自遮挡盒裁剪与 `frame_id="base_link"` 规范化（字节级无损拷贝）；新增 [odom_to_tf.py](src/planner/plan_manage/scripts/odom_to_tf.py) 广播 `world -> base_link`（绝不伪造 `lidar_link` TF）；规划器叠加 [planner_m20.yaml](src/planner/plan_manage/config/planner_m20.yaml) 并强制 `cloud_is_world=false, need_extrinsic=false`。
 4. **打通 `drdds` `/NAV_CMD` 底盘控制链与 S1 体检工具**：
    - 新增 [src/drdds](src/drdds) 消息包（12 个官方 `.msg` 定义，含 `NavCmd`、`MotionInfo`、`MotionState`、`Gait`、`StdMsgInt32`）。
-   - 新增 [twist_to_nav_cmd_bridge.py](src/planner/plan_manage/scripts/twist_to_nav_cmd_bridge.py)（20 Hz、0.40 s 看门狗、V1.1.7+ 官方步态死区 `0x3002`/`0x3003`、软/硬急停监听，默认 `dryrun=true` 仅发 `/cmd_vel_dryrun`）与 [m20_sensor_check.py](src/planner/plan_manage/scripts/m20_sensor_check.py)。
+   - 新增 [twist_to_nav_cmd_bridge.py](src/planner/plan_manage/scripts/twist_to_nav_cmd_bridge.py)（10 Hz、0.40 s 看门狗、V1.1.7+ 官方步态死区 `0x3002`/`0x3003`、软/硬急停监听，默认 `dryrun=true` 仅发 `/cmd_vel_dryrun`）与 [m20_sensor_check.py](src/planner/plan_manage/scripts/m20_sensor_check.py)。
 5. **GOS (`10.21.31.104`) 离线 ARM64 Docker 隔离部署与一键防断网总控**：
    - 新增 [docker/Dockerfile.m20_humble](docker/Dockerfile.m20_humble)（固定 `ros:humble-ros-base-jammy`、`--cpuset-cpus=4-7` 大核绑定、`/ws/data` 持久化卷）、实机验证的 [docker/cyclonedds_m20.xml](docker/cyclonedds_m20.xml)、跨版本 FastDDS 转发节点 [m20_imu_relay.py](src/planner/plan_manage/scripts/m20_imu_relay.py)、一键机载防断网总控脚本 [scripts/m20_gos.sh](scripts/m20_gos.sh) 与更新版 [deploy.sh](deploy.sh)。
 
@@ -54,8 +54,8 @@
   ./scripts/m20_gos.sh map-stop                           # 优雅落盘 + rosbag2 收尾 + 自动校验
   ./scripts/m20_gos.sh reloc-start --pcd stair_new2_204719.pcd [--init-pose x,y,z,r,p,yaw]
   ./scripts/m20_gos.sh editor stair_new2_204719.pcd 8088  # 启动在线 Web 控制台 (http://10.21.31.104:8088)
-  ./scripts/m20_gos.sh nav-dryrun --pcd stair_new2_204719.pcd --route stage3_1f_to_2f_full.yaml --gait stair
-  ./scripts/m20_gos.sh nav-live   --pcd stair_new2_204719.pcd --route stage3_1f_to_2f_full.yaml --gait stair
+  ./scripts/m20_gos.sh nav-dryrun --pcd 现场地图.pcd --gait flat --port 8088
+  # 先在隔离场地通过空跑。旧图预置路线不可直接发车。
   ./scripts/m20_gos.sh stop                               # 一键安全停机
   ```
 
@@ -82,23 +82,9 @@
 
 ---
 
-## 4. 核心算法零改动自查命令
+## 4. 部署差异自查
 
-```bash
-git diff main.. -- \
-  src/planner/plan_env src/planner/path_searching src/planner/bspline_opt src/planner/traj_utils \
-  src/planner/plan_manage/src/scan_planner_node.cpp \
-  src/planner/plan_manage/src/scan_replan_fsm.cpp \
-  src/planner/plan_manage/src/planner_manager.cpp \
-  src/planner/plan_manage/src/closed_loop_controller.cpp \
-  src/planner/plan_manage/src/open_loop_controller.cpp \
-  src/planner/plan_manage/src/go2_kinematic_sim.cpp \
-  src/planner/plan_manage/src/go2_gait_publisher.cpp \
-  src/planner/plan_manage/config/planner.yaml
-# 预期输出为空（0 行改动）
-```
-
----
+在仓库根目录运行 `git diff --stat 643e8ba..HEAD -- ros2_m20pro_deploy/src`。当前版本修改了建图、占据更新、局部规划、控制器和桥接，更新后需全量编译。
 
 ## 5. 详细部署方案与上游声明
 

@@ -125,10 +125,18 @@ private:
     for (size_t i = 0; i < msg->knots.size(); ++i) knots(i) = msg->knots[i];
     UniformBspline position(points, msg->order, 0.1);
     position.setKnot(knots);
+    if (m20_tracking_ && receive_traj_)
+    {
+      const double t = std::min(exec_time_, traj_duration_);
+      const double dp = (position.evaluateDeBoorT(0.) - traj_[0].evaluateDeBoorT(t)).norm();
+      const double dv = (position.getDerivative().evaluateDeBoorT(0.) - traj_[1].evaluateDeBoorT(t)).norm();
+      RCLCPP_INFO(get_logger(), "Splice dp=%.4f dv=%.4f", dp, dv);
+    }
     traj_ = {position, position.getDerivative()};
     traj_.push_back(traj_[1].getDerivative());
     traj_duration_ = traj_[0].getTimeSum();
     traj_id_ = msg->traj_id;
+    lag_paused_ = false;
     exec_time_ = 0.0;
     post_end_time_ = 0.0;
     last_update_time_ = now();
@@ -222,11 +230,11 @@ private:
 
     // 跟踪滞后配速：当机身落后轨迹参考点超过 max_tracking_lag_（如楼梯限速 0.50 < 规划 0.80）时，
     // 暂停推进 exec_time_ 并冻结规划器时间轴，避免参考点甩开狗拐过楼梯隔墙引发切角撞墙
-    const bool lag_paused =
-        (max_tracking_lag_ > 0.0) && (exec_time_ < traj_duration_) && (pre_pos_error.norm() > max_tracking_lag_);
+    const double threshold = max_tracking_lag_ * (m20_tracking_ && lag_paused_ ? 0.70 : 1.0);
+    lag_paused_ = max_tracking_lag_ > 0.0 && exec_time_ < traj_duration_ && pre_pos_error.norm() > threshold;
     // Keep sending the proposed twist so the bridge can re-evaluate it on
     // fresh returns. Freeze both trajectory clocks while the bridge holds zero.
-    if (lag_paused || bridge_hold_)
+    if (lag_paused_ || bridge_hold_)
     {
       publishExecutionFrozen(true);
     }
@@ -271,7 +279,7 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::TimerBase::SharedPtr cmd_timer_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr hold_sub_;
-  bool m20_tracking_{false}, aligning_{false}, bridge_hold_{false};
+  bool lag_paused_{false}, m20_tracking_{false}, aligning_{false}, bridge_hold_{false};
   bool receive_traj_{false};
   bool have_odom_{false};
   bool allow_reverse_{false};

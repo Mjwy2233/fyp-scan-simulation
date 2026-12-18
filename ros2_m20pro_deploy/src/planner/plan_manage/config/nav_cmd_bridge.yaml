@@ -43,7 +43,7 @@ twist_to_nav_cmd_bridge:
     publish_rate_hz: 10.0  # ROS 2 /NAV_CMD (not normalized UDP axis requests)
     cloud_topic: "/m20/lidar/points_filtered"
     cloud_timeout_sec: 0.35
-    side_memory_sec: 2.0
+    side_memory_sec: 4.0  # 沿用旧参数名，覆盖前后和侧方近距命中
     # Commissioning assumptions, measure braking on the actual surface before raising speeds.
     brake_decel: 0.65
     reaction_sec: 0.25

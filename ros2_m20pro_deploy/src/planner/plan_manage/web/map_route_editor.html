@@ -2931,12 +2931,23 @@ function updateTopbarTelemetry() {
     document.getElementById("tbLimits").textContent = `${lims.map(v => Number(v).toFixed(2)).join(" / ")} m/s`;
     const drifting = !!src.odom_drifting;
     const hoverStop = !!src.planner_hover_stop;
+    const outcome = ({
+      PENDING: "等待规划器接收",
+      REACHED: "已到达原目标并停稳",
+      STALLED: "未取得进展，已停机，请检查路线",
+      START_MISMATCH: "起点与当前位置不符，请重选路线",
+      GOAL_MISSED: "末段未到位，请检查终点",
+      ODOM_LOST: "定位中断，已停止本次任务",
+      BLOCKED: "无安全通路，请重新选点"
+    })[src.route_status];
     document.getElementById("tbStatus").textContent = estop
       ? "急停触发 (E-STOP)"
       : (bs && bs.guard_reason)
         ? "保护停车 · " + bs.guard_reason
       : (bs && bs.estop_wait_new_path)
         ? "已锁止，请核查后重新下发路线"
+      : outcome
+        ? (bs && bs.dryrun ? "空跑 · " : "") + outcome
       : (bs && bs.awaiting_spline)
         ? "等待新路线或局部轨迹"
       : (bs && bs.dryrun)

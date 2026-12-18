@@ -21,3 +21,7 @@
 5. **M20 Pro Configs & Launch Files**:
    - `super_lio/config/m20_mapping.yaml` & `m20_relocation.yaml`: identity `lidar_imu` (both `/LIDAR/POINTS` and `/IMU` are already in `base_link`), `blind=0.25`, `maxrange=60.0`, `lidar_type=8`.
    - `super_lio/launch/m20_mapping.launch.py` & `m20_relocation.launch.py`: parameterized launch files replacing upstream Livox-hardcoded `relocation.py`.
+
+## M20 mapping startup
+
+Merged returns use the body exclusion box in mapping and relocalization. M20 gravity initialization buffers up to four recent scans inside the stationary IMU interval. The next scan after `Map init done` uses normal propagation. No grade prior is applied.

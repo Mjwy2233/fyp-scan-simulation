@@ -72,6 +72,8 @@ sudo docker load < /var/opt/robot/data/fyp_nav_ws/m20-scan-planner-arm64.tar.gz
 
 ---
 
+> 本次更新全量编译。优先用 `nav-dryrun --pcd 现场地图.pcd --gait flat --port 8088` 在网页验证选点和下发。以下 YAML 示例仅适用于现场重新核对过的地图、位姿与路线。
+
 ## 4. 导师机载复现全流程（全程在 GOS 敲命令）
 
 ### 阶段 0：启动底座 + S1 传感器体检（不动车）
@@ -88,7 +90,7 @@ sudo docker load < /var/opt/robot/data/fyp_nav_ws/m20-scan-planner-arm64.tar.gz
 # 1. 启动后台防断网建图与 rosbag2（可改名，默认 building_1f_2f）
 ./scripts/m20_gos.sh map-start building_1f_2f
 ```
-- 机器狗原地静止 **5 秒** 完成重力对齐，随后遥控匀速（`<= 0.4 m/s`）走完 `1F -> 折返楼梯 -> 2F`（中途 WiFi 断线无需担心）。
+- 机器狗原地静止至日志出现 `Map init done`，随后遥控匀速（`<= 0.4 m/s`）走完 `1F -> 折返楼梯 -> 2F`（中途 WiFi 断线无需担心）。
 - 走完后重新连上 GOS 执行落盘与自动校验：
 ```bash
 # 2. 发送 SIGINT 合并分片落盘并自动运行 validate_map.py
@@ -117,7 +119,7 @@ sudo docker load < /var/opt/robot/data/fyp_nav_ws/m20-scan-planner-arm64.tar.gz
 ./scripts/m20_gos.sh nav-dryrun \
   --pcd /ws/data/maps/building_1f_2f.pcd \
   --route /ws/data/routes/route_1f_2f.yaml \
-  --gait stair
+  --gait flat
 
 # 查看规划与控制日志 / 确认 /cmd_vel_dryrun 输出正常后停止
 ./scripts/m20_gos.sh logs step1
@@ -138,17 +140,17 @@ sudo docker load < /var/opt/robot/data/fyp_nav_ws/m20-scan-planner-arm64.tar.gz
   --route /ws/data/routes/route_1f_flat_test.yaml \
   --gait flat
 
-# 示例 B（S4 1F -> 2F 全程上楼）：使用楼梯步态 --gait stair
+# 示例 B（S4 1F -> 2F 全程上楼）：带标定楼梯区时自动切步态
 ./scripts/m20_gos.sh nav-live \
   --pcd /ws/data/maps/building_1f_2f.pcd \
   --route /ws/data/routes/route_1f_2f.yaml \
-  --gait stair
+  --gait flat
 
 # 示例 C（S5 2F -> 1F 反向全程下楼）：切换反向路线即可
 ./scripts/m20_gos.sh nav-live \
   --pcd /ws/data/maps/building_1f_2f.pcd \
   --route /ws/data/routes/route_2f_1f.yaml \
-  --gait stair
+  --gait flat
 ```
 
 ### 阶段 5：随时安全停机与恢复原厂状态

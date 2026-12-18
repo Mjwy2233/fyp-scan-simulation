@@ -344,6 +344,8 @@ def _setup(context):
             "heading_error_threshold": heading_error_threshold,
             "allow_reverse": allow_reverse,
             "m20_tracking": True,
+            "max_tracking_lag": 0.14,
+            "finish_dist": 0.10,
         }
 
         # GOS 跨版本 DDS IMU 转发：以 FastDDS 接收 AOS /IMU 并转发至本机 /m20/imu

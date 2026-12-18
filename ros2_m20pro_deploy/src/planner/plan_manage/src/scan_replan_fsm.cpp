@@ -41,10 +41,17 @@ namespace scan_planner
     reference_min_spacing_ = load_parameter<double>(node_, "fsm.reference_min_spacing", 0.5);
     reference_reanchor_m_ = load_parameter<double>(node_, "fsm.reference_reanchor_m", 0.0);
     navi_mode_ = load_parameter<int>(node_, "fsm.navi_mode", -1);
+    ordered_route_ = load_parameter<bool>(node_, "fsm.ordered_route", false) &&
+                     navi_mode_ == NAVI_MODE::REFERENCE_PATH;
+    if (ordered_route_)
+      result_pub_ = node_->create_publisher<std_msgs::msg::String>("planning/route_status", 10);
     replan_thresh_ = load_parameter<double>(node_, "fsm.thresh_replan", -1.0);
     no_replan_thresh_ = load_parameter<double>(node_, "fsm.thresh_no_replan", -1.0);
     planning_horizon_ = load_parameter<double>(node_, "fsm.planning_horizon", -1.0);
     emergency_time_ = load_parameter<double>(node_, "fsm.emergency_time", 1.0);
+    collision_replan_sec_ = load_parameter<double>(node_, "fsm.collision_replan_sec", 0.0);
+    if (collision_replan_sec_ > 0.0 && collision_replan_sec_ < emergency_time_)
+      throw std::invalid_argument("Collision replan time must cover the emergency stop window");
     enable_fail_safe_ = load_parameter<bool>(node_, "fsm.fail_safe", true);
     max_replan_fail_count_ = load_parameter<int>(node_, "fsm.max_replan_fail_count", 1000);
     self_inflation_z_up_ = load_parameter<double>(node_, "grid_map.obstacles_inflation_z_up", 0.0);
@@ -72,6 +79,10 @@ namespace scan_planner
     visualization_.reset(new PlanningVisualization(node_));
     planner_manager_.reset(new SCANPlannerManager);
     planner_manager_->initPlanModules(node_, visualization_);
+    if (ordered_route_)
+      planner_manager_->accept_candidate = [this](UniformBspline& spline) {
+        return admissible(spline, 0., true);
+      };
 
     /* callback */
     exec_timer_ = node_->create_wall_timer(std::chrono::milliseconds(10),
@@ -344,6 +355,48 @@ namespace scan_planner
     return false;
   }
 
+  bool SCANReplanFSM::admissible(UniformBspline& spline, double start, bool joining)
+  {
+    const double duration = spline.getTimeSum();
+    if (!std::isfinite(duration) || duration <= start || !spline.getControlPoint().allFinite())
+      return false;
+    // Least-squares B-spline fitting and time scaling can move the boundary
+    // state. Check the actual curve, not just the requested seed.
+    if (joining && ((spline.evaluateDeBoorT(0.) - start_pt_).norm() > 0.06 ||
+                    (spline.getDerivative().evaluateDeBoorT(0.) - start_vel_).norm() > 0.12))
+      return false;
+    const int steps = std::max(1, static_cast<int>(std::ceil((duration - start) / 0.05)));
+    Eigen::Vector3d a = spline.evaluateDeBoorT(start);
+    for (int i = 1; i <= steps; ++i)
+    {
+      const Eigen::Vector3d b = spline.evaluateDeBoorT(start + (duration - start) * i / steps);
+      const double yaw = estimateYawFromSegment(a, b);
+      if (!withinReferenceCorridor(b, reference_route_, max_detour_xy_, max_detour_z_) ||
+          planner_manager_->grid_map_->getInflateOccupancy(a, yaw) != 0 ||
+          (i == steps && planner_manager_->grid_map_->getInflateOccupancy(b, yaw) != 0))
+        return false;
+      a = b;
+    }
+    return true;
+  }
+
+  void SCANReplanFSM::reportRoute(const std::string& state)
+  {
+    std_msgs::msg::String msg;
+    msg.data = std::to_string(route_stamp_) + " " + state;
+    result_pub_->publish(msg);
+    RCLCPP_INFO(node_->get_logger(), "M20 route %s", msg.data.c_str());
+  }
+
+  void SCANReplanFSM::endRoute(const std::string& state)
+  {
+    callEmergencyStop(odom_pos_);
+    have_target_ = trigger_ = need_hover_stop_ = false;
+    replan_fail_count_ = 0;
+    reportRoute(state);
+    changeFSMExecState(WAIT_TARGET, state);
+  }
+
   void SCANReplanFSM::pathCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg)
   {
     if (!msg || msg->poses.empty())
@@ -372,6 +425,27 @@ namespace scan_planner
 
     trigger_ = true;
     end_pt_ = waypoints.back();
+    if (ordered_route_)
+    {
+      // The editor already checked these edges. Avoid fitting a dense global
+      // polynomial that can overshoot turns or skip a nearby return leg.
+      route_stamp_ = rclcpp::Time(msg->header.stamp).nanoseconds();
+      const Eigen::Vector3d initial_error = waypoints.front() - odom_pos_;
+      if (initial_error.head<2>().norm() > 0.60 || std::abs(initial_error.z()) > 0.35)
+        return endRoute("START_MISMATCH");
+      if (initial_error.norm() > 0.08)
+        waypoints.insert(waypoints.begin(), odom_pos_);
+      reference_route_ = waypoints;
+      route_.reset(waypoints, node_->now().seconds());
+      visualization_->displayGlobalPathList(waypoints, 0.1, 0);
+      have_target_ = have_new_target_ = true;
+      settled_ = need_hover_stop_ = false;
+      replan_fail_count_ = 0;
+      retry_after_ = 0.;
+      reportRoute("TRACKING");
+      changeFSMExecState(GEN_NEW_TRAJ, "M20_ROUTE");
+      return;
+    }
     bool success = planGlobalTrajByWaypoints(waypoints);
 
     if (success)
@@ -397,6 +471,17 @@ namespace scan_planner
 
   void SCANReplanFSM::odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &msg)
   {
+    const double stamp = rclcpp::Time(msg->header.stamp).seconds();
+    const auto& p = msg->pose.pose.position;
+    const auto& v = msg->twist.twist.linear;
+    const auto& q = msg->pose.pose.orientation;
+    const double age = node_->now().seconds() - stamp;
+    if (ordered_route_ && (!std::isfinite(p.x+p.y+p.z+v.x+v.y+v.z+msg->twist.twist.angular.z) ||
+        !std::isfinite(q.x+q.y+q.z+q.w) || stamp <= last_odom_stamp_ || age > 0.35 || age < -0.10))
+    {
+      settled_ = false;
+      return;
+    }
     odom_pos_(0) = msg->pose.pose.position.x;
     odom_pos_(1) = msg->pose.pose.position.y;
     odom_pos_(2) = msg->pose.pose.position.z;
@@ -419,6 +504,10 @@ namespace scan_planner
     odom_orient_.y() = msg->pose.pose.orientation.y;
     odom_orient_.z() = msg->pose.pose.orientation.z;
 
+    last_odom_stamp_ = stamp;
+    last_odom_sec_ = node_->now().seconds();
+    if (ordered_route_ && have_target_)
+      settled_ = route_.observe(odom_pos_, odom_vel_.norm(), msg->twist.twist.angular.z, last_odom_sec_);
     have_odom_ = true;
     publishSelfInflationMarker();
     if (navi_mode_ == NAVI_MODE::PRESET_TARGET && !preset_started_)
@@ -536,6 +625,14 @@ namespace scan_planner
   {
     updateLocalTrajTimeFreeze();
 
+    if (ordered_route_ && have_target_)
+    {
+      const double now = node_->now().seconds();
+      if (now - last_odom_sec_ > 0.35) return endRoute("ODOM_LOST");
+      if (route_.stalled(now)) return endRoute("STALLED");
+      if (settled_ && !need_hover_stop_ && exec_state_ == EXEC_TRAJ)
+        return endRoute("REACHED");
+    }
     static int fsm_num = 0;
     fsm_num++;
     if (fsm_num == 100)
@@ -577,6 +674,7 @@ namespace scan_planner
 
     case GEN_NEW_TRAJ:
     {
+      if (ordered_route_ && node_->now().seconds() < retry_after_) return;
       setStartStateFromOdomOrCurrentTraj();
 
       // Eigen::Vector3d rot_x = odom_orient_.toRotationMatrix().block(0, 0, 3, 1);
@@ -601,6 +699,7 @@ namespace scan_planner
       else
       {
         replan_fail_count_++;
+        if (ordered_route_) retry_after_ = node_->now().seconds() + 0.25;
         changeFSMExecState(GEN_NEW_TRAJ, "FSM");
       }
       break;
@@ -619,6 +718,21 @@ namespace scan_planner
       else
       {
         replan_fail_count_++;
+        if (ordered_route_)
+        {
+          auto& prev = planner_manager_->local_data_;
+          const double t = std::max(0., (node_->now() - prev.start_time_).seconds());
+          retry_after_ = node_->now().seconds() + 0.20;
+          if (prev.duration_ - t > 0.35 && admissible(prev.position_traj_, t, false))
+            changeFSMExecState(EXEC_TRAJ, "KEEP_CHECKED_TRAJ");
+          else
+          {
+            callEmergencyStop(odom_pos_);
+            flag_escape_emergency_ = false;
+            changeFSMExecState(EMERGENCY_STOP, "NO_SAFE_CONTINUATION");
+          }
+          break;
+        }
         changeFSMExecState(REPLAN_TRAJ, "FSM");
       }
 
@@ -647,6 +761,26 @@ namespace scan_planner
         }
         replan_fail_count_++;
         changeFSMExecState(GEN_NEW_TRAJ, "FSM");
+        return;
+      }
+
+      if (ordered_route_)
+      {
+        // Allow the controller to finish braking. A spline expiring is
+        // never proof of arrival, and a blocked goal stays the original goal.
+        const double distance = (end_pt_ - odom_pos_).norm();
+        const bool last_leg = (local_target_pt_ - end_pt_).norm() < 0.02 &&
+                              route_.remaining() < planning_horizon_ + 0.25;
+        if (last_leg && distance < 0.45)
+        {
+          if ((time_now - info->start_time_).seconds() > info->duration_ + 2.5)
+            endRoute("GOAL_MISSED");
+          return;
+        }
+        if (time_now.seconds() < retry_after_) return;
+        if (t_cur >= info->duration_ - 0.01 ||
+            (!last_leg && (info->start_pos_ - pos).norm() >= replan_thresh_))
+          changeFSMExecState(REPLAN_TRAJ, "M20_PROGRESS");
         return;
       }
 
@@ -709,6 +843,7 @@ namespace scan_planner
         {
           RCLCPP_INFO(node_->get_logger(),
                       "Exiting EMERGENCY_STOP; switching to WAIT_TARGET for a new target");
+          if (ordered_route_) return endRoute("BLOCKED");
           need_hover_stop_ = false;
           have_target_ = false;
           trigger_ = false;
@@ -740,7 +875,7 @@ namespace scan_planner
     }
   }
 
-  bool SCANReplanFSM::planFromCurrentTraj()
+  bool SCANReplanFSM::planFromCurrentTraj(bool anchor_to_odom)
   {
     LocalTrajData *info = &planner_manager_->local_data_;
     rclcpp::Time time_now = node_->now();
@@ -757,8 +892,8 @@ namespace scan_planner
 
       // A stopped or lagging M20 cannot start a new spline from the old
       // virtual pose. Preserve the global 3-D route and reset the local seed.
-      const bool reanchor = reference_reanchor_m_ > 0.0 &&
-          (start_pt_ - odom_pos_).head<2>().norm() > reference_reanchor_m_;
+      const bool reanchor = anchor_to_odom || (reference_reanchor_m_ > 0.0 &&
+          (start_pt_ - odom_pos_).head<2>().norm() > reference_reanchor_m_);
       if (reanchor) {
         start_pt_ = odom_pos_;
         start_vel_ = odom_vel_;
@@ -816,6 +951,12 @@ namespace scan_planner
     start_pt_ = odom_pos_;
     start_vel_ = odom_vel_;
     start_acc_.setZero();
+    if (ordered_route_)
+    {
+      if (start_vel_.norm() > planner_manager_->pp_.max_vel_)
+        start_vel_ = start_vel_.normalized() * planner_manager_->pp_.max_vel_;
+      return;
+    }
 
     LocalTrajData *info = &planner_manager_->local_data_;
     if (info->start_time_.seconds() < 1e-5 || info->duration_ <= 1e-5)
@@ -874,7 +1015,15 @@ namespace scan_planner
           changeFSMExecState(EMERGENCY_STOP, "NEAR_OBSTACLE");
           return;
         }
-        const bool success = planFromCurrentTraj();
+        // Outside the urgent window the usual distance-based refresh still
+        // sees the map. Inside, start immediately from the measured pose.
+        if (collision_replan_sec_ > 0.0 && t - t_cur > collision_replan_sec_ + 1e-6)
+          return;
+        const bool urgent = collision_replan_sec_ > 0.0;
+        if (urgent)
+          RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 500,
+                               "COLLISION_REPLAN ttc=%.3f s, starting from odometry", t - t_cur);
+        const bool success = planFromCurrentTraj(urgent);
         if (exec_state_ == EMERGENCY_STOP) return;
         if (success)
         {
@@ -883,7 +1032,17 @@ namespace scan_planner
         }
         else
         {
-          if (t - t_cur < emergency_time_) // 0.8s of emergency time
+          if (ordered_route_)
+          {
+            // The active spline is known to collide. Do not keep sending it
+            // during retries, even if the numerical optimizer needs more time.
+            callEmergencyStop(odom_pos_);
+            flag_escape_emergency_ = false;
+            retry_after_ = node_->now().seconds() + 0.25;
+            changeFSMExecState(EMERGENCY_STOP, "NO_SAFE_BYPASS");
+            return;
+          }
+          if (t - t_cur < emergency_time_)
           {
             RCLCPP_WARN(node_->get_logger(), "Obstacle discovered; emergency stop in %.3fs", t - t_cur);
             changeFSMExecState(EMERGENCY_STOP, "SAFETY");
@@ -915,7 +1074,7 @@ namespace scan_planner
     {
 
       auto info = &planner_manager_->local_data_;
-      if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && max_detour_xy_ > 0.0 && max_detour_z_ > 0.0)
+      if (!ordered_route_ && navi_mode_ == NAVI_MODE::REFERENCE_PATH && max_detour_xy_ > 0.0 && max_detour_z_ > 0.0)
       {
         // Never send an excessive detour to the tracking controller, even
         // when SCAN reports optimization success. Require a new reference.
@@ -1008,6 +1167,58 @@ namespace scan_planner
   {
     const double max_vel = planner_manager_->pp_.max_vel_;
     const double max_acc = planner_manager_->pp_.max_acc_;
+    if (ordered_route_)
+    {
+      const double ahead = route_.lookahead(planning_horizon_);
+      local_target_pt_ = route_.ahead(ahead);
+      // A local goal on the far edge of a box forces SCAN to return too
+      // soon. Try a parallel exit on straight flat sections only. The full
+      // optimized curve must still pass admissible() before publication.
+      const Eigen::Vector3d origin = route_.ahead(0.);
+      const Eigen::Vector3d delta = local_target_pt_ - origin;
+      const double length = delta.head<2>().norm();
+      if (length > 1.0 && length >= 0.99 * ahead && std::abs(delta.z()) < 0.08)
+      {
+        const Eigen::Vector3d tangent(delta.x()/length, delta.y()/length, 0.);
+        const Eigen::Vector3d normal(-tangent.y(), tangent.x(), 0.);
+        const double yaw = std::atan2(delta.y(), delta.x());
+        auto occupied = [&](double d, double offset) {
+          return planner_manager_->grid_map_->getInflateOccupancy(
+              route_.ahead(d) + offset * normal, yaw) != 0;
+        };
+        double first = -1., last = -1.;
+        for (double d = 0.; d <= ahead; d += 0.05)
+        {
+          if (!occupied(d, 0.)) continue;
+          if (first < 0.) first = d;
+          last = d;
+        }
+        if (first >= 0.)
+        {
+          const double side = (start_pt_ - origin).dot(normal) < -0.04 ? -1. : 1.;
+          const double exit = std::min(ahead, std::max(1.15, last + 0.15));
+          for (double offset : {0.68 * side, 0.78 * side, -0.68 * side, -0.78 * side})
+          {
+            if (std::abs(offset) > max_detour_xy_) continue;
+            bool clear = true;
+            for (double d = first; clear && d < exit; d += 0.04)
+              clear = !occupied(d, offset);
+            if (!clear || occupied(exit, offset)) continue;
+            local_target_pt_ = route_.ahead(exit) + offset * normal;
+            local_target_vel_ = tangent * (0.65 * max_vel);
+            return;
+          }
+        }
+      }
+      local_target_vel_.setZero();
+      if (route_.remaining() - ahead > 0.35)
+      {
+        const Eigen::Vector3d dir = route_.ahead(ahead + 0.18) - route_.ahead(ahead - 0.18);
+        if (dir.norm() > 1e-4)
+          local_target_vel_ = dir.normalized() * max_vel * std::clamp(ahead / planning_horizon_, 0.45, 1.0);
+      }
+      return;
+    }
     const double duration = planner_manager_->global_data_.global_duration_;
     double t_step = max_vel > 1e-6 ? planning_horizon_ / 20.0 / max_vel : 0.01;
     t_step = std::max(t_step, 0.01);

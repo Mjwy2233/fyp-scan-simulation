@@ -120,7 +120,7 @@ RViz2 配置已适配 ROS 2 Humble：Go2 的 RobotModel 使用现有的 `meshes/
 Mode 3 默认等待外部节点发布 `/initial_path`。也可以通过
 `reference_path_file` 启动仓库内的演示发布器；该发布器会等待首个
 `body_pose` 和规划器订阅者就绪后发布一次路径。路径至少需要两个 xyz 点，
-相邻点会按三维距离 `0.5 m` 降采样，并始终保留最终点。
+通用配置按三维距离 `0.5 m` 降采样并保留最终点。M20 覆盖为 `0.05 m`，使用有序参考路线及实测停稳确认。
 
 当 `use_pcd_map:=true` 时，必须提供已有的 PCD 点云地图文件：
 

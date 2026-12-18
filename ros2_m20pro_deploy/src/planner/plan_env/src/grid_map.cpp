@@ -1,5 +1,7 @@
 #include "plan_env/grid_map.h"
 #include <cmath>
+#include <chrono>
+#include <stdexcept>
 #include <limits>
 #include <string>
 #include <geometry_msgs/msg/transform_stamped.hpp>
@@ -64,6 +66,11 @@ void GridMap::initMap(rclcpp::Node *node)
   load_parameter(node_, "grid_map.sensor_type", mp_.sensor_type_, string("lidar"));
   load_parameter(node_, "grid_map.cloud_is_world", mp_.cloud_is_world_, true);
   load_parameter(node_, "grid_map.merged_lidar", mp_.merged_lidar_, false);
+  double hit_memory_sec = 0.0;
+  load_parameter(node_, "grid_map.hit_memory_sec", hit_memory_sec, 0.0);
+  if (!(hit_memory_sec >= 0.0 && hit_memory_sec <= 3600.0))
+    throw std::invalid_argument("Invalid grid_map.hit_memory_sec");
+  if (mp_.merged_lidar_) mp_.hit_memory_ms_ = std::lround(hit_memory_sec * 1000.);
   load_parameter(node_, "grid_map.need_extrinsic", mp_.need_extrinsic_, true);
 
   mp_.lidar_extrinsic_ <<
@@ -117,6 +124,7 @@ void GridMap::initMap(rclcpp::Node *node)
 
   int buffer_size = mp_.map_voxel_num_(0) * mp_.map_voxel_num_(1) * mp_.map_voxel_num_(2);
 
+  if (mp_.hit_memory_ms_) md_.last_hit_ms_.assign(buffer_size, 0);
   md_.occupancy_buffer_ = vector<double>(buffer_size, mp_.clamp_min_log_ - mp_.unknown_flag_);
   md_.occupancy_buffer_inflate_ = vector<char>(buffer_size, 0);
   md_.occupancy_buffer_inflate_cnt_ = vector<int>(buffer_size, 0);
@@ -230,6 +238,7 @@ void GridMap::rebuildInflationOffsets()
 
 void GridMap::resetAllMapData()
 {
+  std::fill(md_.last_hit_ms_.begin(), md_.last_hit_ms_.end(), 0);
   std::fill(md_.occupancy_buffer_.begin(), md_.occupancy_buffer_.end(), mp_.clamp_min_log_ - mp_.unknown_flag_);
   std::fill(md_.occupancy_buffer_inflate_.begin(), md_.occupancy_buffer_inflate_.end(), 0);
   std::fill(md_.occupancy_buffer_inflate_cnt_.begin(), md_.occupancy_buffer_inflate_cnt_.end(), 0);
@@ -310,6 +319,7 @@ void GridMap::resetCellByAddress(int addr)
     updateInflation(id_g, -1);
 
   md_.occupancy_buffer_[addr] = mp_.clamp_min_log_ - mp_.unknown_flag_;
+  if (mp_.hit_memory_ms_) md_.last_hit_ms_[addr] = 0;
   md_.count_hit_[addr] = 0;
   md_.count_hit_and_miss_[addr] = 0;
   md_.flag_rayend_[addr] = -1;
@@ -409,6 +419,7 @@ void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
   for (int addr : clear_addrs)
   {
     md_.occupancy_buffer_[addr] = mp_.clamp_min_log_ - mp_.unknown_flag_;
+    if (mp_.hit_memory_ms_) md_.last_hit_ms_[addr] = 0;
     md_.occupancy_buffer_inflate_cnt_[addr] = 0;
     md_.occupancy_buffer_inflate_[addr] = 0;
     md_.count_hit_[addr] = 0;
@@ -676,6 +687,9 @@ void GridMap::raycastProcess()
 
   // std::cout << "cache all: " << md_.cache_voxel_.size() << std::endl;
 
+  // One monotonic timestamp per cloud. Unsigned subtraction handles clock wrap.
+  const auto now_ms = static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
   while (!md_.cache_voxel_.empty())
   {
 
@@ -690,6 +704,15 @@ void GridMap::raycastProcess()
     const double log_odds_update = occupied ? mp_.prob_hit_log_ : mp_.prob_miss_log_;
 
     md_.count_hit_[idx_ctns] = md_.count_hit_and_miss_[idx_ctns] = 0;
+
+    // Refresh even saturated hits. A ray from the virtual merged origin
+    // cannot clear a recent return. Resume normal free votes after the hold.
+    if (mp_.hit_memory_ms_) {
+      auto& last_hit = md_.last_hit_ms_[idx_ctns];
+      if (occupied) last_hit = now_ms;
+      else if (md_.occupancy_buffer_[idx_ctns] > mp_.min_occupancy_log_ &&
+               now_ms - last_hit < mp_.hit_memory_ms_) continue;
+    }
 
     if (log_odds_update >= 0 && md_.occupancy_buffer_[idx_ctns] >= mp_.clamp_max_log_)
     {

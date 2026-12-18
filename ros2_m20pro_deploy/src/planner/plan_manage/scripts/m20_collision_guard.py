@@ -30,12 +30,14 @@ def cloud_xyz(msg):
 class CollisionGuard:
     """Independent of the SCAN executor. All times here are monotonic seconds."""
 
-    def __init__(self, timeout=0.35, memory=2.0, decel=0.65, reaction=0.25):
+    def __init__(self, timeout=0.35, memory=4.0, decel=0.65, reaction=0.25):
         if not all(math.isfinite(v) and v > 0 for v in (timeout, memory, decel, reaction)):
             raise ValueError("invalid guard limits")
         self.timeout, self.memory = timeout, memory
         self.decel, self.reaction = decel, reaction
-        self.frames = deque(maxlen=32)
+        # Expire by capture time rather than frame count: 4 s is already
+        # 40 frames at 10 Hz, and the merged scanner can run faster.
+        self.frames = deque()
         self.pose = None
         self.stamp = None
         self.fault = "waiting_cloud"
@@ -68,7 +70,12 @@ class CollisionGuard:
         x, y, z = x[keep], y[keep], z[keep]
         # Remember actual hit positions, never a body-relative shadow moving with the robot.
         world = np.column_stack((px + c*x - s*y, py + s*x + c*y, pz + z))
+        self._expire(now)
         self.frames.append((now - max(0.0, age), world))
+
+    def _expire(self, now):
+        while self.frames and now - self.frames[0][0] > self.memory:
+            self.frames.popleft()
 
     def health(self, now):
         if self.fault:
@@ -82,6 +89,12 @@ class CollisionGuard:
         v = math.hypot(vx, vy)
         # Travel during command latency plus constant-deceleration stopping distance.
         dt = self.reaction + age + max(v / (2*self.decel), abs(yaw_rate) / 2.0)
+        # No point farther away than the body radius plus arc length
+        # can enter the sweep. Cull once before iterating over poses.
+        nearby = x*x + y*y <= (math.hypot(0.49, 0.33) + v*dt)**2
+        if not np.any(nearby):
+            return False
+        x, y = x[nearby], y[nearby]
         # Sweep the padded rectangle, including the corners during pure rotation.
         steps = max(1, math.ceil((v + 0.55*abs(yaw_rate)) * dt / 0.05))
         for i in range(steps + 1):
@@ -104,29 +117,19 @@ class CollisionGuard:
             return reason
         if not all(math.isfinite(v) and abs(v) <= 2.5 for v in (*command, *measured)):
             return "invalid_velocity"
-        while self.frames and now - self.frames[0][0] > self.memory:
-            self.frames.popleft()
+        self._expire(now)
         if not self.frames:
             return "cloud_timeout"
         px, py, pz, yaw = self.pose
         c, s = math.cos(yaw), math.sin(yaw)
-        # The center of a climbing body passes just above the next tread.
+        # Reproject recent hits in all directions. An obstacle seen only once
+        # can move from the front to the blind side while the body turns.
         lower = -0.10 if stair else -0.32
-        recent = []
-        for stamp, points in self.frames:
-            if not len(points):
-                continue
-            dx, dy, dz = points.T
-            x = c*(dx-px) + s*(dy-py)
-            y = -s*(dx-px) + c*(dy-py)
-            keep = (dz - pz >= lower) & (dz - pz <= 0.28)
-            if now - stamp > 0.45:
-                # Longer hold alongside the body, where neither head may see the object.
-                keep &= (np.abs(x) < 0.65) & (np.abs(y) >= 0.24)
-            if np.any(keep):
-                recent.append(np.column_stack((x[keep], y[keep])))
-        if recent:
-            x, y = np.concatenate(recent).T
+        wx, wy, wz = np.concatenate([pts for _, pts in self.frames]).T
+        keep = (wz - pz >= lower) & (wz - pz <= 0.28)
+        if np.any(keep):
+            dx, dy = wx[keep] - px, wy[keep] - py
+            x, y = c*dx + s*dy, -s*dx + c*dy
             age = now - self.frames[-1][0]
             if self._swept(x, y, command, age) or (any(measured) and self._swept(x, y, measured, age)):
                 return "obstacle"

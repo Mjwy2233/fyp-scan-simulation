@@ -37,6 +37,7 @@ def validate_route(
     start_xyz=None,
     max_start_dist_m=1.0,
     pcd_path=None,
+    check_corridor=False,
 ):
     """校验 Mode 3 路线 YAML，返回 (passed: bool, errors: list[str], warnings: list[str], stats: dict)。"""
     errors = []
@@ -143,6 +144,15 @@ def validate_route(
                         f"X[{bmin[0]:.1f},{bmax[0]:.1f}] Y[{bmin[1]:.1f},{bmax[1]:.1f}] Z[{bmin[2]:.1f},{bmax[2]:.1f}]"
                     )
 
+    if check_corridor and not errors:
+        if not pcd_path:
+            errors.append("A prior PCD is required for --check-corridor")
+        else:
+            from map_route_editor import PlanningCache, execution_route_error, load_pcd_points
+            problem = execution_route_error(PlanningCache(load_pcd_points(pcd_path)), pts)
+            if problem:
+                errors.append(problem)
+
     stats = {
         "frame_id": frame_id,
         "num_points": len(pts),
@@ -165,6 +175,8 @@ def main():
     parser.add_argument("--start-xyz", nargs=3, type=float, default=None,
                         help="Optional robot starting ground xyz to check proximity to waypoint #1")
     parser.add_argument("--pcd", default="", help="Optional prior map .pcd for bounding-box check")
+    parser.add_argument("--check-corridor", action="store_true",
+                        help="Check the full swept center band and terrain support as in the web editor")
     args = parser.parse_args()
 
     passed, errors, warnings, stats = validate_route(
@@ -174,6 +186,7 @@ def main():
         max_slope_deg=args.max_slope_deg,
         start_xyz=args.start_xyz,
         pcd_path=args.pcd or None,
+        check_corridor=args.check_corridor,
     )
 
     print("========== Mode 3 Route Validation Report ==========")

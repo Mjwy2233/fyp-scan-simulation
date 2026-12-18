@@ -1,8 +1,9 @@
+> **当前 M20 部署请先读 [现场复测说明](ros2_m20pro_deploy/M20_FIELD_UPDATE.md)。本次需要全量编译。旧图示例路线未通过通道检查。**
 > **【山猫 M20 Pro + Super-LIO + SCAN-Planner ROS 2 全链路实机部署 (`ros2-m20pro-deploy` 分支)】**  
 > 本分支的完整 ROS 2 Humble 真机/仿真部署代码位于目录 **[`ros2_m20pro_deploy/`](ros2_m20pro_deploy/)**：
 > - **导师接手与工程交接总览（目录结构 / 全链路 DDS 框图 / 实机调优记录 / 端到端步骤）**：**[ros2_m20pro_deploy/SUPERVISOR_HANDOVER.md](ros2_m20pro_deploy/SUPERVISOR_HANDOVER.md)**
 > - **新手标准化纯操作手册（分终端完整命令 / 录图 / 拉包 / 网页控制台 / 仿真 / 重定位 / 实机）**：**[ros2_m20pro_deploy/OPERATION_MANUAL.md](ros2_m20pro_deploy/OPERATION_MANUAL.md)**
-> - **实地三阶段安全验收执行清单**：**[ros2_m20pro_deploy/FIELD_TEST_3STAGE_PLAN.md](ros2_m20pro_deploy/FIELD_TEST_3STAGE_PLAN.md)**
+> - **历史三阶段测试记录**：**[ros2_m20pro_deploy/FIELD_TEST_3STAGE_PLAN.md](ros2_m20pro_deploy/FIELD_TEST_3STAGE_PLAN.md)**
 > - 下方为早期 ROS 1 地形仿真基线说明（保留供追溯）。
 
 ---

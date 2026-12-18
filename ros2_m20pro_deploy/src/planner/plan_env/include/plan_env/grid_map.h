@@ -10,6 +10,7 @@
 #include <cv_bridge/cv_bridge.h>
 #endif
 #include <cmath>
+#include <cstdint>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <iostream>
 #include <random>
@@ -93,6 +94,7 @@ struct MappingParameters {
   string sensor_type_;
   bool cloud_is_world_;
   bool merged_lidar_ = false;
+  std::uint32_t hit_memory_ms_ = 0;
   bool need_extrinsic_;
   Eigen::Matrix4d lidar_extrinsic_;
   Eigen::Matrix4d depth_extrinsic_;
@@ -107,6 +109,7 @@ struct MappingData {
   // main map data, occupancy of each voxel and Euclidean distance
 
   std::vector<double> occupancy_buffer_;
+  std::vector<std::uint32_t> last_hit_ms_;
   std::vector<char> occupancy_buffer_inflate_;
   std::vector<int> occupancy_buffer_inflate_cnt_;
   vector<Eigen::Vector3i> inflate_offsets_;

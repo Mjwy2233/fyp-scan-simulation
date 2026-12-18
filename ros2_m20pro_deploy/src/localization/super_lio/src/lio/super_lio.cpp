@@ -87,6 +87,7 @@ void SuperLIO::init(){
   voxel_grid_fliter_.setLeafSize(g_voxel_fliter_size);
 
   init_window_ = {};
+  seed_frames_.clear();
   state_fn_ = &SuperLIO::stateWaitKFInit;
 
   LOG(INFO) << GREEN << " ---> [SuperLIO]: initialized." << RESET;
@@ -98,6 +99,9 @@ void SuperLIO::stateWaitKFInit()
   if (kf_init()) {
     state_fn_ = &SuperLIO::stateWaitMapInit;
     LOG(INFO) << GREEN << " ---> [SuperLIO]: KF init done" << RESET;
+    // M20 already has four synchronized scans from the gravity window.
+    // Start normal IMU propagation on the very next frame.
+    if (!seed_frames_.empty()) stateWaitMapInit();
   }
 }
 
@@ -122,8 +126,18 @@ bool SuperLIO::kf_init(){
   if (measures_.imu.empty()) return false;
   for (const auto& imu : measures_.imu) {
     if (!init_window_.add(imu.secs, imu.acc.cast<double>(), imu.gyr.cast<double>(), g_check_static_init)) {
-      LOG_EVERY_N(WARNING, 10) << "[mapping] IMU motion, gap or invalid sample; hold still";
+      seed_frames_.clear();
+      LOG_EVERY_N(WARNING, 100) << "[mapping] IMU motion, gap or invalid sample; hold still";
     }
+  }
+  if (g_check_static_init) {
+    // Keep shared pointers only. Never insert a moving scan at a fixed pose.
+    if (init_window_.count && measures_.lidar.start_time >= init_window_.first &&
+        measures_.lidar.pc && !measures_.lidar.pc->empty()) {
+      seed_frames_.push_back(measures_.lidar);
+      if (seed_frames_.size() > 4) seed_frames_.pop_front();
+    }
+    if (seed_frames_.size() < 4) return false;
   }
   if (init_window_.count < 400) return false;
   if (g_check_static_init && (init_window_.last - init_window_.first < 1.8 ||
@@ -134,12 +148,14 @@ bool SuperLIO::kf_init(){
                  << " rms(a)=" << std::sqrt(init_window_.acc_m2 / init_window_.count)
                  << " rms(w)=" << std::sqrt(init_window_.gyro_m2 / init_window_.count);
     init_window_ = {};
+    seed_frames_.clear();
     return false;
   }
   const V3 mean_gyro = init_window_.gyro.cast<scalar>();
   const V3 mean_acce = init_window_.acc.cast<scalar>();
   if (mean_acce.norm() < 1e-6) {
     init_window_ = {};
+    seed_frames_.clear();
     return false;
   }
   LOG(INFO) << "[mapping] Gravity seed n=" << init_window_.count
@@ -178,54 +194,33 @@ bool SuperLIO::kf_init(){
 
 
 bool SuperLIO::map_init(){
-  // These first four scans are inserted at a fixed transform, so they must
-  // also be stationary. Never seed a new run with points from a rejected one.
+  const SE3 transform = sys_init_pose_ * g_lidar_imu;
+  auto insert_scan = [&](const LidarData& lidar) {
+    const auto& points = lidar.pc->points;
+    points_world_v3_.resize(points.size());
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size()),
+      [&](const tbb::blocked_range<size_t>& range) {
+        for (size_t i = range.begin(); i < range.end(); ++i) {
+          const auto& pt = points[i];
+          points_world_v3_[i] = transform * V3(pt.x, pt.y, pt.z);
+        }
+      });
+    ivox_->insert(points_world_v3_);
+    ++frame_num_;
+  };
+
   if (g_check_static_init) {
-    StaticImuWindow scan;
-    bool valid = !measures_.imu.empty();
-    for (const auto& imu : measures_.imu)
-      valid &= scan.add(imu.secs, imu.acc.cast<double>(), imu.gyr.cast<double>(), true);
-    if (!valid || scan.first <= init_window_.last || scan.first - init_window_.last > 0.05 ||
-        !scan.stationary(g_gravity_norm) || (scan.acc - init_window_.acc).norm() > 0.25) {
-      LOG(WARNING) << "[mapping] Motion or IMU gap during map seed; restarting. Hold still";
-      frame_num_ = 0;
-      ivox_.reset(new OctVoxMapType(OctVoxMapType::Options{g_ivox_resolution, g_ivox_capacity}));
-      init_window_ = {};
-      state_fn_ = &SuperLIO::stateWaitKFInit;
-      return false;
-    }
-    init_window_.last = scan.last;
-    // Seed the first midpoint integration with a real sample.
+    for (const auto& lidar : seed_frames_) insert_scan(lidar);
+    seed_frames_.clear();
     kf_->SetLastObsTime(measures_.lidar.end_time);
     kf_->Predict(measures_.imu.back());
+  } else {
+    insert_scan(measures_.lidar);
+    kf_->SetLastObsTime(measures_.lidar.end_time);
   }
-  frame_num_++;
-
-  std::size_t ptsize = measures_.lidar.pc->size();
-  points_world_v3_.resize(ptsize);
-
-  const SE3 transform = sys_init_pose_ * g_lidar_imu;
-
-  tbb::parallel_for(
-    tbb::blocked_range<size_t>(0, ptsize),
-    [&](const tbb::blocked_range<size_t>& r) {
-      for (size_t idx = r.begin(); idx < r.end(); ++idx) {
-        auto& point_pcl = measures_.lidar.pc->points[idx];
-        V3 point_body(point_pcl.x, point_pcl.y, point_pcl.z);
-        points_world_v3_[idx] = transform * point_body;
-      }
-    }
-  );
-
-  ivox_->insert(points_world_v3_);
-  kf_->SetLastObsTime(measures_.lidar.end_time);
-
-  // 20 Hz for 1.0 seconds. Integral coverage area > 70%
-  if(frame_num_ > 3){
-    g_flg_map_init = false;
-    return true;
-  }
-  return false;
+  if (frame_num_ < 4) return false;
+  g_flg_map_init = false;
+  return true;
 }
 
 

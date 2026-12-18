@@ -11,7 +11,10 @@ scan_planner_node:
   ros__parameters:
     # 全程统一 Mode 3（参考路径引导 + 实时点云 3D 局部避障）
     fsm.navi_mode: 3
-    fsm.stop_before_replan: true  # check the whole local spline; brake before solving within 1 s
+    fsm.ordered_route: true  # 沿三维折线推进并用里程计确认停稳
+    fsm.stop_before_replan: true
+    fsm.collision_replan_sec: 2.0  # 预计两秒内碰撞即从实测位置重新规划
+    fsm.emergency_time: 1.0        # 更近时先制动，停稳后再重算
     # Limit local deviations from the requested polyline, including virtual vertical bypasses.
     fsm.max_detour_xy: 0.85
     fsm.max_detour_z: 0.35
@@ -31,6 +34,7 @@ scan_planner_node:
     grid_map.sensor_type: lidar
     grid_map.cloud_is_world: false
     grid_map.merged_lidar: true
+    grid_map.hit_memory_sec: 4.0  # 最后一次命中后四秒内，空闲射线不能清掉占据
     grid_map.need_extrinsic: false
 
     # 山猫 M20 Pro 碰撞包络（车身 0.82 m x 0.506 m；上机前结合实测窄楼梯净宽复核）
@@ -55,7 +59,7 @@ scan_planner_node:
     grid_map.ground_height: -0.5
 
     # One hit from free: logit(.25)+logit(.94)=1.65 > logit(.74).
-    # Two misses clear a new hit, three clear a saturated voxel. No ray = no free vote.
+    # After the hold, two misses clear a new hit, three clear a saturated voxel. No ray = no free vote.
     grid_map.p_hit: 0.94
     grid_map.p_miss: 0.40
     grid_map.p_min: 0.25

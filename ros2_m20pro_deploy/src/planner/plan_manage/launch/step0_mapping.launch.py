@@ -6,7 +6,7 @@ Step 0 manual mapping pipeline launch file (Lynx M20 Pro + Super-LIO + rosbag2).
   1. 在 GOS (10.21.31.104) 启动本文件：拉起 Super-LIO M20 建图 (`m20_mapping.launch.py`，
      默认直连 `/LIDAR/POINTS` + `/IMU`、单位 `lidar_imu` 外参、`save_map=true`)、`odom_to_tf.py`
      (`world -> base_link`) 与 `ros2 bag record`。
-  2. 先静止 3-5 秒让 Super-LIO 完成重力初始化，再匀速遥控走完 1F -> 楼梯 -> 平台 -> 2F。
+  2. 原地静止至 Super-LIO 输出 Map init done，再匀速遥控走完 1F -> 楼梯 -> 平台 -> 2F。
   3. 结束后按 Ctrl+C (SIGINT) 正常退出，Super-LIO 自动合并并落盘 `<map_dir>/<map_name>.pcd`。
   4. 执行离线校验（自动读取 `step0_mapping.yaml` 阈值）：
        `ros2 run scan_planner save_map.py --pcd <map_dir>/<map_name>.pcd`
