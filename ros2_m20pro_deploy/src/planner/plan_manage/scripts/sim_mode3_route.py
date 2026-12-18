@@ -233,7 +233,7 @@ def load_sidecar_zones(pcd_path, routes_dir=None, zones_json=None):
 # ==============================================================================
 # 4. Real ROS 2 Mode 3 Simulation Runner
 # ==============================================================================
-def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_dir="/tmp"):
+def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_dir="/tmp", terrain_height=None):
     import rclpy
     from geometry_msgs.msg import PoseStamped, Twist
     from nav_msgs.msg import Odometry, Path
@@ -491,10 +491,19 @@ def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_
             self.last_step_wall = now_wall
             elapsed = now_wall - self.start_wall
 
-            # Wait 1.2s for planner & controller startup + initial grid_map population
+            # A path is a one-shot request. The planner can be ready before
+            # the dryrun bridge has discovered the path and spline topics.
+            # Wait for both, plus the controller and the simulation monitor.
             if not self.path_published and elapsed >= 1.2:
-                if self.path_pub.get_subscription_count() > 0 or elapsed >= 3.0:
+                peers = 2 if args.with_bridge else 1
+                if (self.path_pub.get_subscription_count() >= peers
+                        and self.count_subscribers(bspline_topic) >= peers + 1
+                        and (not args.with_bridge or now_wall - self.last_cmd_wall < .35)):
                     self._publish_initial_path()
+                elif elapsed >= 6.0:
+                    self.done = True
+                    self.done_reason = "startup_timeout"
+                    return
 
             # Watchdog: zero commands if controller hasn't published in 0.35s
             if now_wall - self.last_cmd_wall > 0.35:
@@ -525,7 +534,8 @@ def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_
             self.progress_idx, ref_pt, ref_err_3d = env.nearest_ref_point(
                 self.x, self.y, self.ground_z, self.progress_idx
             )
-            target_gz = env.query_ground_z(self.x, self.y, self.ground_z, ref_pt[2])
+            target_gz = (terrain_height(self.x, self.y, self.yaw) if terrain_height is not None else
+                         env.query_ground_z(self.x, self.y, self.ground_z, ref_pt[2]))
             # Smooth vertical step climbing (M20 max vertical climb speed ~0.35 m/s)
             dz_lim = 0.45 * dt
             self.ground_z += max(-dz_lim, min(dz_lim, target_gz - self.ground_z))

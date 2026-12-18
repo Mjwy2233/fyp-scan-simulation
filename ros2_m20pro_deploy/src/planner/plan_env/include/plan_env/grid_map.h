@@ -235,7 +235,7 @@ private:
   void fadeOccupancySlice();
   void recheckFrontRays();
   bool front_recheck_ = false;
-  std::uint32_t last_recheck_ms_ = 0;
+  std::uint32_t last_recheck_ms_ = 0, recheck_phase_ = 0;
   void visCallback();
 
   // main update process

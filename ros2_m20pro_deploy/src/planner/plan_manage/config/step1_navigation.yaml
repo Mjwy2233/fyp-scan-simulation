@@ -80,7 +80,7 @@ step1_navigation:
     cloud_is_world: false
     need_extrinsic: false
 
-    # 平地 vx<=0.55，楼梯由 nav_cmd_bridge 自动收紧至 vx<=0.45。
+    # 平地 vx<=0.55，标定楼梯区由 nav_cmd_bridge 自动收紧至 vx<=0.15。
     # 默认先原地转向，回差 0.35 / 0.18 rad。
     safety_limits:
       max_vx: 0.55

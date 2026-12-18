@@ -317,7 +317,7 @@ def test_gos_onboard_dds_and_mapping_configs():
     assert bridge_cfg["max_vx"] == pytest.approx(0.55)
     assert bridge_cfg["max_vy"] == pytest.approx(0.35)
     assert bridge_cfg["max_vyaw"] == pytest.approx(0.55)
-    assert bridge_cfg["stair_max_vx"] == pytest.approx(0.45)
+    assert bridge_cfg["stair_max_vx"] == pytest.approx(0.15)
     assert bridge_cfg["stop_epsilon_y"] >= 0.22
     assert bridge_cfg["stop_epsilon_yaw"] >= 0.20
     assert bridge_cfg["odom_max_jump_m"] <= 0.50
@@ -1400,3 +1400,87 @@ def test_editor_follows_oblique_turns_in_both_directions(monkeypatch):
             headings = np.unwrap(np.arctan2(edges[:, 1], edges[:, 0]))
             assert abs(headings[0]) < .01 and abs(headings[-1] - theta) < .01
             assert np.max(np.abs(np.diff(headings))) < math.radians(16)
+
+
+def test_coupled_turns_keep_endpoints_and_avoid_the_divider(monkeypatch):
+    monkeypatch.syspath_prepend(os.path.dirname(__file__))
+    from sim_m20_passage import oriented_scene, plan, separation
+
+    for kind, span, degrees, right in (
+            ("chicane", .5, 0, False), ("chicane", 1.05, 45, True), ("chicane", 2.5, 15, True),
+            ("hairpin", 1.05, 5, False), ("hairpin", 1.4, 75, True), ("hairpin", 3., 0, True)):
+        points, walls, start, end, yaw = oriented_scene(kind, 1., .017, degrees, right, middle=span)
+        path, error = plan(points, start, end)
+        assert path and not error
+        np.testing.assert_allclose(path[0], start, atol=.0001)
+        np.testing.assert_allclose(path[-1][:2], end, atol=.0001)
+        c, s = math.cos(yaw), math.sin(yaw)
+        xy = np.asarray(path)[:, :2] @ [[c, -s], [s, c]]
+        edges = np.diff(xy, axis=0)
+        headings = np.unwrap(np.arctan2(edges[:, 1], edges[:, 0]))
+        assert np.max(np.abs(np.diff(headings))) < .27
+        for a, b, theta in zip(xy, xy[1:], headings):
+            assert min(separation(x, y, theta, wall) for x, y in np.linspace(a, b, 8)
+                       for wall in walls) > 0.
+
+
+def test_return_bend_cannot_bridge_a_wall_or_unsupported_floor(monkeypatch):
+    monkeypatch.syspath_prepend(os.path.dirname(__file__))
+    from sim_m20_passage import scene, plan
+
+    points, _, a, b, _ = scene("hairpin", 1., .017, middle=1.6)
+    wall = np.array([[x, .82, .0] for x in np.arange(1.5, 2.51, .025)])
+    assert plan(np.vstack((points, wall)), a, b)[1]
+    hole = (points[:, 1] > .40) & (points[:, 1] < 1.22) & (points[:, 2] < -.4)
+    assert plan(points[~hole], a, b)[1]
+
+
+def test_landing_is_centered_and_grade_monotone_in_both_directions(monkeypatch):
+    monkeypatch.syspath_prepend(os.path.dirname(__file__))
+    from sim_m20_landing import route_for, stair_scene
+
+    for depth in (1.2, 1.6, 2.):
+        points, _, zone = stair_scene(depth, steps=True)
+        for down in (False, True):
+            route, err = route_for(points, zone, down)
+            assert route and not err
+            x, y, z = np.asarray(route).T
+            assert np.all(np.diff(z) * (-1 if down else 1) >= -1e-5)
+            assert x.max() == pytest.approx(4.+depth/2, abs=.04)
+            between = (y > .10) & (y < 1.50)
+            assert between.any() and np.all(x[between] > 4.)
+            assert np.allclose(z[between], 1.5, atol=.03)
+
+
+def test_landing_cannot_bridge_a_wall_or_unsupported_floor(monkeypatch):
+    monkeypatch.syspath_prepend(os.path.dirname(__file__))
+    from sim_m20_landing import route_for, stair_scene
+
+    points, _, zone = stair_scene(1.6, steps=True)
+    wall = np.array([[x, .8, z] for x in np.arange(4., 5.61, .04) for z in np.arange(1.5, 2.9, .04)])
+    hole = ((points[:, 1] > .32) & (points[:, 1] < 1.28) &
+            (points[:, 0] >= 4.) & (points[:, 2] <= 1.6))
+    for scene in (np.vstack((points, wall)), points[~hole]):
+        for down in (False, True):
+            path, error = route_for(scene, zone, down)
+            assert error and not path
+
+
+def test_stair_correction_never_invents_rotation_or_overrides_braking():
+    guard = GUARD.CollisionGuard()
+    guard.update_pose(ZERO, 0.)
+    target = (.15, 0., .4)
+    ramp = (.05, 0., .15)
+    guard.observe(np.array([[.545, 0., 0.]]), 1., 1., 0.)
+    assert guard.check(1., target, ZERO, True) == "obstacle"
+    only = BRIDGE.stair_heading_only
+    assert only(guard, 1., target, ramp, ZERO, ZERO) == (0., 0., .15)
+    assert only(guard, 1., target, ramp, FORWARD, ZERO) is None
+    assert only(guard, 1., target, ramp, ZERO, FORWARD) is None
+    assert only(guard, 1., target, (.04, 0., -.15), ZERO, ZERO) is None
+    assert only(guard, 1., (.15, 0., 0.), ramp, ZERO, ZERO) is None
+    assert only(guard, 1., (.15, .3, .4), ramp, ZERO, ZERO) is None
+    assert only(guard, 1.5, target, ramp, ZERO, ZERO) is None
+    # A point outside the current footprint but inside a rotating corner.
+    guard.observe(np.array([[.51, -.25, 0.]]), 2., 2., 0.)
+    assert only(guard, 2., target, ramp, ZERO, ZERO) is None

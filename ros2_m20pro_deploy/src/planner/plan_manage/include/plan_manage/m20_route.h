@@ -120,6 +120,31 @@ public:
     return deviation > 0.075;
   }
 
+  // On a flight or the transition to a landing, sample the ordered 3-D
+  // reference only for supported, consistently graded legs. Never bridge
+  // opposite grades or a nearly vertical discontinuity with one candidate.
+  bool gradedLeg(double length) const
+  {
+    // Include one half-body at either end so a splice exactly on a
+    // landing edge cannot drop the grade profile for a single cycle.
+    const double begin = std::max(0., progress_ - .5);
+    const double end = std::min(arc_.back(), progress_ + length + .5);
+    const double rise = at(end).z() - at(begin).z();
+    if (std::abs(rise) < .08) return false;
+    Point a = at(begin);
+    for (size_t i = segment(begin) + 1; i < arc_.size(); ++i)
+    {
+      const Point b = at(std::min(arc_[i], end));
+      const Point d = b - a;
+      if (d.z() * std::copysign(1., rise) < -.01 ||
+          std::abs(d.z()) > .80*d.head<2>().norm() + .001)
+        return false;
+      if (arc_[i] >= end) break;
+      a = b;
+    }
+    return true;
+  }
+
   Point rounded(double offset, double window) const
   {
     const double s = std::clamp(progress_ + offset, 0., arc_.back());

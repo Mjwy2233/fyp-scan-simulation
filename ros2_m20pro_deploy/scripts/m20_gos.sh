@@ -752,7 +752,7 @@ cmd_nav() {
     bridge_flag="--live-chassis"
     echo "========================================================================"
     echo " [LIVE CHASSIS MODE] Will publish /GAIT (${gait}, auto=${auto_gait}) and /NAV_CMD!"
-    echo " Safety limits: vx <= 0.55 m/s (stair 0.45) | vy <= 0.35 m/s | vyaw <= 0.55 rad/s"
+    echo " Safety limits: vx <= 0.55 m/s (stair 0.15) | vy <= 0.35 m/s | vyaw <= 0.55 rad/s"
     echo " Verify BEFORE robot moves:"
     echo "   1. NOS (10.21.31.106) original planner.service is STOPPED."
     echo "   2. Robot is in Navigation Mode + RL(17) and stationary for gait switch."

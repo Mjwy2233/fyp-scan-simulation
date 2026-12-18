@@ -4,6 +4,7 @@
 
 #include <plan_manage/reference_path_utils.h>
 #include <plan_manage/m20_route.h>
+#include <plan_env/raycast.h>
 
 namespace
 {
@@ -157,6 +158,69 @@ TEST(M20Route, CurvatureDependsOnGeometryAndNotTurnSign)
       EXPECT_TRUE(route.flatBend(route.remaining(), .22));
       EXPECT_NEAR(route.peakCurvature(route.remaining(), .22), 1./radius, .12);
     }
+}
+
+TEST(M20Route, OrderedGradeDoesNotBridgeReversalsOrVerticalSteps)
+{
+  scan_planner::M20Route route;
+  for (double dz : {0.5, -0.5})
+  {
+    route.reset({{0.,0.,0.}, {1.,0.,dz}, {1.5,0.,dz}, {1.5,1.,dz}}, 0.);
+    EXPECT_TRUE(route.gradedLeg(2.4));
+    EXPECT_FALSE(route.flatBend(2.4, .22));
+    route.reset({{0.,0.,0.}, {1.,0.,dz}, {1.5,0.,dz*.5}}, 0.);
+    EXPECT_FALSE(route.gradedLeg(2.4));
+    route.reset({{0.,0.,0.}, {0.,0.,dz}, {1.,0.,dz}}, 0.);
+    EXPECT_FALSE(route.gradedLeg(2.4));
+  }
+}
+
+TEST(M20Route, BrakingChordsRetainApproachYawBeforeLastSample)
+{
+  struct ReturnLeg {
+    Eigen::Vector3d evaluateDeBoorT(double t) const {
+      return {std::pow(1.-t, 3) * .11, 1.117, 0.};
+    }
+  } leg;
+  for (double t : {.90, .95})
+  {
+    const auto a = leg.evaluateDeBoorT(t);
+    const auto b = leg.evaluateDeBoorT(t+.05);
+    ASSERT_LT((a-b).norm(), 1e-4);
+    const auto start = scan_planner::sweepOrigin(leg, 0., t, a, b);
+    EXPECT_GT(start.x()-b.x(), 1e-4);
+    EXPECT_EQ(start.y(), b.y());
+    EXPECT_TRUE(scan_planner::sweepOrigin(leg, t, t, a, b).isApprox(a));
+  }
+  const auto a = leg.evaluateDeBoorT(.5);
+  EXPECT_TRUE(scan_planner::sweepOrigin(leg, 0., .5, a, leg.evaluateDeBoorT(.55)).isApprox(a));
+}
+
+TEST(M20Grid, RayStopsAtLandingVoxelEvenWithNearIntegerRoundoff)
+{
+  // Previously the first ray stepped to (0,-7,0), beyond y=-6, and
+  // never reached its final voxel. Bound the test itself on regression.
+  for (int axis = 0; axis < 3; ++axis)
+  {
+    for (double epsilon : {0., 1e-15, 1e-12, -.00001})
+    {
+      Eigen::Vector3d start = Eigen::Vector3d::Zero(), end = Eigen::Vector3d::Zero(), p;
+      start[(axis+1)%3] = epsilon;
+      end[axis] = 1.1;
+      end[(axis+1)%3] = -5.9;
+      RayCaster ray;
+      ASSERT_TRUE(ray.setInput(start, end));
+      const Eigen::Vector3d target = end.array().floor();
+      int remaining = static_cast<int>((start.array().floor().matrix()-target).lpNorm<1>());
+      while (remaining > 0)
+      {
+        ASSERT_TRUE(ray.step(p));
+        EXPECT_EQ((p-target).lpNorm<1>(), remaining--);
+      }
+      EXPECT_FALSE(ray.step(p));
+      EXPECT_TRUE(p.isApprox(target));
+    }
+  }
 }
 
 }  // namespace

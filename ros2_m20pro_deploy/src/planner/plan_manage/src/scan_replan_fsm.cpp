@@ -50,6 +50,7 @@ namespace scan_planner
     planning_horizon_ = load_parameter<double>(node_, "fsm.planning_horizon", -1.0);
     emergency_time_ = load_parameter<double>(node_, "fsm.emergency_time", 1.0);
     collision_replan_sec_ = load_parameter<double>(node_, "fsm.collision_replan_sec", 0.0);
+    grade_speed_ = load_parameter<double>(node_, "fsm.grade_speed", 0.0);
     bend_yaw_limit_ = load_parameter<double>(node_, "fsm.bend_yaw_limit", 0.0);
     if (collision_replan_sec_ > 0.0 && collision_replan_sec_ < emergency_time_)
       throw std::invalid_argument("Collision replan time must cover the emergency stop window");
@@ -371,9 +372,8 @@ namespace scan_planner
     for (int i = 1; i <= steps; ++i)
     {
       const Eigen::Vector3d b = spline.evaluateDeBoorT(start + (duration - start) * i / steps);
-      const double yaw = (i == steps && (b-a).head<2>().norm() < 0.0001)
-          ? estimateYawFromSegment(spline.evaluateDeBoorT(std::max(start, duration - 0.2)), b)
-          : estimateYawFromSegment(a, b);
+      const double t = start + (duration - start) * (i - 1) / steps;
+      const double yaw = estimateYawFromSegment(sweepOrigin(spline, start, t, a, b), b);
       if (!withinReferenceCorridor(b, reference_route_, max_detour_xy_, max_detour_z_) ||
           planner_manager_->grid_map_->getInflateOccupancy(a, yaw) != 0 ||
           (i == steps && planner_manager_->grid_map_->getInflateOccupancy(b, yaw) != 0))
@@ -1024,9 +1024,8 @@ namespace scan_planner
 
       Eigen::Vector3d pos = info->position_traj_.evaluateDeBoorT(t);
       Eigen::Vector3d pos_next = info->position_traj_.evaluateDeBoorT(std::min(t + time_step, info->duration_));
-      const double yaw = (ordered_route_ && t > 0.2 && (pos_next-pos).head<2>().norm() < 0.0001)
-          ? estimateYawFromSegment(info->position_traj_.evaluateDeBoorT(t - 0.2), pos_next)
-          : estimateYawFromSegment(pos, pos_next);
+      const double yaw = estimateYawFromSegment(
+          ordered_route_ ? sweepOrigin(info->position_traj_, 0., t, pos, pos_next) : pos, pos_next);
       if (map->getInflateOccupancy(pos, yaw))
       {
         if (stop_before_replan_ && t - t_cur <= emergency_time_)
@@ -1082,13 +1081,14 @@ namespace scan_planner
     }
   }
 
-  bool SCANReplanFSM::tryFlatBend()
+  bool SCANReplanFSM::tryOrderedSpline()
   {
     const double length = std::min(planning_horizon_, route_.remaining());
     const double window = std::clamp(self_double_cylinder_offset_, .15, .35);
     const auto& limits = planner_manager_->pp_;
+    const bool graded = grade_speed_ > 0. && route_.gradedLeg(length);
     if (!(length >= 0.8 && length <= 4. && limits.max_vel_ > 0. && limits.max_acc_ > 0. &&
-          bend_yaw_limit_ > 0.) || !route_.flatBend(length, window) ||
+          bend_yaw_limit_ > 0.) || (!graded && !route_.flatBend(length, window)) ||
         (route_.ahead(0.) - start_pt_).norm() > 0.28) return false;
     auto pt = [&](double s) { return route_.rounded(s, window); };
     const double step = 0.04;
@@ -1098,7 +1098,8 @@ namespace scan_planner
     // Leave some yaw authority for tracking error. Speed is set by both
     // angular speed (v*k) and centripetal acceleration (v*v*k).
     const double k = std::max(.01, route_.peakCurvature(length, window));
-    const double v = std::min({limits.max_vel_, .90*bend_yaw_limit_/k, std::sqrt(limits.max_acc_/k)});
+    const double v = std::min({limits.max_vel_, .90*bend_yaw_limit_/k, std::sqrt(limits.max_acc_/k),
+                               graded ? grade_speed_ : limits.max_vel_});
     if (v < .15) return false;  // below the chassis dead zone
     const double v0 = std::clamp(start_vel_.dot(tangent), 0., planner_manager_->pp_.max_vel_);
     const double v1 = length >= route_.remaining() - 1e-4 ? 0. : v;
@@ -1128,14 +1129,15 @@ namespace scan_planner
     UniformBspline curve(controls, 3, dt);
     if (!planner_manager_->tryReferenceSpline(curve)) return false;
     local_target_pt_ = pt(length);
-    RCLCPP_INFO(node_->get_logger(), "M20 reference bend %.2fm, %.2fs, curvature %.2f, cruise %.2f", dist, duration, k, v);
+    RCLCPP_INFO(node_->get_logger(), "M20 reference %s %.2fm, %.2fs, curvature %.2f, cruise %.2f",
+                graded ? "grade" : "bend", dist, duration, k, v);
     return true;
   }
 
   bool SCANReplanFSM::callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj)
   {
 
-    bool plan_success = ordered_route_ && !flag_randomPolyTraj && tryFlatBend();
+    bool plan_success = ordered_route_ && !flag_randomPolyTraj && tryOrderedSpline();
     if (!plan_success)
     {
       getLocalTarget();

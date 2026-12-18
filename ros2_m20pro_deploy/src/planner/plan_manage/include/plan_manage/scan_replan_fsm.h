@@ -57,13 +57,13 @@ namespace scan_planner
     bool ordered_route_{false}, settled_{false}, observing_{false};
     int64_t route_stamp_{0};
     double last_odom_sec_{-1.0}, last_odom_stamp_{-1.0}, retry_after_{0.};
-    bool tryFlatBend();
+    bool tryOrderedSpline();
     bool admissible(UniformBspline& spline, double start, bool joining);
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr result_pub_;
     void reportRoute(const std::string& state);
     void endRoute(const std::string& state);
     bool stop_before_replan_{false};
-    double collision_replan_sec_{0.0}, bend_yaw_limit_{0.0};
+    double collision_replan_sec_{0.0}, bend_yaw_limit_{0.0}, grade_speed_{0.0};
     std::vector<Eigen::Vector3d> reference_route_;
     double max_detour_xy_{0.0}, max_detour_z_{0.0};
     double reference_min_spacing_{0.5};

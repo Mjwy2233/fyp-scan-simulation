@@ -42,7 +42,7 @@ chmod +x deploy.sh scripts/*.sh
 ./scripts/m20_pc.sh sync-code
 ```
 
-**GOS 全量编译。** 本轮涉及 `bspline_opt` 和 `scan_planner`，此前还改过 `plan_env` 和 Super-LIO。`build --fast` 仅重编 `scan_planner`，这次不能用。若从压缩包解压，先恢复脚本执行权限。
+**GOS 全量编译。** 本轮修改了 `plan_env` 的射线遍历和 `scan_planner` 的规划与跟踪，此前还改过 `bspline_opt` 和 Super-LIO。`build --fast` 仅重编 `scan_planner`，这次不能用。若从压缩包解压，先恢复脚本执行权限。
 
 ```bash
 cd /var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2
@@ -105,7 +105,7 @@ MAP=site_1f.pcd
 2. 对照实物检查位置、车头、楼层和高度，静止几秒观察有无漂移或突跳。ICP 成功提示不能排除长走廊错位。换起点或定位失败见第 4 节。在线导航换地图需要停机重启。
 3. 在 GOS 执行 `./scripts/m20_gos.sh check-plan 8`。应有连续 `/lio/odom`、`base_link` 非空过滤点云、桥接心跳和 `/cmd_vel_dryrun`。`guard` 为空，等待目标时可以没有样条。脚本早期启动检查只识别进程退出和部分日志错误，不等于整链路就绪。
 4. 网页点 **全部清空** 清除上一次选择。确认“起点=机器狗”，选对楼层，在可视直走廊内先选 2–3 m 的目标，点击 **一键联通多层路径**。检查地面轨迹、高度剖面、拐角和机身余量。不要反复点击折返或把目标点放在墙上。路径修改后重新联通。
-   - 平地直角弯先把目标放在出弯后的直段，留出进出弯的空间。需要指定必经点时放在前后直段，避开墙角。更新前保存的 YAML 不会自动重新拟合，需从网页重新联通并检查。
+   - 单弯或连续弯先把目标放在最后一个弯后的直段，给两个弯留出共同调整的空间。短 S 弯和掉头弯避免在两弯之间强插必经点。需要指定必经点时放在前后直段，避开墙角。更新前保存的 YAML 不会自动重新拟合，需从网页重新联通并检查。
 5. **先**在第二个 GOS 终端进入部署目录并启动下方检查，等终端显示 `[SPLINE_LISTENER]`，表示诊断节点已发现样条发布器。**再**在网页点击一次 **开始执行 (下发 /initial_path)**。样条按事件发布，先点执行再开检查可能错过第一条。
 
 ```bash
@@ -177,9 +177,9 @@ POSE='1.20,-0.80,0.03,0,0,90'
 
 **跨层前置条件**
 
-1. 核对楼层实际高度、名称和上下行方向。选择先验图对应的 `data/routes/地图名.stairwell_zones.json`，在网页“楼梯间信息”检查框、上下口、平台和剖面。自动标定结果需逐段复核，特别是折返平台和下楼口。
+1. 核对楼层实际高度、名称和上下行方向。选择先验图对应的 `data/routes/地图名.stairwell_zones.json`，在网页“楼梯间信息”检查框、上下口、平台和剖面。自动标定结果需逐段复核，特别是折返平台和下楼口。备份旧文件后重新标定、计算三维通路并核对新路线。已有 `auto_path` 缓存和直接加载的 YAML 不会自动重拟合。检查折返点高度与平台一致，两段坡道各自在隔墙的一侧。
 2. 按实际通行顺序在不同楼层选点，点“一键联通多层路径”。核对每次换层都通过正确楼梯区，网页与 `/m20/bridge_status` 的 `gait_zone_bounds` 一致。在路线执行期间不要改框。地图、标定或步态配置有变先重启再复核。
-3. 保持 `--gait flat` 与默认 `--auto-gait true`。标定区内切楼梯，出区恢复平地。`--gait stair` 会把区外默认步态也设成楼梯。空跑只能看区域识别和限速，无法确认真机切换。实际切换需停稳并等反馈，核对 `gait_confirmed`、`active_gait_name` 与 `in_stairwell`。
+3. 保持 `--gait flat` 与默认 `--auto-gait true`。标定区内切楼梯，出区恢复平地。标定区含预进入缓冲，默认前进上限从 0.45 降为 0.15 m/s，平地上限仍为 0.55 m/s。确认实车在这个楼梯步态死区边界能可靠起步。若台阶回波使保护停车，查看桥接保护原因和机身高度，勿屏蔽回波或取消保护。`--gait stair` 会把区外默认步态也设成楼梯。空跑只能看区域识别和限速，无法确认真机切换。实际切换需停稳并等反馈，核对 `gait_confirmed`、`active_gait_name` 与 `in_stairwell`。
 4. 分别验平地、进入缓冲区、短段上行、平台、下行，确认轮腿包络、制动和落差风险后再组合。旧图未通过、桥接分区不一致、无下行保护或未实测的楼梯不能直接一键贯通。
 
 **关于 `--route`**　下方只演示空跑。GOS 先做 `validate_route.py --check-corridor`，然后发布器在收到里程计并满足等待与订阅条件后自动发一次。无需点网页，不能依靠页面确认来阻止动作。此入口没有网页的在线区域一致性检查。`--no-editor` 会去掉网页。直接向 ROS 发 `/initial_path` 还会绕过网页和 GOS 的地图复核。
@@ -313,9 +313,15 @@ python3 "$TEST/sim_m20_passage.py" cleared 1.0 --check
 python3 "$TEST/sim_m20_passage.py" unseen 1.0 --check
 python3 "$TEST/sim_m20_passage.py" corner 1.0 --check
 python3 "$TEST/sim_m20_passage.py" corner 1.0 --right --block-exit --check
+python3 "$TEST/sim_m20_passage.py" chicane 1.0 --middle 1.2 --check
+python3 "$TEST/sim_m20_passage.py" hairpin 1.0 --middle 1.2 --check
+python3 "$TEST/sim_m20_passage.py" hairpin 1.0 --middle 2.5 --middle-barrier clear --check
+python3 "$TEST/sim_m20_landing.py" 1.6 --steps --down --check
 ```
 
-[直角弯分模块复测](docs/CORNER_TESTS.md)包含新旧轨迹图和复现命令。净宽 1 m 的平地单个直角弯在 PC 合成场景中 42/42 次到达，出口突然封死时 4/4 次停车报 `STALLED`。最紧的一次通过仅剩约 2.6 cm 保护框间隙，实车先从宽弯低风险场地复测。楼梯平台、连续弯和带突出物的门框需要单独验证。
+[直角弯分模块复测](docs/CORNER_TESTS.md)包含新旧轨迹图和复现命令。净宽 1 m 的平地单个直角弯在 PC 合成场景中 42/42 次到达，出口突然封死时 4/4 次停车报 `STALLED`。最紧的一次通过仅剩约 2.6 cm 保护框间隙，实车先从宽弯低风险场地复测。带突出物的门框需单独验证。
+
+[连续弯与楼梯折返平台复测](docs/LINKED_BENDS.md)收录 1 m 净宽的左右弯、连续两次同向转弯、弯中封路及上下行。`--middle` 为两直角中心线交点间距，楼梯脚本的位置参数为隔墙端到平台对墙的净深，单位均为 m。楼梯能过平台也可能在下一段台阶停车，勿据此直接实车跨层。
 
 [上一版窄通道与停车后复测](docs/PASSAGE_TESTS.md)保留直廊、偏心起步、门洞和旧版弯道基线。`cleared` 要求背景回波恢复后到达，`unseen` 要求没有新空闲证据时保持停车并结束任务。
 

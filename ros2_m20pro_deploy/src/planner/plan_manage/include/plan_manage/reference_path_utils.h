@@ -12,6 +12,18 @@
 namespace scan_planner
 {
 
+// Braking can produce several consecutive sub-0.1 mm chords, even
+// before the last sample. Use the approach tangent for those chords so
+// the future collision footprint does not snap to the current odometry yaw.
+template <typename Curve>
+inline Eigen::Vector3d sweepOrigin(Curve& curve, double start, double t,
+                                   const Eigen::Vector3d& a, const Eigen::Vector3d& b)
+{
+  if (t > start && (b-a).head<2>().squaredNorm() < 1e-8)
+    return curve.evaluateDeBoorT(std::max(start, t - 0.20));
+  return a;
+}
+
 // A wheel-legged platform cannot realize a 3-D detour over a blockade.
 // Compare with the requested body-height polyline, including intermediate
 // positions on long segments, so waypoint sampling density is immaterial.

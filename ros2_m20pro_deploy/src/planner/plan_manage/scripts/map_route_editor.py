@@ -1005,12 +1005,12 @@ def _nearest_floor_index(floors, z_val):
     return best_i
 
 
-def _local_floor_grid(cache, start, goal, z, band, radius):
+def _local_floor_grid(cache, start, goal, z, band, radius, padding=2.):
     """Bounded fine grid with the same physical radius and floor test."""
     # Cap both raster work and A* on the GOS. Keep the search away from crop
     # edges so a missing wall beyond the submap cannot manufacture a bypass.
-    low = np.minimum(start, goal) - 2.
-    high = np.maximum(start, goal) + 2.
+    low = np.minimum(start, goal) - padding
+    high = np.maximum(start, goal) + padding
     if np.prod(high-low+3.) > 400. or max(high-low) > 40.:
         return None
     center = (low+high)/2
@@ -1050,6 +1050,14 @@ def _corridor_direction(points, origin, direction):
     for sign in (1, -1):
         mask = (forward > 0.) & (forward < 1.) & (side*sign > .3) & (side*sign < .85)
         x, y = forward[mask], side[mask]
+        # A thin divider contributes both faces. Fit the near face, using
+        # a narrow longitudinal bin to distinguish it from an angled wall.
+        if len(x) >= 12:
+            bins = (x*10).astype(int)
+            near = np.full(10, np.inf)
+            np.minimum.at(near, bins, sign*y)
+            face = sign*y <= near[bins]+.035
+            x, y = x[face], y[face]
         if len(x) < 6 or np.ptp(x) < .55:
             continue
         mx, my = x.mean(), y.mean()
@@ -1067,8 +1075,85 @@ def _corridor_direction(points, origin, direction):
     return origin, (direction + slope*normal) / math.hypot(1., slope)
 
 
+def _fit_return_bends(path, xy, grid, source, u, dest, v, radius, spacing):
+    """Joint fillets for near-parallel entry and exit with a shared cross aisle."""
+    sign = 1. if u @ v > 0 else -1.
+    if abs(u @ v) < .995:
+        return path
+    u = u + sign*v
+    u /= np.linalg.norm(u)
+    normal = np.array([-u[1], u[0]])
+    if (dest-source) @ normal < 0:
+        normal *= -1
+    span = (dest-source) @ normal
+    if span < (.3 if sign > 0 else .8) or span > 6.:
+        return path
+    # Locate one crossing of the bisector in the actual A* leg, then
+    # recenter between facing wall returns instead of trusting grid phase.
+    y = (xy-source) @ normal
+    k = np.flatnonzero((y[:-1] <= span/2) & (y[1:] > span/2))
+    if len(k) != 1 or np.any(np.diff(y) < -.12):
+        return path
+    i = k[0]
+    t = (span/2-y[i]) / (y[i+1]-y[i])
+    x = (xy[i]+t*(xy[i+1]-xy[i])-source) @ u
+    hits = grid["obstacle_xy"]
+    along = (hits-source) @ normal
+    pad = .25 if sign > 0 and span < .9 else -.18*span
+    band = hits[(along > -pad) & (along < span+pad)]
+    across = (band-source) @ u - x
+    lo, hi = across[(across < -.25) & (across > -1.)], across[(across > .25) & (across < 1.)]
+    if not len(lo) or not len(hi):
+        return path
+    x += (lo.max()+hi.min())/2
+    vertex = source + x*u
+    other = vertex + span*normal
+    legs = min(x, (dest-other) @ (sign*u))
+    if legs < .85:
+        return path
+    # A second bend may leave no straight portion between tangency points.
+    # Share available length between both arcs, never extrapolate past the join.
+    max_cut = min(legs-.25, 1.35, span/2 if sign < 0 else .5*span+.5)
+    mid_dist = np.abs((xy-vertex) @ u)
+    if np.any(np.minimum.reduce([np.abs(y), np.abs(span-y), mid_dist]) > .40):
+        return path
+    nearby = hits[(np.abs((hits-vertex) @ u) < 2.) & (along > -1.) & (along < span+1.)]
+    _, ids = np.unique(np.floor(nearby/.025).astype(np.int32), axis=0, return_index=True)
+    sample = nearby[ids]
+    if not len(sample) or len(sample) > 2500:
+        return path
+    choices = []
+    for cut in np.linspace(max_cut, .35, 13):
+        # An S with closely spaced corners can use two tangent arcs with
+        # a peak heading below 90 degrees. A U must still reverse heading.
+        angle = min(math.pi/2, 2.*math.atan2(.5*span, cut))
+        r = cut / math.sin(angle)
+        t = np.linspace(0., angle, 25)[:, None]
+        c, s = np.cos(t), np.sin(t)
+        arc_a = vertex + (r*s-cut)*u+r*(1.-c)*normal
+        arc_b = other + sign*(cut-r*s[::-1])*u-r*(1.-c[::-1])*normal
+        direction = np.vstack((c*u+s*normal, c[::-1]*sign*u+s[::-1]*normal))
+        cx, cy = direction[:, :1], direction[:, 1:]
+        dx, dy = (sample[None, :, :] - np.vstack((arc_a, arc_b))[:, None, :]).transpose(2, 0, 1)
+        # Rounding the reference and tracking the moving yaw can cut inside
+        # both bends. Reserve half the 14 cm tracking window on that side.
+        inward = np.vstack((c*normal-s*u, s[::-1]*sign*u-c[::-1]*normal))
+        lateral = dx*inward[:, :1] + dy*inward[:, 1:]
+        margin = np.maximum(np.abs(dx*cx + dy*cy)-.49,
+                            np.abs(lateral)-.33-.07*(lateral > 0.)).min()
+        if margin > 0.:
+            choices.append((float(margin), np.vstack((arc_a[::3], arc_b[::3]))))
+    for _, points in sorted(choices, key=lambda pair: -pair[0]):
+        poly = [tuple(xy[0])] + list(map(tuple, points)) + [tuple(xy[-1])]
+        if all(_line_of_sight_free(grid, a, b) for a, b in zip(poly, poly[1:])):
+            route = resample_polyline_2d(poly, spacing)
+            if _metric_edges_clear(grid, route, radius):
+                return route
+    return path
+
+
 def _fit_floor_bend(cache, path, z, band, radius, spacing, grid=None):
-    """Round one continuous turn between pinned user points using measured clearance."""
+    """Round one turn or a connected pair between pinned user points."""
     if len(path) < 3 or len(path) > 32:
         return path
     xy = np.asarray(path, dtype=float)
@@ -1087,7 +1172,8 @@ def _fit_floor_bend(cache, path, z, band, radius, spacing, grid=None):
         return rel[i] / dist[i]
 
     entry, back = first_run(xy), first_run(xy[::-1])
-    if abs(entry @ back) > .82:
+    if abs(entry @ back) > .82 and (len(xy) < 5 or np.max(np.linalg.norm(
+            xy - a - ((xy-a) @ entry)[:, None]*entry, axis=1)) < .25):
         return path
     if grid is None:
         grid = _local_floor_grid(cache, xy.min(axis=0), xy.max(axis=0), z, band, radius)
@@ -1101,7 +1187,7 @@ def _fit_floor_bend(cache, path, z, band, radius, spacing, grid=None):
     v = -reverse
     cosine = float(u @ v)
     if abs(cosine) > .9:
-        return path
+        return _fit_return_bends(path, xy, grid, source, u, dest, v, radius, spacing)
     # The entry and exit lines meet at a virtual vertex. No assumption about
     # a map axis, turn direction or corridor width.
     arm_a, arm_b = np.linalg.solve(np.column_stack((u, v)), dest-source)
@@ -1173,13 +1259,17 @@ def _plan_floor_xy(cache, a, b, z, band, resolution, radius, spacing, use_astar,
             path = _fit_floor_bend(cache, path, z, band, radius, spacing)
         return path, None
     if resolution > .05:
-        fine = _local_floor_grid(cache, start, goal, z, band, radius)
+        # A short Euclidean separation can conceal a return around a wall.
+        # Keep the same grid/expansion budgets, but leave room for that loop.
+        pad = 4. if math.dist(start, goal) <= 4. else 2.
+        fine = _local_floor_grid(cache, start, goal, z, band, radius, padding=pad)
         if fine is not None:
             refined, problem = plan_2d_astar_path(fine, start, goal, spacing, max_expansions=12000)
-            if not problem and _metric_edges_clear(fine, refined, radius):
+            if not problem:
                 if abs(a[2]-b[2]) < .05:
                     refined = _fit_floor_bend(cache, refined, z, band, radius, spacing, fine)
-                return refined, None
+                if _metric_edges_clear(fine, refined, radius):
+                    return refined, None
     if not allow_doorway_fallback:
         return None, f"{label} 2D A* 规划失败: {err}"
     # Compatibility preview only. Never present a failed search as a straight connection.

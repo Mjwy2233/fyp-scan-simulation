@@ -597,11 +597,14 @@ void GridMap::recheckFrontRays()
   last_recheck_ms_ = now;
   const auto world_to_body = md_.ray_q_.conjugate();
   const int stride = std::max(1, (md_.proj_points_cnt + 2999) / 3000);
-  for (int i = 0; i < md_.proj_points_cnt; i += stride)
+  // Rotate the subset on repeated stationary scans. Fixed-stride
+  // sampling otherwise misses the same rays on every pass.
+  const int first = static_cast<int>(recheck_phase_++ % stride);
+  for (int i = first; i < md_.proj_points_cnt; i += stride)
   {
     const Eigen::Vector3d ray = md_.proj_points_[i] - md_.ray_pos_;
     const Eigen::Vector3d local = world_to_body * ray;
-    if (local.x() < 0.60 || std::abs(local.y()) > 0.6 * local.x() ||
+    if (local.x() < 0.60 || std::abs(local.y()) > local.x() ||
         std::abs(local.z()) > 0.5 * local.x()) continue;
     const double length = ray.norm();
     const double end = std::min({mp_.fading_keep_radius_, mp_.max_ray_length_, length - 0.10});

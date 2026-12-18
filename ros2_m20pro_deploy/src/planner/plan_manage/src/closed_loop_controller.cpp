@@ -135,15 +135,18 @@ private:
     traj_ = {position, position.getDerivative()};
     traj_.push_back(traj_[1].getDerivative());
     traj_duration_ = traj_[0].getTimeSum();
-    bend_ = false;
+    // A small yaw bias after a landing keeps a front corner pointed
+    // at the next riser. Correct it before it accumulates on the flight.
+    const double height_span = points.row(2).maxCoeff() - points.row(2).minCoeff();
+    boost_heading_ = m20_tracking_ && height_span >= 0.08;
     // Compare the two halves of the actual spline. A small sideways bow
     // in a straight doorway must not enable stronger turn steering.
-    if (m20_tracking_ && (points.row(2).maxCoeff() - points.row(2).minCoeff()) < 0.06)
+    if (m20_tracking_ && height_span < 0.06)
     {
       const Eigen::Vector3d mid = position.evaluateDeBoorT(0.5 * traj_duration_);
       const Eigen::Vector2d in = (mid - position.evaluateDeBoorT(0.)).head<2>();
       const Eigen::Vector2d out = (position.evaluateDeBoorT(traj_duration_) - mid).head<2>();
-      bend_ = in.norm() > 0.20 && out.norm() > 0.20 &&
+      boost_heading_ = in.norm() > 0.20 && out.norm() > 0.20 &&
               in.dot(out) < std::cos(heading_error_threshold_) * in.norm() * out.norm();
     }
     traj_id_ = msg->traj_id;
@@ -204,7 +207,14 @@ private:
       // corrections alone are suppressed by the M20 lateral dead zone.
       const double cross = -std::sin(desired_yaw) * pre_pos_error.x()
                           + std::cos(desired_yaw) * pre_pos_error.y();
-      desired_yaw += std::clamp(std::atan2(cross, 0.55), -0.45, 0.45);
+      // Going up, steer parallel to the riser normal first. A fast
+      // recentering turn off a landing swings a front corner into the next
+      // step. On descent keep normal centering authority to avoid
+      // carrying a lateral offset all the way to the bottom wall.
+      const Eigen::Vector3d tangent = traj_[1].evaluateDeBoorT(t_eval);
+      const double slope = tangent.z() / std::max(0.08, tangent.head<2>().norm());
+      const double recovery = 0.55 + std::clamp((slope - 0.10) / 0.25, 0., 1.);
+      desired_yaw += std::clamp(std::atan2(cross, recovery), -0.45, 0.45);
       if (traj_duration_ - t_eval < 0.25 && pre_pos_error.norm() > finish_dist_)
         desired_yaw = std::atan2(pre_pos_error.y(), pre_pos_error.x());
     }
@@ -229,7 +239,7 @@ private:
     // At speed, the slow heading loop can accumulate several centimetres
     // of lateral error before it crosses the M20 yaw command dead zone.
     // Blend back to normal gain at rest rather than inducing a spin.
-    const double turn_weight = bend_ ?
+    const double turn_weight = boost_heading_ ?
         std::clamp(traj_[1].evaluateDeBoorT(t_eval).head<2>().norm() / 0.24, 0., 1.) : 0.;
     const double gain = (1. + turn_weight) * kp_yaw_;
     const double yaw_command = std::clamp(gain * yaw_error, -max_vyaw_, max_vyaw_);
@@ -245,7 +255,7 @@ private:
       return;
     }
 
-    // 跟踪滞后配速：当机身落后轨迹参考点超过 max_tracking_lag_（如楼梯限速 0.50 < 规划 0.80）时，
+    // 跟踪滞后配速：当机身落后轨迹参考点超过 max_tracking_lag_（如楼梯限速 0.15 m/s）时，
     // 暂停推进 exec_time_ 并冻结规划器时间轴，避免参考点甩开狗拐过楼梯隔墙引发切角撞墙
     const double threshold = max_tracking_lag_ * (m20_tracking_ && lag_paused_ ? 0.70 : 1.0);
     lag_paused_ = max_tracking_lag_ > 0.0 && exec_time_ < traj_duration_ && pre_pos_error.norm() > threshold;
@@ -296,7 +306,7 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::TimerBase::SharedPtr cmd_timer_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr hold_sub_;
-  bool bend_{false};
+  bool boost_heading_{false};
   bool lag_paused_{false}, m20_tracking_{false}, aligning_{false}, bridge_hold_{false};
   bool receive_traj_{false};
   bool have_odom_{false};

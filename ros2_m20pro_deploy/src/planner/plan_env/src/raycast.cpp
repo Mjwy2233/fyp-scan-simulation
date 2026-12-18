@@ -1,6 +1,7 @@
 #include <Eigen/Eigen>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <plan_env/raycast.h>
 
 int signum(int x) {
@@ -252,16 +253,16 @@ bool RayCaster::setInput(const Eigen::Vector3d& start,
   stepY_ = (int)signum((int)dy_);
   stepZ_ = (int)signum((int)dz_);
 
-  // See description above. The initial values depend on the fractional
-  // part of the origin.
-  tMaxX_ = intbound(start_.x(), dx_);
-  tMaxY_ = intbound(start_.y(), dy_);
-  tMaxZ_ = intbound(start_.z(), dz_);
-
-  // The change in t when taking a step (always positive).
-  tDeltaX_ = ((double)stepX_) / dx_;
-  tDeltaY_ = ((double)stepY_) / dy_;
-  tDeltaZ_ = ((double)stepZ_) / dz_;
+  // Never walk an axis that already reached its endpoint cell. Near an
+  // integer face, rounding of repeated tDelta additions can otherwise
+  // advance one axis past the endpoint and make the loop unbounded.
+  constexpr double done = std::numeric_limits<double>::infinity();
+  tMaxX_ = stepX_ ? intbound(start_.x(), dx_) : done;
+  tMaxY_ = stepY_ ? intbound(start_.y(), dy_) : done;
+  tMaxZ_ = stepZ_ ? intbound(start_.z(), dz_) : done;
+  tDeltaX_ = stepX_ ? stepX_ / dx_ : 0.;
+  tDeltaY_ = stepY_ ? stepY_ / dy_ : 0.;
+  tDeltaZ_ = stepZ_ ? stepZ_ / dz_ : 0.;
 
   dist_ = 0;
 
@@ -280,42 +281,21 @@ bool RayCaster::step(Eigen::Vector3d& ray_pt) {
   // max_.z())
   ray_pt = Eigen::Vector3d(x_, y_, z_);
 
-  // step_num_++;
-
-  // dist_ = (Eigen::Vector3d(x_, y_, z_) - start_).squaredNorm();
-
-  if (x_ == endX_ && y_ == endY_ && z_ == endZ_) {
+  if (x_ == endX_ && y_ == endY_ && z_ == endZ_)
     return false;
-  }
 
-  // if (dist_ > maxDist_)
-  // {
-  //   return false;
-  // }
-
-  // tMaxX stores the t-value at which we cross a cube boundary along the
-  // X axis, and similarly for Y and Z. Therefore, choosing the least tMax
-  // chooses the closest cube boundary. Only the first case of the four
-  // has been commented in detail.
-  if (tMaxX_ < tMaxY_) {
-    if (tMaxX_ < tMaxZ_) {
-      // Update which cube we are now in.
-      x_ += stepX_;
-      // Adjust tMaxX to the next X-oriented boundary crossing.
-      tMaxX_ += tDeltaX_;
-    } else {
-      z_ += stepZ_;
-      tMaxZ_ += tDeltaZ_;
-    }
+  // Exactly one coordinate moves one cell closer on every successful
+  // step. Preserve the previous Z/Y/X tie order at edges and vertices.
+  constexpr double done = std::numeric_limits<double>::infinity();
+  if (tMaxZ_ <= tMaxX_ && tMaxZ_ <= tMaxY_) {
+    z_ += stepZ_;
+    tMaxZ_ = z_ == endZ_ ? done : tMaxZ_ + tDeltaZ_;
+  } else if (tMaxY_ <= tMaxX_) {
+    y_ += stepY_;
+    tMaxY_ = y_ == endY_ ? done : tMaxY_ + tDeltaY_;
   } else {
-    if (tMaxY_ < tMaxZ_) {
-      y_ += stepY_;
-      tMaxY_ += tDeltaY_;
-    } else {
-      z_ += stepZ_;
-      tMaxZ_ += tDeltaZ_;
-    }
+    x_ += stepX_;
+    tMaxX_ = x_ == endX_ ? done : tMaxX_ + tDeltaX_;
   }
-
   return true;
 }

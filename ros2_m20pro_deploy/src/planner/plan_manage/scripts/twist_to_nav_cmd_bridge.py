@@ -297,6 +297,21 @@ def evaluate_odom_safety(
     return True, ""
 
 
+def stair_heading_only(guard, now, target, limited, measured, previous):
+    """Retain only an already requested correction after translation stops."""
+    vx, vy, yaw = target
+    if (vx <= 0. or vy or limited[1] or yaw*limited[2] <= 0. or
+            math.hypot(*previous[:2]) > 1e-3 or math.hypot(*measured[:2]) >= .05):
+        return None
+    # Check the complete requested rotation, the actual braking sweep, and
+    # the rate-limited output. Never invent a turn to probe a blind sector.
+    pivot = (0., 0., yaw)
+    ramp = (0., 0., limited[2])
+    if guard.check(now, pivot, measured, True) or guard.check(now, ramp, (0., 0., 0.), True):
+        return None
+    return ramp
+
+
 def apply_deadzone(value, deadzone, stop_epsilon, max_abs, mode="lift"):
     """对单轴速度执行 NaN 保护、死区适配与幅值限幅。
 
@@ -411,7 +426,7 @@ class TwistToNavCmdBridge(Node):
         )
         self.stair_zone_margin_xy = float(self.declare_parameter("stair_zone_margin_xy", 0.25).value)
         self.stair_zone_margin_z = float(self.declare_parameter("stair_zone_margin_z", 0.35).value)
-        self.stair_max_vx = float(self.declare_parameter("stair_max_vx", 0.50).value)
+        self.stair_max_vx = float(self.declare_parameter("stair_max_vx", 0.15).value)
         self.stair_max_vy = float(self.declare_parameter("stair_max_vy", 0.35).value)
         self.stair_max_vyaw = float(self.declare_parameter("stair_max_vyaw", 0.55).value)
         raw_zones_json = str(self.declare_parameter("stairwell_zones_json", "[]").value)
@@ -452,7 +467,7 @@ class TwistToNavCmdBridge(Node):
         self.odom_max_stamp_lag_sec = float(self.declare_parameter("odom_max_stamp_lag_sec", 0.80).value)
         self.odom_max_abs_coord_m = float(self.declare_parameter("odom_max_abs_coord_m", 250.0).value)
 
-        # 安全速度上限（平地 <=0.55 m/s，进入楼梯间自动收紧至 stair_max_vx <=0.45 m/s）
+        # 安全速度上限（平地 <=0.55 m/s，进入楼梯间自动收紧至 stair_max_vx，默认 0.15 m/s）
         self.max_vx = float(self.declare_parameter("max_vx", 0.55).value)
         self.max_vy = float(self.declare_parameter("max_vy", 0.35).value)
         self.max_vyaw = float(self.declare_parameter("max_vyaw", 0.55).value)
@@ -1010,6 +1025,12 @@ class TwistToNavCmdBridge(Node):
         self.guard_reason = self.guard.check(now_mono, target, self.measured_vel, stair)
         if not self.guard_reason and limited != target:
             self.guard_reason = self.guard.check(now_mono, limited, (0.0, 0.0, 0.0), stair)
+        if self.guard_reason == "obstacle" and stair:
+            correction = stair_heading_only(self.guard, now_mono, target, limited,
+                                             self.measured_vel, self.current_out)
+            if correction is not None:
+                self.guard_reason = ""
+                limited = correction
         if self.guard_reason:
             self.current_out = (0.0, 0.0, 0.0)
             self.get_logger().warning(f"Collision guard: {self.guard_reason}", throttle_duration_sec=1.0)

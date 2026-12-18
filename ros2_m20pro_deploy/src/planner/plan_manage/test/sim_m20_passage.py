@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import os
+import re
 from pathlib import Path
 import tempfile
 from unittest.mock import patch
@@ -18,11 +19,19 @@ import yaml
 from benchmark_m20_routes import editor
 
 
-def scene(kind, width, phase, approach=2., departure=2.):
+TURNS = ("corner", "chicane", "hairpin")
+
+
+def scene(kind, width, phase, approach=2., departure=2., middle=1.5):
     """Return PCD, solid wall rectangles, ground start, goal XY and initial yaw."""
     h = width / 2
     far = 13. if kind == "long" else (approach + 2. if kind == "corner" else 4.)
     top = departure + 1. if kind == "corner" else 3.
+    if kind in ("chicane", "hairpin"):
+        if middle <= width and kind == "hairpin":
+            raise ValueError("The inside divider must have positive thickness")
+        far = approach + departure + 1.
+        top = middle + phase + 2.
     x, y = np.meshgrid(np.arange(-1., far+.01, .075), np.arange(-2., top+.01, .075))
     floor = np.c_[x.ravel(), y.ravel(), np.full(x.size, -.5)]
     start, end, yaw = (0., phase, -.5), (far-1., phase), 0.
@@ -36,6 +45,17 @@ def scene(kind, width, phase, approach=2., departure=2.):
         walls = [(-1., -2., far, phase-h), (approach+h, phase-h, far, top),
                  (-1., phase+h, approach-h, top)]
         end = (approach, departure+phase)
+    elif kind in ("chicane", "hairpin"):
+        # Middle is measured between intersections of the corridor axes.
+        upper = phase + middle
+        left, right = approach-h, approach+h
+        walls = [(-1., -2., far, phase-h), (-1., upper+h, far, top)]
+        if kind == "chicane":
+            walls += [(-1., phase+h, left, upper+h), (right, phase-h, far, upper-h)]
+            end = (approach+departure, upper)
+        else:
+            walls += [(-1., phase+h, left, upper-h), (right, phase-h, far, upper+h)]
+            end = (approach-departure, upper)
     elif kind == "offset":
         start = (0., phase+.10, -.5)
     elif kind == "yaw":
@@ -56,9 +76,9 @@ def scene(kind, width, phase, approach=2., departure=2.):
     return np.vstack([floor, *blocks]).astype("<f4"), walls, start, end, yaw
 
 
-def oriented_scene(kind, width, phase, degrees, right=False, approach=2., departure=2., offset=0.):
+def oriented_scene(kind, width, phase, degrees, right=False, approach=2., departure=2., offset=0., middle=1.5):
     """Rotate the map and route. Wall rectangles stay in the test scene's local frame."""
-    points, walls, start, end, yaw = scene(kind, width, phase, approach, departure)
+    points, walls, start, end, yaw = scene(kind, width, phase, approach, departure, middle)
     if right:
         points[:, 1] = 2*phase-points[:, 1]
         end = (end[0], 2*phase-end[1])
@@ -133,11 +153,23 @@ def corner_reference(phase, radius):
             + [[2., 1.+phase+radius/2, -.5], [2., 2.+phase, -.5]])
 
 
+def splice_stats(directory):
+    log = (directory/"sim_mode3_controller.log").read_text(errors="replace")
+    joins = [(float(dp), float(dv)) for dp, dv in re.findall(r"Splice dp=([0-9.]+) dv=([0-9.]+)", log)]
+    return dict(joins=len(joins), max_dp=max((x for x, _ in joins), default=None),
+                max_dv=max((v for _, v in joins), default=None))
+
+
+def joined(result):
+    """Observed splice bounds for nominal tests, not for emergency reanchoring."""
+    return result["joins"] > 0 and result["max_dp"] <= .06 and result["max_dv"] <= .12
+
+
 def run(kind, width, phase, directory, degrees=0., arc_radius=None, *, right=False,
-        approach=2., departure=2., offset=0., heading=0., block_exit=False):
+        approach=2., departure=2., offset=0., heading=0., block_exit=False, middle=1.5, middle_barrier=None):
     import sim_mode3_route as sim
 
-    points, walls, start, end, yaw = oriented_scene(kind, width, phase, degrees, right, approach, departure, offset)
+    points, walls, start, end, yaw = oriented_scene(kind, width, phase, degrees, right, approach, departure, offset, middle)
     yaw += math.radians(heading)
     if arc_radius is not None:
         route = corner_reference(phase, arc_radius)
@@ -145,8 +177,10 @@ def run(kind, width, phase, directory, degrees=0., arc_radius=None, *, right=Fal
     else:
         route, error = plan(points, start, end)
     result = dict(case=kind, width=width, phase=phase, degrees=degrees, route=route, arc_radius=arc_radius)
-    if kind == "corner":
+    if kind in TURNS:
         result.update(right=right, approach=approach, departure=departure, offset=offset, heading=heading)
+    if kind in ("hairpin", "chicane"):
+        result["middle"] = middle
     if error:
         return dict(result, status="editor_veto", error=error)
     n = len(points)
@@ -159,6 +193,8 @@ def run(kind, width, phase, directory, degrees=0., arc_radius=None, *, right=Fal
                            max_vx=.55, max_vy=.35, max_vyaw=.55, planning_horizon=2.4,
                            z_up=.1, max_time=max(24., 12.+3.5*(approach+departure)) if kind == "corner" else 16.,
                            with_bridge=True, clear_door_radius=0.)
+    if kind in ("chicane", "hairpin"):
+        args.max_time = 22.+4.*(approach+middle+departure)
     poses = []
     crop = sim.PcdEnvironment.crop_base_link_lidar
     obstructed = kind in ("unseen", "cleared", "persistent")
@@ -182,6 +218,31 @@ def run(kind, width, phase, directory, degrees=0., arc_radius=None, *, right=Fal
             hits = np.c_[c*dx+s*dy, -s*dx+c*dy, np.full_like(dx, -z)]
             return np.vstack((pts, hits.astype(np.float32)))
         crop = barrier
+    if middle_barrier:
+        # A temporary or persistent panel across the connector. Block returns
+        # from beyond it during its presence, then restore the original scan.
+        normal_crop = crop
+        wall_y = phase + middle/2
+        panel = (approach-width/2, wall_y, approach+width/2, wall_y)
+        present = []
+        clear = []
+
+        def connector_panel(env, x, y, z, angle, **kwargs):
+            pts = normal_crop(env, x, y, z, angle, **kwargs)
+            if y < wall_y-.90 and not present:
+                return pts
+            if middle_barrier == "clear" and len(present) >= 12:
+                if not clear:
+                    clear.append(len(poses))
+                return pts
+            present.append(len(poses))
+            c, s = math.cos(angle), math.sin(angle)
+            dy = wall_y-y
+            dx, dz = np.meshgrid(np.arange(-width/2, width/2+.001, .025)+approach-x,
+                                 np.array([-.12, 0., .12])-z)
+            hits = np.c_[c*dx.ravel()+s*dy, -s*dx.ravel()+c*dy, dz.ravel()]
+            return np.vstack((pts[s*pts[:, 0]+c*pts[:, 1] < dy], hits.astype(np.float32)))
+        crop = connector_panel
     if kind == "long":
         args.max_time = 42.
     if obstructed:
@@ -192,7 +253,8 @@ def run(kind, width, phase, directory, degrees=0., arc_radius=None, *, right=Fal
     with patch.object(sim.PcdEnvironment, "crop_base_link_lidar", crop):
         summary, _, _, _, _ = sim.run_ros2_mode3_simulation(
             args, initial_yaw=yaw, observe_pose=lambda *p: poses.append(p), log_dir=directory)
-    if kind == "corner":
+    if kind in TURNS:
+        result.update(splice_stats(directory))
         events = (directory/"sim_mode3_planner.log").read_text(errors="replace")
         result["bend_splines"] = events.count("M20 reference bend")
         result["splines"] = events.count("final_plan_success=1")
@@ -209,6 +271,17 @@ def run(kind, width, phase, directory, degrees=0., arc_radius=None, *, right=Fal
     gap = min(separation(x, y, angle, w) for _, x, y, angle in poses for w in walls)
     body = min(separation(x, y, angle, w, .41, .253) for _, x, y, angle in poses for w in walls)
     reached = summary["ok"] and gap > 0.
+    if kind in ("chicane", "hairpin") and not middle_barrier:
+        reached = reached and joined(result)
+    if middle_barrier:
+        result["middle_barrier"] = middle_barrier
+        during = poses[present[0]:clear[0] if clear else None] if present else []
+        panel_gap = min((separation(x, y, a, panel) for _, x, y, a in during), default=-1.)
+        result["panel_mm"] = round(1000*panel_gap, 1)
+        result["recheck"] = " REOBSERVING" in events
+        result["expected"] = bool(panel_gap > 0 and gap > 0 and result["recheck"] and
+                                  (reached and clear if middle_barrier == "clear"
+                                   else summary["planner_status"] == "STALLED"))
     if block_exit:
         result["block_exit"] = True
         result["trigger"] = triggered[0] if triggered else None
@@ -229,7 +302,7 @@ def run(kind, width, phase, directory, degrees=0., arc_radius=None, *, right=Fal
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kind", choices=("straight", "long", "door", "diagonal", "offset", "yaw", "corner",
-                                         "unseen", "cleared", "persistent"))
+                                         "unseen", "cleared", "persistent", "chicane", "hairpin"))
     parser.add_argument("width", type=float, nargs="+")
     parser.add_argument("--arc-radius", type=float,
                         help="Diagnostic only. Replace the editor's corner route by a known arc (meters)")
@@ -239,17 +312,22 @@ def main():
                         help="Fail if no arrival, or unexpected behavior in an obstruction case")
     parser.add_argument("--sweep", action="store_true", help="editor only, 10 grid alignments per width")
     parser.add_argument("--block-exit", action="store_true", help="Inject an unmapped exit barrier mid-turn")
+    parser.add_argument("--middle-barrier", choices=("clear", "stay"), help="Panel between turns")
     parser.add_argument("--right", action="store_true", help="Mirror the corner across the approach")
     parser.add_argument("--approach", type=float, default=2.)
     parser.add_argument("--departure", type=float, default=2.)
+    parser.add_argument("--middle", type=float, default=1.5, help="Separation of the two bend vertices, m")
     parser.add_argument("--offset", type=float, default=0., help="Initial lateral error in meters")
     parser.add_argument("--heading", type=float, default=0., help="Initial yaw error in degrees")
     args = parser.parse_args()
     if args.block_exit and (args.kind != "corner" or args.arc_radius is not None or args.degrees
                             or args.sweep or args.departure < 1.6):
         parser.error("An exit barrier requires a nonrotated editor corner with departure >= 1.6 m")
+    if args.middle_barrier and (args.kind not in ("chicane", "hairpin") or args.right or args.degrees
+                                or args.sweep or args.middle < 2.5):
+        parser.error("Use an unrotated double bend and --middle >= 2.5 for a panel")
     custom = args.right or args.approach != 2. or args.departure != 2. or args.offset or args.heading
-    if custom and (args.kind != "corner" or args.arc_radius is not None):
+    if custom and (args.kind not in TURNS or args.arc_radius is not None):
         parser.error("Use corner variations only on the editor's corner route")
     if not (1. <= args.approach <= 6. and 1. <= args.departure <= 6. and
             abs(args.offset) < .25 and abs(args.heading) <= 30.):
@@ -267,11 +345,16 @@ def main():
     for width in args.width:
         if not (.5 <= width <= 2. and 0 <= args.phase < .10):
             parser.error("Use widths 0.5..2 m and phase in [0, 0.1)")
+        if args.kind in ("chicane", "hairpin") and not (
+                .3 <= args.middle <= 6. and (args.kind != "hairpin" or args.departure <= args.approach) and
+                (args.kind != "hairpin" or args.middle > width)):
+            parser.error("Check middle length, arm lengths and divider thickness")
         if args.sweep:
             passed = 0
             for i in range(10):
                 data, _, start, end, _ = oriented_scene(
-                    args.kind, width, .002+i*.01, args.degrees, args.right, args.approach, args.departure, args.offset)
+                    args.kind, width, .002+i*.01, args.degrees, args.right, args.approach, args.departure, args.offset,
+                    args.middle)
                 path, error = plan(data, start, end)
                 passed += bool(path) and not error
             print(f"{args.kind} {width:.2f} m: {passed}/10")
@@ -281,7 +364,8 @@ def main():
             with tempfile.TemporaryDirectory() as root:
                 result = run(args.kind, width, args.phase, Path(root), args.degrees, args.arc_radius,
                              right=args.right, approach=args.approach, departure=args.departure,
-                             offset=args.offset, heading=args.heading, block_exit=args.block_exit)
+                             offset=args.offset, heading=args.heading, block_exit=args.block_exit, middle=args.middle,
+                             middle_barrier=args.middle_barrier)
                 print("RESULT", json.dumps(result, ensure_ascii=False), flush=True)
                 if args.check and not result.get("expected", result.get("ok", False)):
                     raise SystemExit(1)

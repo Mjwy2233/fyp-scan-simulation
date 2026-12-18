@@ -558,6 +558,81 @@ def _filter_linear_railings(mask_2d, res, min_len_m=0.90, min_aspect=2.0):
     return out
 
 
+def _fit_switchback(path, sub, spacing, res, clearance, trav, hard, origin):
+    """Center a two-flight return on a measured landing, with a voxel veto."""
+    ref = np.asarray(path, dtype=float)
+    a, b = ref[0], ref[-1]
+    span = np.linalg.norm(b[:2] - a[:2])
+    if not 1. <= span <= 3. or abs(b[2]-a[2]) < .8 or len(ref) < 6:
+        return None
+    n = (b[:2] - a[:2])/span
+    u = np.array([n[1], -n[0]])
+    if (ref[len(ref)//2, :2]-a[:2]) @ u < 0:
+        u *= -1
+    lateral = (ref[:, :2]-a[:2]) @ n
+    forward = (ref[:, :2]-a[:2]) @ u
+    mid = np.flatnonzero((lateral[:-1] <= span/2) & (lateral[1:] > span/2))
+    if len(mid) != 1 or np.min(np.diff(lateral)) < -.20:
+        return None
+    i = mid[0]
+    t = (span/2-lateral[i])/(lateral[i+1]-lateral[i])
+    cross = forward[i] + t*(forward[i+1]-forward[i])
+    level = ref[i, 2] + t*(ref[i+1, 2]-ref[i, 2])
+    if cross < 1.5 or not .25 < (level-a[2])/(b[2]-a[2]) < .75:
+        return None
+    # Estimate the deck from the supported crossing and bracket it between
+    # the end of the divider and the opposing wall in the body-height band.
+    near = sub[np.abs((sub[:, :2]-a[:2]) @ n - span/2) <= .10]
+    along = (near[:, :2]-a[:2]) @ u
+    deck = near[(np.abs(along-cross) < .25) & (np.abs(near[:, 2]-level) < .10), 2]
+    if len(deck) < 4 or np.ptp(deck) > .08:
+        return None
+    level = float(np.median(deck))
+    wall = along[(near[:, 2] > level+.30) & (near[:, 2] < level+.85)]
+    before, after = wall[wall < cross], wall[wall > cross]
+    if not len(before) or not len(after):
+        return None
+    run, far = float(before.max()), float(after.min())
+    depth = far-run
+    if not 1. <= depth <= 3. or run < 1.5 or max(abs(level-a[2]), abs(b[2]-level)) > .72*run:
+        return None
+    if np.any((forward < run-.25) & (np.minimum(abs(lateral), abs(lateral-span)) > .4)):
+        return None
+    # Both tangencies must be on the landing. Keep the two inclined lines
+    # on their respective sides of the well, including on descent.
+    r = min(span/2, depth/2)
+    center = run + depth/2
+    angle = np.linspace(0., math.pi/2, 9)
+    x = center - r + r*np.sin(angle)
+    y = r*(1.-np.cos(angle))
+    landing = [(xx, yy) for xx, yy in zip(x, y)]
+    landing += [(xx, span-yy) for xx, yy in zip(x[::-1], y[::-1])]
+    samples = max(2, math.ceil(run/max(.3, spacing)))
+    start = np.array([*(a[:2]+run*u), level])
+    end = np.array([*(b[:2]+run*u), level])
+    out = list(np.linspace(a, start, samples+1))
+    for xx, yy in landing:
+        point = np.array([*(a[:2]+xx*u+yy*n), level])
+        if np.linalg.norm(point-out[-1]) >= .05:
+            out.append(point)
+    if np.linalg.norm(out[-1]-end) < .05:
+        out.pop()
+    out.extend(np.linspace(end, b, samples+1))
+    # Check edges too, including floor support and the original hard margin.
+    probes = np.vstack([np.linspace(p, q, max(2, math.ceil(math.dist(p, q)/(.45*res))+1))
+                        for p, q in zip(out, out[1:])])
+    idx = np.floor((probes-np.asarray(origin))/res).astype(int)[:, ::-1]
+    if np.any(idx < 0) or np.any(idx >= trav.shape):
+        return None
+    z, y, x = idx.T
+    if np.any(clearance[z, y, x] < hard):
+        return None
+    supported = np.logical_or.reduce([trav[np.clip(z+k, 0, trav.shape[0]-1), y, x] for k in (-1, 0, 1)])
+    if not supported.all():
+        return None
+    return list(map(tuple, out))
+
+
 def plan_stairwell_3d_voxel_astar(
     points,
     start_ground,
@@ -1324,6 +1399,11 @@ def plan_stairwell_3d_voxel_astar(
     else:
         sampled.append(tuple(smoothed[-1]))
 
+    switchback = _fit_switchback(sampled, sub, waypoint_spacing, res, active_df, active_trav,
+                                 inflate_hard_m, (x_lo, y_lo, z_lo))
+    if switchback is not None:
+        sampled = switchback
+
     clrs = []
     for px_p, py_p, pz_p in sampled:
         vx, vy, vz = world_to_vox(px_p, py_p, pz_p)
@@ -1356,6 +1436,7 @@ def plan_stairwell_3d_voxel_astar(
         "metrics": {
             "runtime_ms": round(elapsed_ms, 1),
             "expansions": int(expansions),
+            "switchback_fitted": switchback is not None,
             "num_points": len(ground_wps),
             "total_length_m": round(total_len, 2),
             "min_clearance_m": min(clrs) if clrs else None,

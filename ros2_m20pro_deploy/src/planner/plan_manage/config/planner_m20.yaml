@@ -27,6 +27,8 @@ scan_planner_node:
     fsm.thresh_replan: 0.45
     # 前瞻 2.4m（检查整条局部 B 样条）：比 2.0m 更早识别障碍开始平滑绕行，且仍足够紧凑防窄楼梯跨隔墙
     fsm.planning_horizon: 2.4
+    # Nominal 3-D path speed for a monotone grade. Chassis x limit is independent.
+    fsm.grade_speed: 0.22
 
     # base_link 约定：/m20/lidar/points_filtered（来自 /LIDAR/POINTS）已在 base_link，
     # 严禁开启 need_extrinsic（否则会叠加写死的 Go2 外参）！
@@ -70,7 +72,7 @@ scan_planner_node:
     grid_map.p_max: 0.90
     grid_map.p_occ: 0.74
 
-    # 真机运动学约束（平地 <=0.55 m/s，与底盘桥接严格对齐，防止规划器甩开实车，进入楼梯间自动收紧至 <=0.45 m/s）
+    # 真机运动学约束（平地 <=0.55 m/s，与底盘桥接严格对齐，防止规划器甩开实车，进入楼梯间前向指令由桥接进一步限制至 0.15 m/s）
     manager.max_vel: 0.55
     manager.max_acc: 0.40
     manager.feasibility_tolerance: 0.25

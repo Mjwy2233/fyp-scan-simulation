@@ -1,5 +1,7 @@
 # M20 平地直角弯复测
 
+本文记录 `84e042d` 的单弯结果。后续的联合拟合、楼梯及封路测试见[连续弯与平台复测](LINKED_BENDS.md)。
+
 [操作手册](../OPERATION_MANUAL.md#test) · [链路与分核](ARCHITECTURE.md) · [逐次结果](corner_results.csv) · [上版窄路基线](PASSAGE_TESTS.md) · [测试脚本](../src/planner/plan_manage/test/sim_m20_passage.py)
 
 ## 哪一段让狗停了

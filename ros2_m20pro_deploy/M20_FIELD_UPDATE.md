@@ -1,6 +1,8 @@
 # M20 现场复测说明 · 2026-12-18
 
-**本轮平地弯道复测**　升级涉及 `bspline_opt` 和 `scan_planner`，按[操作手册](OPERATION_MANUAL.md)完整执行 `./scripts/m20_gos.sh build`，从网页重新联通。PC 合成 1 m 直角弯 42/42 次到达，另有 4 次动态封路均按预期停车，`colcon` 75 项通过。最小保护框间隙 25.8 mm，实车、楼梯平台和 RK3588 耗时待测。见[轨迹、对照组与复现步骤](docs/CORNER_TESTS.md)。
+**连续弯与楼梯折返**　[测试记录、轨迹图和逐次数据](docs/LINKED_BENDS.md)覆盖 1 m 净宽左右弯和掉头弯。76 个平地场景均跑通，其中 1 个修复仿真启动时序后补跑。弯中障碍移走后 8/8 到达，持续封路 4/4 停车。楼梯平台和整段跨层分别验收，不等深台阶仍可能触发停车。标定楼梯区默认前向限速 0.15 m/s，待真机验证。升级涉及 `plan_env` 和 `scan_planner`，按[操作手册](OPERATION_MANUAL.md)全量编译后重新联通。PC 的 `colcon` 83 项通过，未实测 RK3588 或底盘。
+
+**上版平地单弯（`84e042d`）**　升级涉及 `bspline_opt` 和 `scan_planner`，按[操作手册](OPERATION_MANUAL.md)完整执行 `./scripts/m20_gos.sh build`，从网页重新联通。PC 合成 1 m 直角弯 42/42 次到达，另有 4 次动态封路均按预期停车，`colcon` 75 项通过。最小保护框间隙 25.8 mm，实车、楼梯平台和 RK3588 耗时待测。见[轨迹、对照组与复现步骤](docs/CORNER_TESTS.md)。
 
 **上一版窄路补测（`6f9edcc`）**　相对 `500518d`，更新了局部射线、停车复查、Mode 3 重试和网页细栅格回退。涉及 `plan_env`，升级须完整 `./scripts/m20_gos.sh build`。PC 回归更新为 70 项通过，另有 6 项 CPU 和启动脚本测试。合成 1 m 直廊与门洞闭环到达，1 m 等宽直角弯仍会停在转角前。详见[逐场景结果与复现步骤](docs/PASSAGE_TESTS.md)。
 
