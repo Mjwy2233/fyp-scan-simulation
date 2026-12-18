@@ -8,6 +8,22 @@
 
 namespace
 {
+std::uint32_t steadyMillis()
+{
+  return static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+std::int64_t stampNs(const builtin_interfaces::msg::Time& stamp)
+{
+  return static_cast<std::int64_t>(stamp.sec) * 1000000000LL + stamp.nanosec;
+}
+
+bool freshStamp(std::int64_t now, std::int64_t stamp, std::int64_t timeout)
+{
+  return stamp > 0 && now - stamp >= -100000000LL && now - stamp <= timeout;
+}
+
 template <typename T>
 void load_parameter(rclcpp::Node *node, const std::string &name, T &value, const T &default_value)
 {
@@ -73,7 +89,17 @@ void GridMap::initMap(rclcpp::Node *node)
   load_parameter(node_, "grid_map.hit_memory_sec", hit_memory_sec, 0.0);
   if (!(hit_memory_sec >= 0.0 && hit_memory_sec <= 3600.0))
     throw std::invalid_argument("Invalid grid_map.hit_memory_sec");
-  if (mp_.merged_lidar_) mp_.hit_memory_ms_ = std::lround(hit_memory_sec * 1000.);
+  double fading_time_sec = 0.;
+  load_parameter(node_, "grid_map.fading_time_sec", fading_time_sec, 0.);
+  load_parameter(node_, "grid_map.fading_keep_radius", mp_.fading_keep_radius_, 1.40);
+  if (!(fading_time_sec >= 0. && fading_time_sec <= 3600.) ||
+      !(mp_.fading_keep_radius_ >= 0. && std::isfinite(mp_.fading_keep_radius_)))
+    throw std::invalid_argument("Invalid grid_map fading parameters");
+  if (mp_.merged_lidar_ && mp_.sensor_type_ == "lidar")
+  {
+    mp_.hit_memory_ms_ = std::lround(hit_memory_sec * 1000.);
+    mp_.fading_time_ms_ = std::lround(fading_time_sec * 1000.);
+  }
   load_parameter(node_, "grid_map.need_extrinsic", mp_.need_extrinsic_, true);
 
   mp_.lidar_extrinsic_ <<
@@ -127,7 +153,8 @@ void GridMap::initMap(rclcpp::Node *node)
 
   int buffer_size = mp_.map_voxel_num_(0) * mp_.map_voxel_num_(1) * mp_.map_voxel_num_(2);
 
-  if (mp_.hit_memory_ms_) md_.last_hit_ms_.assign(buffer_size, 0);
+  if (mp_.hit_memory_ms_ || mp_.fading_time_ms_)
+    md_.last_hit_ms_.assign(buffer_size, 0);
   md_.occupancy_buffer_ = vector<double>(buffer_size, mp_.clamp_min_log_ - mp_.unknown_flag_);
   md_.occupancy_buffer_inflate_ = vector<char>(buffer_size, 0);
   md_.occupancy_buffer_inflate_cnt_ = vector<int>(buffer_size, 0);
@@ -311,7 +338,10 @@ void GridMap::applyOccupancyUpdate(const Eigen::Vector3i& id, double new_log_odd
 
   md_.occupancy_buffer_[addr] = new_log_odds;
   if (was_occ != now_occ)
+  {
     updateInflation(id, now_occ ? 1 : -1);
+    if (!now_occ && !md_.last_hit_ms_.empty()) md_.last_hit_ms_[addr] = 0;
+  }
 }
 
 void GridMap::resetCellByAddress(int addr)
@@ -322,7 +352,7 @@ void GridMap::resetCellByAddress(int addr)
     updateInflation(id_g, -1);
 
   md_.occupancy_buffer_[addr] = mp_.clamp_min_log_ - mp_.unknown_flag_;
-  if (mp_.hit_memory_ms_) md_.last_hit_ms_[addr] = 0;
+  if (!md_.last_hit_ms_.empty()) md_.last_hit_ms_[addr] = 0;
   md_.count_hit_[addr] = 0;
   md_.count_hit_and_miss_[addr] = 0;
   md_.flag_rayend_[addr] = -1;
@@ -422,7 +452,7 @@ void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
   for (int addr : clear_addrs)
   {
     md_.occupancy_buffer_[addr] = mp_.clamp_min_log_ - mp_.unknown_flag_;
-    if (mp_.hit_memory_ms_) md_.last_hit_ms_[addr] = 0;
+    if (!md_.last_hit_ms_.empty()) md_.last_hit_ms_[addr] = 0;
     md_.occupancy_buffer_inflate_cnt_[addr] = 0;
     md_.occupancy_buffer_inflate_[addr] = 0;
     md_.count_hit_[addr] = 0;
@@ -690,9 +720,8 @@ void GridMap::raycastProcess()
 
   // std::cout << "cache all: " << md_.cache_voxel_.size() << std::endl;
 
-  // One monotonic timestamp per cloud. Unsigned subtraction handles clock wrap.
-  const auto now_ms = static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now().time_since_epoch()).count());
+  // When fading is enabled the hold and the fade share the same live observation clock.
+  const auto now_ms = mp_.fading_time_ms_ ? md_.observation_ms_ : steadyMillis();
   while (!md_.cache_voxel_.empty())
   {
 
@@ -710,9 +739,9 @@ void GridMap::raycastProcess()
 
     // Refresh even saturated hits. A ray from the virtual merged origin
     // cannot clear a recent return. Resume normal free votes after the hold.
-    if (mp_.hit_memory_ms_) {
+    if (!md_.last_hit_ms_.empty()) {
       auto& last_hit = md_.last_hit_ms_[idx_ctns];
-      if (occupied) last_hit = now_ms;
+      if (occupied) last_hit = now_ms == 0 ? UINT32_MAX : now_ms;
       else if (md_.occupancy_buffer_[idx_ctns] > mp_.min_occupancy_log_ &&
                now_ms - last_hit < mp_.hit_memory_ms_) continue;
     }
@@ -835,7 +864,7 @@ void GridMap::depthPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr &i
   const geometry_msgs::msg::Pose &sensor_pose = pose->pose.pose;
   Eigen::Quaterniond ray_q(sensor_pose.orientation.w, sensor_pose.orientation.x,
                            sensor_pose.orientation.y, sensor_pose.orientation.z);
-  if (ray_q.norm() < 1e-6)
+  if (!ray_q.coeffs().allFinite() || ray_q.norm() < 1e-6)
     return;
   ray_q.normalize();
 
@@ -881,10 +910,13 @@ void GridMap::sensorPoseCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &
   if (mp_.sensor_type_ != "lidar")
     return;
 
+  const auto pose_ns = stampNs(pose_msg->header.stamp);
+  if (mp_.fading_time_ms_ && !freshStamp(node_->now().nanoseconds(), pose_ns, 400000000LL))
+    return;  // A stale pose must not slide out occupied cells either.
   const geometry_msgs::msg::Pose &sensor_pose = pose_msg->pose.pose;
   Eigen::Quaterniond ray_q(sensor_pose.orientation.w, sensor_pose.orientation.x,
                            sensor_pose.orientation.y, sensor_pose.orientation.z);
-  if (ray_q.norm() < 1e-6)
+  if (!ray_q.coeffs().allFinite() || ray_q.norm() < 1e-6)
     return;
   ray_q.normalize();
 
@@ -901,6 +933,7 @@ void GridMap::sensorPoseCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &
 
   md_.ray_pos_ = ray_pos;
   md_.ray_q_ = ray_q;
+  md_.pose_stamp_ns_ = pose_ns;
   md_.has_ray_pose_ = true;
   updateSlidingMap(md_.ray_pos_);
 }
@@ -909,6 +942,73 @@ void GridMap::slidingMapFrameCallback(const nav_msgs::msg::Odometry::ConstShared
 {
   const geometry_msgs::msg::Point &pos = pose->pose.pose.position;
   md_.sliding_map_frame_pos_ = Eigen::Vector3d(pos.x, pos.y, pos.z);
+}
+
+bool GridMap::advanceObservationClock(std::int64_t cloud_ns)
+{
+  // Never charge a sensor outage, replayed cloud or stale pose to obstacle age.
+  const auto ros_ns = node_->now().nanoseconds();
+  // Rebase after a backwards ROS clock jump without counting the gap.
+  if (md_.cloud_stamp_ns_ > ros_ns + 100000000LL)
+  {
+    md_.cloud_stamp_ns_ = 0;
+    md_.last_cloud_ms_ = 0;
+  }
+  if (!freshStamp(ros_ns, cloud_ns, 350000000LL) ||
+      !freshStamp(ros_ns, md_.pose_stamp_ns_, 400000000LL) || cloud_ns <= md_.cloud_stamp_ns_)
+  {
+    RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                         "[GridMap] ignoring stale or repeated cloud/pose, fading paused");
+    md_.last_cloud_ms_ = 0;
+    return false;
+  }
+  const auto now = steadyMillis();
+  const auto elapsed = now - md_.last_cloud_ms_;
+  if (md_.last_cloud_ms_ && elapsed <= 350 && cloud_ns - md_.cloud_stamp_ns_ <= 350000000LL)
+    md_.observation_ms_ += elapsed;
+  md_.last_cloud_ms_ = now;
+  md_.cloud_stamp_ns_ = cloud_ns;
+  return true;
+}
+
+void GridMap::fadeOccupancySlice()
+{
+  // Spread work over five clouds. Reuse hit stamps, with no per-voxel timer,
+  // extra dense buffer or unbounded list of stale entries after a map slide.
+  auto& last = md_.last_fade_ms_;
+  const auto now = md_.observation_ms_;
+  const auto part = md_.fade_slice_;
+  if (now - last[(part + last.size() - 1) % last.size()] < 80) return;
+  const auto interval = now - last[part];
+  last[part] = now;
+  md_.fade_slice_ = (part + 1) % last.size();
+
+  const auto size = md_.last_hit_ms_.size();
+  const auto end = size * (part + 1) / last.size();
+  const double decay = (mp_.clamp_max_log_ - mp_.min_occupancy_log_) / mp_.fading_time_ms_;
+  const double radius_sq = mp_.fading_keep_radius_ * mp_.fading_keep_radius_;
+  for (auto addr = size * part / last.size(); addr < end; ++addr)
+  {
+    const auto hit = md_.last_hit_ms_[addr];
+    const auto age = now - hit;
+    if (!hit || age <= mp_.hit_memory_ms_) continue;
+    const double value = md_.occupancy_buffer_[addr];
+    if (value <= mp_.min_occupancy_log_) continue;
+
+    Eigen::Vector3i id;
+    hashIdToGlobalIndex(static_cast<int>(addr), id);
+    Eigen::Vector3d pos;
+    indexToPos(id, pos);
+    // A post beside the chassis can be outside both scanners' fields of view.
+    // In the stopping/turning envelope only actual misses can release it.
+    if ((pos - md_.ray_pos_).head<2>().squaredNorm() <= radius_sq) continue;
+    const auto dt = std::min(interval, age - mp_.hit_memory_ms_);
+    const double next = value - decay * dt;
+    // Aged-out evidence becomes unknown, never measured free. Use the normal
+    // occupancy transition so overlapping inflation counts remain balanced.
+    applyOccupancyUpdate(id, next > mp_.min_occupancy_log_ ? next :
+                              mp_.clamp_min_log_ - mp_.unknown_flag_);
+  }
 }
 
 void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &img)
@@ -975,11 +1075,14 @@ void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr 
   if (md_.proj_points_cnt == 0)
     return;
 
+  if (mp_.fading_time_ms_ && !advanceObservationClock(stampNs(img->header.stamp)))
+    return;
   md_.use_cloud_update_ = true;
   md_.occ_need_update_ = true;
   // Integrate against the same pose as the projection. Waiting for the next
   // timer tick adds up to 50 ms and can mix in a different ray origin.
   if (mp_.merged_lidar_) updateOccupancyCallback();
+  if (mp_.fading_time_ms_) fadeOccupancySlice();
 }
 
 void GridMap::publishMap()

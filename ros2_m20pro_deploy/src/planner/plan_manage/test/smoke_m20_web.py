@@ -103,9 +103,21 @@ def main():
                 {"floor_id": "floor_1", "points": [[0, 0, -.5], [3, 0, -.5]]}]})
             assert plan["ok"], plan
             check = subprocess.Popen([sys.executable, "src/planner/plan_manage/scripts/m20_field_diag.py",
-                                      "--mode", "plan", "--duration", "2.2", "--require-bspline"],
+                                      "--mode", "plan", "--duration", "4.0", "--require-bspline"],
                                      cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            time.sleep(1.)
+            # The first spline is a one-shot publication. Wait for the diagnostic
+            # subscriptions to be discovered instead of guessing DDS startup time.
+            deadline = time.monotonic() + 2.8
+            while time.monotonic() < deadline and check.poll() is None:
+                if all(any(info.node_name == "m20_plan_diag"
+                           for info in node.get_subscriptions_info_by_topic(topic))
+                       for topic in ("/planning/bspline", "/lio/odom", "/m20/lidar/points_filtered", "/cmd_vel")):
+                    time.sleep(.15)
+                    break
+                time.sleep(.05)
+            else:
+                report, _ = check.communicate(timeout=6.)
+                raise RuntimeError(f"Diagnostic subscriptions missing before dispatch: {report}")
             sent = api("publish_path", {"waypoints": plan["waypoints"]})
             assert sent["ok"] and sent["subscribers"], sent
             report, _ = check.communicate(timeout=6.)

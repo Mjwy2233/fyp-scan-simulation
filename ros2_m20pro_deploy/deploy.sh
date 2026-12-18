@@ -58,6 +58,7 @@ INIT_POSE=""
 ZONES_FILE=""
 ENABLE_IMU_RELAY=""       # "" -> follow YAML (real default: true); false when managed by m20_gos.sh
 IMU_TOPIC=""
+BAG_MODE=""
 REAL_CONFIRM=false
 ROS_DISTRO_PREF="${ROS_DISTRO:-humble}"
 DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
@@ -97,6 +98,7 @@ Options:
   --stair-skeleton <path>     跨楼层单点目标使用的楼梯中轴骨架 YAML 路径
   --slam-backend <name>       覆盖定位后端 (默认 super_lio；可选 external)
   --enable-fusion <true|false> 覆盖双雷达融合开关 (GOS 直连 /LIDAR/POINTS 默认 false)
+  --bag <lite|off|raw>        step0 录包，默认只录 IMU 与里程计，off 关闭，raw 加录点云
   --no-imu-relay              不自动拉起 FastDDS /IMU->/m20/imu 转发 (外部已由 m20_gos.sh 启动时用)
   --imu-topic <topic>         覆盖 Super-LIO 订阅的 IMU 话题 (真机默认 /m20/imu)
   --domain-id <int>           局部设置 ROS_DOMAIN_ID (山猫 M20 Pro 默认 0)
@@ -133,6 +135,11 @@ while [[ $# -gt 0 ]]; do
     --slam-backend)           SLAM_BACKEND="$2"; shift 2 ;;
     --enable-fusion)          ENABLE_FUSION="$2"; shift 2 ;;
     --no-imu-relay)           ENABLE_IMU_RELAY="false"; shift ;;
+    --bag)
+      case "${2:-}" in
+        lite|off|raw) BAG_MODE="$2"; shift 2 ;;
+        *) echo "[ERROR] --bag requires lite, off or raw." >&2; exit 2 ;;
+      esac ;;
     --imu-topic)              IMU_TOPIC="$2"; shift 2 ;;
     --domain-id)              DOMAIN_ID="$2"; shift 2 ;;
     --real-confirm)           REAL_CONFIRM=true; shift ;;
@@ -147,6 +154,10 @@ done
 
 if [[ "${MODE}" != "sim" && "${MODE}" != "real" ]]; then
   echo "[ERROR] --mode must be 'sim' or 'real' (got '${MODE}')" >&2
+  exit 2
+fi
+if [[ -n "${BAG_MODE}" && "${STEP}" != "step0" ]]; then
+  echo "[ERROR] --bag applies only to step0 mapping." >&2
   exit 2
 fi
 if [[ "${STEP}" != "step0" && "${STEP}" != "step1" && "${STEP}" != "demo3d" ]]; then
@@ -349,6 +360,11 @@ if [[ "${STEP}" == "step0" ]]; then
   [[ -n "${ENABLE_IMU_RELAY}" ]] && LAUNCH_ARGS+=("enable_imu_relay:=${ENABLE_IMU_RELAY}")
   [[ -n "${IMU_TOPIC}" ]] && LAUNCH_ARGS+=("imu_topic:=${IMU_TOPIC}")
   [[ -n "${PCD_FILE}" ]] && LAUNCH_ARGS+=("sim_pcd_file:=${PCD_FILE}")
+  if ! grep -q 'DeclareLaunchArgument("bag_mode"' "${WS_ROOT}/install/scan_planner/share/scan_planner/launch/step0_mapping.launch.py"; then
+    echo "[ERROR] Rebuild scan_planner before mapping. The installed launch file lacks bag mode support." >&2
+    exit 1
+  fi
+  [[ -n "${BAG_MODE}" ]] && LAUNCH_ARGS+=("bag_mode:=${BAG_MODE}")
   launch_step step0_mapping.launch.py
 
 elif [[ "${STEP}" == "demo3d" ]]; then

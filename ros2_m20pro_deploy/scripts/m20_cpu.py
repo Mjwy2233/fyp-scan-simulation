@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 
@@ -50,6 +51,10 @@ def fmt(cpus):
 
 def launch(argv, profile):
     name = program(argv)
+    # A non-interactive Bash background job inherits SIG_IGN for SIGINT.
+    # Restore the default before exec so ros2 bag can flush on map-stop.
+    if name == "ros2 bag record":
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
     role = ROLES.get(name)
     if role and profile != "off":
         allowed = os.sched_getaffinity(0)

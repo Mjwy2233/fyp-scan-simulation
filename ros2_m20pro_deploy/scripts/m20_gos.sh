@@ -17,7 +17,7 @@
 #   ./scripts/m20_gos.sh up                                     # 启动持久容器 + /m20/imu 转发
 #   ./scripts/m20_gos.sh build [--fast]                         # 容器内编译 (全量 10 包 / --fast 仅 scan_planner)
 #   ./scripts/m20_gos.sh check                                  # S1 传感器门禁体检 (~10Hz / ~200Hz)
-#   ./scripts/m20_gos.sh map-start <你的地图名>                 # Step 0 后台防断网建图 + rosbag2
+#   ./scripts/m20_gos.sh map-start <你的地图名>                 # Step 0 后台建图，默认仅录 IMU 与里程计
 #   ./scripts/m20_gos.sh map-stop  [<你的地图名>]               # 优雅 SIGINT 存图并自动校验
 #   ./scripts/m20_gos.sh reloc-start <你的地图.pcd>             # 后台启动 Super-LIO 重定位
 #   ./scripts/m20_gos.sh route-record <你的路线名> <你的地图.pcd> # 前台示教录 Mode 3 路线 + 自动反向校验
@@ -85,7 +85,8 @@ print_help() {
   check-plan [seconds] [--require-bspline]
                                       实地规划/楼梯间自规划活检 (核查 /lio/odom、过滤点云、/planning/bspline、/cmd_vel)
 
-  map-start [<你的地图名>]            Step 0 后台建图 + rosbag2 (缺省名 site_日期_时间)
+  map-start [地图名] [--bag lite|off|raw]  后台建图，缺省名 site_日期_时间
+                                      lite 默认仅录 IMU 和里程计，off 不录包，raw 加录原始合并点云
   map-stop  [<你的地图名>]            发送 SIGINT 等待 Super-LIO 落盘与 rosbag2 完整收尾，自动校验地图
                                       (不传地图名时自动读取上次 map-start 记录的地图名)
 
@@ -384,7 +385,22 @@ python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/m20_field_diag.py 
 }
 
 cmd_map_start() {
-  local raw_name="${1:-site_$(date +%Y%m%d_%H%M%S)}"
+  local raw_name="" bag_mode=lite
+  while (( $# )); do
+    case "$1" in
+      --bag)
+        [[ $# -ge 2 ]] || { echo "[ERROR] --bag requires lite, off or raw." >&2; exit 2; }
+        bag_mode="$2"; shift 2 ;;
+      -*) echo "[ERROR] Unknown map-start option: $1" >&2; exit 2 ;;
+      *) [[ -z "$raw_name" ]] || { echo "[ERROR] Only one map name is allowed." >&2; exit 2; }
+         raw_name="$1"; shift ;;
+    esac
+  done
+  case "$bag_mode" in
+    lite|off|raw) ;;
+    *) echo "[ERROR] --bag requires lite, off or raw." >&2; exit 2 ;;
+  esac
+  raw_name="${raw_name:-site_$(date +%Y%m%d_%H%M%S)}"
   local map_stem="${raw_name%.pcd}"
   local map_file="${map_stem}.pcd"
   if [[ ! "${map_stem}" =~ ^[[:alnum:]_-][[:alnum:]_.-]*$ ]]; then
@@ -414,8 +430,17 @@ if [[ -d /ws/data/maps/PCD ]]; then
   echo \"[GOS] Previous fragments: \$BACKUP/PCD\"
 fi
 printf '%s\n' '${map_stem}' > /ws/data/logs/.active_map_name
-STAMP=\$(date +%Y%m%d_%H%M%S)
-BAG_PATH=\"/ws/data/bags/${map_stem}_\${STAMP}\"
+# One explicit recorder for both launch paths, even with an older installed Step 0.
+BAG_PATH=''
+if [[ '${bag_mode}' != off ]]; then
+  BAG_PATH=\"/ws/data/bags/${map_stem}_\$(date +%Y%m%d_%H%M%S)_${bag_mode}\"
+  if [[ -e \"\$BAG_PATH\" ]]; then
+    echo '[ERROR] Bag path already exists. Use a different map name.' >&2
+    exit 1
+  fi
+fi
+printf '%s\n' \"\$BAG_PATH\" > /ws/data/logs/.active_bag_path
+echo '[GOS] Step 0 bag mode: ${bag_mode}'
 
 if [[ -x /ws/SCAN-Planner-Ros2/install/scan_planner/lib/scan_planner/odom_to_tf.py ]] || \
    [[ -f /ws/SCAN-Planner-Ros2/install/scan_planner/share/scan_planner/launch/step0_mapping.launch.py ]]; then
@@ -423,32 +448,44 @@ if [[ -x /ws/SCAN-Planner-Ros2/install/scan_planner/lib/scan_planner/odom_to_tf.
   nohup ros2 launch scan_planner step0_mapping.launch.py \"launch-prefix:=python3 scripts/m20_cpu.py\" \
     mode:=real enable_rviz:=false enable_imu_relay:=false \
     map_dir:=/ws/data/maps map_name:=${map_stem} \
-    bag_dir:=/ws/data/bags record_bag:=true \
+    record_bag:=false \
     </dev/null >/ws/data/logs/step0_mapping.log 2>&1 &
 else
-  echo \"[GOS] scan_planner not built yet; launching Super-LIO mapping + rosbag2 directly...\"
+  echo \"[GOS] scan_planner not built yet; launching Super-LIO mapping directly...\"
   nohup ros2 launch super_lio m20_mapping.launch.py \"launch-prefix:=python3 scripts/m20_cpu.py\" \
     imu_topic:=/m20/imu save_map:=true save_map_dir:=/ws/data/maps map_name:=${map_file} rviz:=false \
     </dev/null >/ws/data/logs/step0_mapping.log 2>&1 &
-  MAPPING_PID=\$!
-  nohup python3 scripts/m20_cpu.py ros2 bag record -o \"\${BAG_PATH}\" /LIDAR/POINTS /m20/imu /lio/odom /tf /tf_static \
-    </dev/null >/ws/data/logs/step0_bag.log 2>&1 &
 fi
-
 LAUNCH_PID=\$!
+if [[ -n \"\$BAG_PATH\" ]]; then
+  TOPICS=(/m20/imu /lio/odom)
+  if [[ '${bag_mode}' == raw ]]; then
+    TOPICS+=(/LIDAR/POINTS)
+    echo '[WARN] Recording full-rate merged LiDAR. Monitor available storage.'
+  fi
+  nohup python3 scripts/m20_cpu.py ros2 bag record -o \"\$BAG_PATH\" \"\${TOPICS[@]}\" \
+    </dev/null >/ws/data/logs/step0_bag.log 2>&1 &
+  BAG_PID=\$!
+  echo \"[GOS] \$BAG_PATH: \${TOPICS[*]}\"
+else
+  echo '[GOS] Recording disabled. PCD output remains enabled.' > /ws/data/logs/step0_bag.log
+fi
 sleep 4
-if [[ -n \"\${MAPPING_PID:-}\" ]] && ! kill -0 \"\$MAPPING_PID\" 2>/dev/null; then
-  echo '[ERROR] Super-LIO exited. Check logs step0 and stop remaining workloads.' >&2
+if [[ -n \"\$BAG_PATH\" ]] && ! kill -0 \"\$BAG_PID\" 2>/dev/null; then
+  echo '[ERROR] Recording failed. Check logs bag. Use map-stop to finish mapping.' >&2
   exit 1
 fi
 echo '--- Recent Step 0 log (filtered) ---'
 grep -v 'ddsi_udp_conn_write' /ws/data/logs/step0_mapping.log | tail -n 20 || true
 echo '------------------------------------'
 if ! kill -0 \"\$LAUNCH_PID\" 2>/dev/null || grep -Eq 'process has died|Caught exception in launch|executable .* not found' /ws/data/logs/step0_mapping.log; then
+  if [[ -n \"\$BAG_PATH\" ]]; then
+    kill -INT \"\$BAG_PID\" 2>/dev/null || true
+  fi
   echo '[ERROR] Startup failed. Check step0_mapping.log and stop remaining workloads.' >&2
   exit 1
 fi
-echo 'Step 0 launch started. Verify mapping and bag with status.'
+echo 'Step 0 launch started. Verify active processes with status.'
 echo \"     1) Stay still until the log shows Map init done, then teleoperate slowly.\"
 echo \"     2) When done, run: ./scripts/m20_gos.sh map-stop ${map_stem}\"
 "
@@ -462,6 +499,10 @@ cmd_map_stop() {
   fi
   raw_name="${raw_name:-building_1f_2f}"
   local map_stem="${raw_name%.pcd}"
+  if [[ ! "${map_stem}" =~ ^[[:alnum:]_-][[:alnum:]_.-]*$ ]]; then
+    echo "[ERROR] Use a simple map name without spaces or directories." >&2
+    exit 2
+  fi
   local map_path="/ws/data/maps/${map_stem}.pcd"
 
   run_in_container "
@@ -490,17 +531,22 @@ grep -v 'ddsi_udp_conn_write' /ws/data/logs/step0_mapping.log | tail -n 25 || tr
 echo '---------------------------------------'
 
 python3 /ws/SCAN-Planner-Ros2/src/planner/plan_manage/scripts/save_map.py --pcd \"${map_path}\"
-LATEST_BAG=\$(ls -1dt /ws/data/bags/${map_stem}_* 2>/dev/null | head -n 1 || true)
 echo ''
 echo '[DONE] Saved artifacts on GOS:'
 echo \"  PCD    : ${map_path}\"
-[[ -n \"\${LATEST_BAG}\" ]] && echo \"  Rosbag : \${LATEST_BAG}\"
-echo '  Pull to PC:'
 echo \"    ./scripts/m20_pc.sh pull-map ${map_stem}.pcd\"
-if [[ -n \"\${LATEST_BAG}\" ]]; then
-  echo \"    ./scripts/m20_pc.sh pull-bag \$(basename \"\${LATEST_BAG}\")\"
+if [[ -f /ws/data/logs/.active_bag_path && \$(cat /ws/data/logs/.active_map_name) == '${map_stem}' ]]; then
+  BAG_PATH=\$(cat /ws/data/logs/.active_bag_path)
+  if [[ -z \"\$BAG_PATH\" ]]; then
+    echo '  Rosbag : disabled'
+  elif [[ -s \"\$BAG_PATH/metadata.yaml\" ]]; then
+    du -sh \"\$BAG_PATH\"
+    echo \"    ./scripts/m20_pc.sh pull-bag \$(basename \"\$BAG_PATH\")\"
+  else
+    echo '[WARN] Bag metadata missing. Check logs bag before using this recording.' >&2
+  fi
 else
-  echo '[WARN] No matching bag found. Check status and logs step0.' >&2
+  echo '[WARN] No matching recording session. Check status for saved bags.' >&2
 fi
 "
 }

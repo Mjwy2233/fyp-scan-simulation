@@ -176,7 +176,7 @@ cmd_test() {
   cd "${REPO_DIR}"
   echo "[TEST] Running Python unit tests..."
   PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -v \
-    scripts/test_m20_cpu.py \
+    scripts/test_m20_cpu.py scripts/test_m20_mapping.py \
     src/planner/plan_manage/test/test_m20_pipeline_unit.py \
     src/planner/plan_manage/test/test_reference_path_publisher_unit.py
   if [[ "${run_colcon}" == "true" ]]; then

@@ -4,8 +4,8 @@ Step 0 manual mapping pipeline launch file (Lynx M20 Pro + Super-LIO + rosbag2).
 
 业务流程 / Workflow (Lynx M20 Pro 1F -> 2F Manual Mapping):
   1. 在 GOS (10.21.31.104) 启动本文件：拉起 Super-LIO M20 建图 (`m20_mapping.launch.py`，
-     默认直连 `/LIDAR/POINTS` + `/IMU`、单位 `lidar_imu` 外参、`save_map=true`)、`odom_to_tf.py`
-     (`world -> base_link`) 与 `ros2 bag record`。
+     默认使用 `/LIDAR/POINTS` + `/m20/imu`、单位 `lidar_imu` 外参、`save_map=true`)、`odom_to_tf.py`
+     (`world -> base_link`) 与可选的 `ros2 bag record`（默认仅 IMU 和里程计）。
   2. 原地静止至 Super-LIO 输出 Map init done，再匀速遥控走完 1F -> 楼梯 -> 平台 -> 2F。
   3. 结束后按 Ctrl+C (SIGINT) 正常退出，Super-LIO 自动合并并落盘 `<map_dir>/<map_name>.pcd`。
   4. 执行离线校验（自动读取 `step0_mapping.yaml` 阈值）：
@@ -68,6 +68,11 @@ def _setup(context):
         if record_bag_arg != ""
         else bool(cfg.get("output", {}).get("record_bag", True))
     )
+    bag_mode = LaunchConfiguration("bag_mode").perform(context) or cfg.get("output", {}).get("bag_mode", "lite")
+    if bag_mode not in ("off", "lite", "raw"):
+        raise RuntimeError("bag_mode must be off, lite or raw")
+    if not record_bag:
+        bag_mode = "off"
     fusion_arg = LaunchConfiguration("enable_dual_lidar_fusion").perform(context)
     enable_fusion = (
         _as_bool(fusion_arg)
@@ -125,7 +130,7 @@ def _setup(context):
                 f"[Step 0 Mapping] mode={mode}, slam_backend={slam_backend}, "
                 f"dual_lidar_fusion={enable_fusion}, lidar='{slam_cloud_input}', "
                 f"imu='{imu_topic}', imu_relay={enable_imu_relay}, "
-                f"output_pcd='{pcd_save_path}', record_bag={record_bag}"
+                f"output_pcd='{pcd_save_path}', bag_mode={bag_mode}"
             )
         )
     ]
@@ -298,22 +303,22 @@ def _setup(context):
             )
 
     # --------------------------------------------------------------------------
-    # 4. Rosbag2 录制进程（离线回放调优 Super-LIO 必备）
+    # 4. 只有 raw 模式含离线重跑 Super-LIO 所需的输入点云。
     # --------------------------------------------------------------------------
-    if record_bag:
+    if bag_mode != "off":
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         bag_stem = map_filename[:-4] if map_filename.endswith(".pcd") else map_filename
-        bag_path = os.path.join(bag_dir, f"{bag_stem}_{stamp}")
-        topics = cfg.get("output", {}).get(
-            "bag_topics", [slam_cloud_input, imu_topic, slam_odom, "/tf", "/tf_static"]
-        )
+        bag_path = os.path.join(bag_dir, f"{bag_stem}_{stamp}_{bag_mode}")
+        topics = [imu_topic, slam_odom]
+        if bag_mode == "raw":
+            topics.append(slam_cloud_input)
         actions.append(
             ExecuteProcess(
-                cmd=["ros2", "bag", "record", "-o", bag_path] + list(topics),
+                cmd=["ros2", "bag", "record", "-o", bag_path] + topics,
                 output="screen",
             )
         )
-        actions.append(LogInfo(msg=f"[Step 0] Recording rosbag2 to: {bag_path}"))
+        actions.append(LogInfo(msg=f"[Step 0] Recording {topics} to {bag_path}"))
 
     if enable_rviz:
         actions.append(
@@ -370,6 +375,8 @@ def generate_launch_description():
                                   description="先验地图文件名 (如 building_1f_2f)"),
             DeclareLaunchArgument("bag_dir", default_value="",
                                   description="持久化 rosbag2 录制目录 (真机默认 /ws/data/bags)"),
+            DeclareLaunchArgument("bag_mode", default_value="",
+                                  description="lite 仅录 IMU 和里程计，off 不录包，raw 加录 SLAM 输入点云"),
             DeclareLaunchArgument("record_bag", default_value="",
                                   description="是否录制 rosbag2 (true/false)"),
             DeclareLaunchArgument("enable_rviz", default_value="false",

@@ -35,6 +35,10 @@ scan_planner_node:
     grid_map.cloud_is_world: false
     grid_map.merged_lidar: true
     grid_map.hit_memory_sec: 4.0  # 最后一次命中后四秒内，空闲射线不能清掉占据
+    # 饱和占据在保护期后再用 4 s 衰减到阈值，单帧命中较快。0.0 关闭时间衰减。
+    grid_map.fading_time_sec: 4.0
+    # 机身附近只接受实际空闲观测，避免按时间抹掉侧盲区的柱子。
+    grid_map.fading_keep_radius: 1.40
     grid_map.need_extrinsic: false
 
     # 山猫 M20 Pro 碰撞包络（车身 0.82 m x 0.506 m；上机前结合实测窄楼梯净宽复核）
@@ -59,7 +63,7 @@ scan_planner_node:
     grid_map.ground_height: -0.5
 
     # One hit from free: logit(.25)+logit(.94)=1.65 > logit(.74).
-    # After the hold, two misses clear a new hit, three clear a saturated voxel. No ray = no free vote.
+    # Without time decay, two misses clear a new hit and three clear a saturated voxel.
     grid_map.p_hit: 0.94
     grid_map.p_miss: 0.40
     grid_map.p_min: 0.25

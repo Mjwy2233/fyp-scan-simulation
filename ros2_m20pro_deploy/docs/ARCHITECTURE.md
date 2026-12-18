@@ -27,7 +27,7 @@ flowchart TB
   O -->|当前位置| W
   O --> P
   subgraph local["03　scan_planner_node · 单线程"]
-    G["滚动 GridMap<br/>命中保护、射线清空、膨胀"] ==> D["局部优化与碰撞检查<br/>接缝校验、换轨或停车"]
+    G["滚动 GridMap<br/>命中保护、射线、远处衰减与膨胀"] ==> D["局部优化与碰撞检查<br/>接缝校验、换轨或停车"]
     S["Mode 3 FSM<br/>有序进度、前瞻、到达判定"] ==> D
   end
   A ==> S
@@ -65,13 +65,16 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-  RAW["合并雷达和转发 IMU"] --> MAP["map-start<br/>super_lio_node"]
-  RAW --> BAG["ros2 bag record"]
+  RAW["/LIDAR/POINTS"] --> MAP["map-start<br/>super_lio_node"]
+  IMU["/m20/imu"] --> MAP
+  RAW -.->|仅 raw| BAG["ros2 bag record<br/>off 时不启动"]
+  IMU -->|lite 或 raw| BAG
   MAP -->|map-stop 正常退出合并| PCD[("maps/地图名.pcd")]
-  MAP -->|里程计与 TF| BAG
-  BAG --> LOG[("bags/地图名_时间戳")]
+  MAP -->|/lio/odom，lite 或 raw| BAG
+  BAG --> LOG[("bags/地图名_时间戳_档位")]
   PCD --> LOC["reloc-start 或 Step 1<br/>relocation_node"]
   RAW --> LOC
+  IMU --> LOC
   INIT["--init-pose 或 /initialpose"] --> LOC
   LOC -->|/lio/odom| REC["route-record<br/>示教与反向 YAML"]
   LOC --> NAV["nav-dryrun / nav-live<br/>自带定位和网页"]
@@ -83,7 +86,7 @@ flowchart LR
   FILES --> SIM
 ```
 
-- **建图**　[Step 0](../src/planner/plan_manage/launch/step0_mapping.launch.py) 用原始合并点云和转发 IMU。近点过滤与机身裁剪在 Super-LIO 内也执行。静止初始化至少 400 个 IMU 样本、跨度至少 1.8 s，同时检查间隔、重力模长、旋转和振动。看到 `Map init done` 再起步。无走廊倾角判废逻辑。录包保留原始合并点云、转发 IMU、两路里程计话题与 TF，实际有无数据需用 `ros2 bag info` 确认。
+- **建图**　[Step 0](../src/planner/plan_manage/launch/step0_mapping.launch.py) 用原始合并点云和转发 IMU。近点过滤与机身裁剪在 Super-LIO 内也执行。静止初始化至少 400 个 IMU 样本、跨度至少 1.8 s，同时检查间隔、重力模长、旋转和振动。看到 `Map init done` 再起步。无走廊倾角判废逻辑。[录包档位](../OPERATION_MANUAL.md#map)只影响写盘。`map-start` 默认 `lite`，只录转发 IMU 和里程计。`--bag off` 关闭录包，`--bag raw` 加录原始合并点云。通过 `ros2 bag info` 核对数据。导航不启动录包。
 - **定位**　[Step 1](../src/planner/plan_manage/launch/step1_navigation.launch.py) 默认自己启动 [重定位](../src/localization/super_lio/launch/m20_relocation.launch.py)。`reloc-start` 用于单独核位姿或录路线。两个启动流程互相替换。已完成定位后再拖初值不能保证重置滤波器。换地图应停止当前任务，按新图重启。
 - **真机输入**　默认 `send_separately=false`，双雷达融合节点关闭。合并点必须已在 `base_link`，过滤器修改帧名无法校正装反的外参。主栈 Cyclone DDS，IMU 转发和底盘桥 Fast DDS。跨 DDS 的话题发现、可靠性和时钟要在车上验。
 - **三种预演**　网页仿真是 Python 预览。`sim-route --with-bridge` 跑实际 C++ 规划、控制和空跑桥，位置由简化模型产生。`nav-dryrun` 使用实物传感器和实际里程计，机器不走时任务不会靠时间自动到达。只有 `nav-live` 能经本项目桥接输出底盘命令。
@@ -103,6 +106,7 @@ flowchart LR
 
 以上均为配置或预期值。实际频率受传感器、DDS、调度和求解耗时影响。
 
+<a id="fading"></a>
 ## 障碍记忆与轨迹接手
 
 拿“前雷达看到柱子，右转后柱子进入侧盲区”举例。最后一次看到它时，局部栅格和近距保护分别记了一笔，两边各自决定能否继续走。
@@ -110,11 +114,29 @@ flowchart LR
 | 记录位置 | 写入与刷新 | 清除条件及用途 |
 |---|---|---|
 | 已知地图 PCD | 建图正常退出时合并保存 | 导航时重定位和网页各自读取。临时障碍不写回。原图有人或自反射，等待 4 s 也不会消失。 |
-| [GridMap](../src/planner/plan_env/src/grid_map.cpp) | 6 × 6 × 3.6 m 滑窗、5 cm 体素。合并雷达同一轮更新内只要有命中就优先计命中，达到饱和仍刷新时间。 | `grid_map.hit_memory_sec=4.0` 从最近处理命中计，保护期内空闲射线不能清掉已占据体素。之后从最低概率起只命中一次通常还需 2 轮有效空闲更新，饱和需 3 轮。无新射线可继续保留，直到有效清空、滑出窗口或重置。供局部优化和碰撞检查。 |
+| [GridMap](../src/planner/plan_env/src/grid_map.cpp) | 6 × 6 × 3.6 m 滑窗、5 cm 体素。合并雷达同一轮更新内只要有命中就优先计命中，达到饱和仍刷新时间。 | `grid_map.hit_memory_sec=4.0` 从最近处理命中计。之后接受空闲射线，1.4 m 外还允许时间衰减。滑出窗口或重置也会回收。供局部优化和碰撞检查。 |
 | [速度保护](../src/planner/plan_manage/scripts/m20_collision_guard.py) | 过滤点中距机身原点 2 m 内、相对 Z 在 −0.35 至 0.32 m 的回波按当时可用位置和偏航存到世界系。 | `side_memory_sec=4.0` 按接收时刻扣去点云年龄计算，每批独立过期。随当前姿态投回机身系，检查直行、侧移和原地转角扫掠。位姿跳变清历史并触发故障。 |
 | [网页显示](../src/planner/plan_manage/scripts/map_route_editor.py) | 订阅未膨胀的 `/grid_map/occupancy`，按机身高度切片并降采样。 | 显示最近一帧，新空帧清空，超过 4 s 无更新隐藏。界面颜色不参与控制。 |
 
-**时间线**　柱子进盲区后，即使合并点云从虚拟机身中心打出穿过柱子的射线，保护期内也不能抹掉柱子。超过 4 s 后近距保护中该批点会退出，规划栅格仍需清空证据。若它已被搬走却一直缺少射线，可能出现“虚空绕行”。两类记录都无法补出从未看见的物体。整路点云中断按 0.35 s 超时处理，行进中锁止后要消除故障并重新下发。传感器正常时障碍移开可能自动续走，清障前先用实体急停。
+### 柱子被移走后还会绕多久
+
+以下按[真机参数](../src/planner/plan_manage/config/planner_m20.yaml)说明。时间从最后一次命中算起，假定点云和定位正常，障碍仍在滑窗内。
+
+| 情形 | 规划栅格如何处理 |
+|---|---|
+| 前 4 s | 同一体素重新命中就重新计时。合并云从虚拟机身中心发出的空闲射线不能提前抹掉柱子。 |
+| 4 s 后射线穿过原位置 | 恢复空闲更新。按当前概率，从最低值起仅命中一次通常还需两轮空闲，饱和需三轮。已衰减时可能更快。 |
+| 没有射线穿过，距机身中心大于 1.4 m | 对数几率逐步下降。仅命中一帧约 6.1 s、饱和约 8 s 后退回未知，并撤销该体素贡献的膨胀。重叠障碍各自保留计数。 |
+| 没有射线穿过，距机身中心不超过 1.4 m | 暂停时间衰减。此时搬走柱子与柱子仍在侧盲区可能产生相同观测，仍可能一直绕或停。移出保护圈后才继续衰减。 |
+| 断流或旧消息 | 使用递增、非空的有效点云，云龄上限 0.35 s，位姿龄上限 0.40 s。过期、重复点云不驱动更新。恢复后不补扣长断流时间。 |
+
+**为何选 1.4 m。** 用速度保护的带余量矩形算转动半径 `hypot(0.49, 0.33) ≈ 0.59 m`，按同时达到平移限速 `v = hypot(0.55, 0.35) ≈ 0.65 m/s` 估算。加上最大云龄与反应时间内的位移 `v × (0.35 + 0.25)` 和制动距离 `v² / (2 × 0.65)`，合计约 1.31 m。`grid_map.fading_keep_radius=1.40` 取少量余量，按当前位置量水平距离。这个初值依赖制动和时延假设，需要实测。提高速度或改变底盘限幅后要重算。
+
+**实现和边界。** `grid_map.fading_time_sec=4.0` 表示从饱和降到阈值所需的额外有效时间。每秒扣除 `(logit(p_max) − logit(p_occ)) / fading_time_sec`。设为 `0.0` 可关闭时间衰减。复用命中时间数组，每次处理五分之一，10 Hz 下约每 0.5 s 扫一轮，实际消失时间还受调度与显示采样影响。置信度逐步降低，跨阈值时才解除阻挡。局部规划可通过未知体素，未观测到的真实物体仍有风险。原 PCD 和已生成的全局参考折线不会随之改写。
+
+**现场处置。** 速度保护独立保留最近 4 s 回波。低障碍可能只有这一路能看到。整路点云中断按 0.35 s 超时处理，行进中锁止后要消除故障并重新下发。传感器正常时障碍移开可能自动续走，清障前先用实体急停。
+
+### 轨迹接手
 
 ```mermaid
 flowchart TB
@@ -176,17 +198,24 @@ flowchart TB
 |---|---|
 | [super_super_apm 已推送架构](https://github.com/wangfanxin/super_super_apm/blob/b8811cffee46d9cc9859c7f284450c4698997d7c/docs/ARCHITECTURE.md)、[进程调度](https://github.com/wangfanxin/super_super_apm/blob/b8811cffee46d9cc9859c7f284450c4698997d7c/scripts/run-mission.sh) | 对照 `main@16d40cb` 与 `codex/super-sitl-2ms@b8811cf`。沿用进程分组、数学库限线程、回读亲和性和重新接轨前校验。M20 按底盘速度、转向与视场重新分配。 |
 | [ROG-Map 概率更新](https://github.com/wangfanxin/super_super_apm/blob/b8811cffee46d9cc9859c7f284450c4698997d7c/hku_super/rog_map/src/rog_map/prob_map.cpp) | 所查版本靠命中优先、空闲射线减分和滑窗回收。里程计超时只检查输入。没有在这段实现中发现按固定秒数删除全部障碍的定时器。 |
-| [EGO-Planner-v2 的 fadingCallback](https://github.com/ZJU-FAST-Lab/EGO-Planner-v2/blob/9d85475ea7b9bf5c112cf7c3c3d0d3f9e96d9010/swarm-playground/tracking_ws/src/planner/plan_env/src/grid_map.cpp) | `fading_time` 控制定时递减的幅度。M20 侧面存在盲区，保留命中保护和观测清空，另给速度保护单独的历史时间窗。 |
+| [EGO-Planner-v2 的 fadingCallback](https://github.com/ZJU-FAST-Lab/EGO-Planner-v2/blob/9d85475ea7b9bf5c112cf7c3c3d0d3f9e96d9010/swarm-playground/tracking_ws/src/planner/plan_env/src/grid_map.cpp) | 沿用 `fading_time` 调节对数几率下降速度的思想。M20 额外限制保护期、保护半径和有效观测时间，速度保护独立计时。 |
 | [Linux 线程亲和性](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html) 与 [ROS 2 Humble 启动前缀](https://github.com/ros2/launch/blob/humble/launch/launch/descriptions/executable.py) | 进程启动前设定，创建线程后核对实际结果。无实时调度权限要求。 |
 
-**复测记录**　WSL x86-64、ROS 2 Jazzy、Fast DDS，本机限制到逻辑 CPU 4–7。Step 0 的四个进程与 Step 1 的八个进程均读回预期掩码。启动检查没有传入实车传感器数据。另用[网页空跑测试](../src/planner/plan_manage/test/smoke_m20_web.py)输入合成位姿和 10 Hz 点云，经过 HTTP 联通、下发、样条、控制、空跑桥和网页急停，实测占据可视化约 4 Hz。独立[栅格测试](../src/planner/plan_manage/test/sim_m20_hit_memory.py)向 C++ 同时输入下面三种回波，按 10 Hz 送点。表内时间从第一次命中算起，为一次运行的最后一次可见采样，含回调和显示采样误差。另一次运行前方为 4.18 s，侧方与后方相同。
+**复测记录**　WSL x86-64、ROS 2 Jazzy、Fast DDS，本机限制到逻辑 CPU 4–7。Step 0 的四个进程与 Step 1 的八个进程均读回预期掩码。启动检查没有传入实车传感器数据。另用[网页空跑测试](../src/planner/plan_manage/test/smoke_m20_web.py)输入合成位姿和 10 Hz 点云，经过 HTTP 联通、下发、样条、控制、空跑桥和网页急停，实测占据可视化约 4 Hz。
 
-| 位置 | 观测条件 | 最后一次看到占据 |
+独立[栅格测试](../src/planner/plan_manage/test/sim_m20_hit_memory.py)在同一场景中检查 C++ 节点的占据与膨胀两路输出。每秒发 10 帧，第 5.5 到 6.6 秒之间刻意停发，间隔 1.1 s。时间从第一次命中计，下表为一次运行中最后一次可见的膨胀采样，含回调和采样误差。
+
+| 位置 | 观测条件 | 最后仍占据 |
 |---|---|---|
-| 前方 | 只命中一帧，此后持续有穿过它的自由射线 | 4.08 s |
-| 侧方 | 只命中一帧，直到 5.70 s 才重新有自由射线穿过 | 5.78 s |
-| 后方 | 1.20 s 时再次命中，其余各帧提供自由射线 | 5.38 s |
+| 前方 1 m | 只命中一帧，随后持续有空闲射线穿过 | 4.09 s |
+| 侧方 1 m | 只命中一帧，到第 10 s 才重新有空闲射线穿过 | 10.09 s |
+| 后方 1 m | 第 1.2 s 再次命中，其余各帧有空闲射线 | 5.49 s |
+| 远处 1.8 m | 单次命中，无清空射线 | 7.29 s |
+| 远处另一点 | 连续两帧命中至饱和，无清空射线 | 9.29 s |
+| 远处第三点 | 第 2 s 再次命中，无清空射线 | 11.49 s |
 
-侧面点并未在 4 s 自动消失，后方点的保护时钟随第二次命中刷新。三处最后都在有空闲证据后清除。测试直接控制射线出现时刻，没有模拟真实雷达视场或机身遮挡。
+测试控制了射线出现时刻，未模拟真实视场或机身遮挡。远处三点的时间均包含断流间隔。另一次去掉断流的对照中，远处三点最后仍占据的时刻分别是 6.29、8.29 和 10.49 s。将时间衰减关闭后，三点到测试结束的 12.49 s 仍在。
+
+**录包验证。** 在本地独立 ROS 域用 Step 0 外部定位模式输入 3 s 合成数据，IMU 200 Hz、里程计与点云 10 Hz，每帧 5 万点、每点 26 字节。`lite` 只写入 600 条 IMU 和 30 条里程计，目录共 260,610 字节。`raw` 另写入 30 帧点云，共 39,278,897 字节。`off` 和 `record_bag:=false` 都未创建包。另按 GOS 后台命令启动录包，确认收到 `SIGINT` 能退出并写出元数据。该对比仅用于验证话题选择，真机占用取决于点数、时长和存储格式。
 
 **仍需现场验收**　Humble ARM64、Cyclone DDS 与 Fast DDS 混用、雷达时间戳、机身反射、转弯盲区、负载峰值、真实停车距离及上下楼梯。请从隔离平地开始。旧图的检测失败和仿真误差保留在[复测记录](../M20_FIELD_UPDATE.md)。

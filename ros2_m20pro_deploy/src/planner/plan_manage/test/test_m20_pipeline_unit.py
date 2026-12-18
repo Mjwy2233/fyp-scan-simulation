@@ -281,7 +281,8 @@ def test_gos_onboard_dds_and_mapping_configs():
     assert s0["real_enable_imu_relay"] is True
     assert s0["real_topics"]["raw_imu"] == "/IMU"
     assert s0["real_topics"]["imu"] == "/m20/imu"
-    assert "/m20/imu" in s0["output"]["bag_topics"]
+    assert s0["real_topics"]["slam_odom"] == "/lio/odom"
+    assert s0["output"]["bag_mode"] == "lite"
 
     m20_reloc_yaml = os.path.join(
         repo_root, "src", "localization", "super_lio", "config", "m20_relocation.yaml"
@@ -331,6 +332,12 @@ def test_gos_onboard_dds_and_mapping_configs():
     assert planner_m20_cfg["grid_map.sliding_map_size_x"] <= 6.5
     assert planner_m20_cfg["grid_map.p_hit"] >= 0.85
     assert planner_m20_cfg["grid_map.hit_memory_sec"] == bridge_cfg["side_memory_sec"] == 4.0
+    assert planner_m20_cfg["grid_map.fading_time_sec"] == 4.0
+    speed = math.hypot(bridge_cfg["max_vx"], bridge_cfg["max_vy"])
+    reach = math.hypot(.49, .33) + speed * (
+        bridge_cfg["reaction_sec"] + bridge_cfg["cloud_timeout_sec"]
+        + max(speed / (2 * bridge_cfg["brake_decel"]), bridge_cfg["max_vyaw"] / 2))
+    assert planner_m20_cfg["grid_map.fading_keep_radius"] >= reach
     assert planner_m20_cfg["fsm.collision_replan_sec"] == 2.0
     assert planner_m20_cfg["fsm.emergency_time"] == 1.0
 

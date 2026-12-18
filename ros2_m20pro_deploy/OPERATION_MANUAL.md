@@ -230,7 +230,19 @@ cd SCAN-Planner-Ros2
 <a id="map"></a>
 ## 6　建图、存图与数据转移
 
-**GOS**　新建图建议用字母、数字和下划线组成唯一名称，不传名称时自动用 `site_日期_时间`。避免与现有图和楼梯文件混用。预留 PCD 分片、合并结果和 rosbag 的空间。没有参与遥控的导航进程后，选结构丰富且地面稳定的位置站好。
+**GOS**　新建图建议用字母、数字和下划线组成唯一名称，不传名称时自动用 `site_日期_时间`。避免与现有图和楼梯文件混用。预留 PCD 分片和合并结果的空间，录包另计。没有参与遥控的导航进程后，选结构丰富且地面稳定的位置站好。
+
+**选录包档位。** 每次建图只运行一条 `map-start`。三档均保留 Super-LIO 存图。重定位、`nav-dryrun` 和 `nav-live` 默认不启动 rosbag。示教 `route-record` 保存路线 YAML。
+
+| 建图命令 | 写入 rosbag 的话题 | 适用情况 |
+|---|---|---|
+| `./scripts/m20_gos.sh map-start "$RUN"` | 默认 `lite`，只录 `/m20/imu` 和 `/lio/odom` | 看 IMU、时间间隔和里程计，无法离线重跑点云建图 |
+| `./scripts/m20_gos.sh map-start "$RUN" --bag off` | 无 | 空间紧张，只要 PCD 与运行日志 |
+| `./scripts/m20_gos.sh map-start "$RUN" --bag raw` | 在 `lite` 上加原频率 `/LIDAR/POINTS` | 排查下沉、去畸变或同步问题，建议只录复现短段。录前检查 `df -h ../data` |
+
+没有任何一档订阅全部 ROS 话题。GOS 脚本对两种启动路径都使用单独的录包进程。`logs step0` 中的 `bag_mode=off` 仅表示 launch 内置录包已关，以 GOS 启动提示、`status` 和 `logs bag` 为准。直接从 `deploy.sh --step step0` 启动也支持 `--bag`。直接用 ROS launch 时传 `bag_mode:=lite`、`bag_mode:=off` 或 `bag_mode:=raw`，旧参数 `record_bag:=false` 始终关闭录包。直接启动的默认值见 [step0_mapping.yaml](src/planner/plan_manage/config/step0_mapping.yaml)。
+
+**日常建图示例**
 
 ```bash
 RUN="site_$(date +%Y%m%d_%H%M%S)"
@@ -241,27 +253,27 @@ RUN="site_$(date +%Y%m%d_%H%M%S)"
 ./scripts/m20_gos.sh logs step0 -f
 ```
 
-- 确认 `super_lio_node` 和 `ros2 bag record` 都在运行。保持静止至看到 `Map init done`，再遥控慢走。初始化按 IMU 样本和稳定性判定，不能只倒数 3 秒。`Ctrl+C` 只结束日志查看。
-- 保留真实坡道。合并云的 0.25 m 近点过滤和建图机身裁剪无法保证轮腿反射全部消失。若长走廊明显下沉，保留原始包和日志，对照回程、逐点时间、IMU 同步、运动畸变及退化环境，勿用强制找平修改原图。
+- 确认 `super_lio_node` 正在运行，核对启动提示的录包档位和话题。仅 `lite` 和 `raw` 需要 `ros2 bag record`。保持静止至看到 `Map init done`，再遥控慢走。初始化按 IMU 样本和稳定性判定，不能只倒数 3 秒。`Ctrl+C` 只结束日志查看。
+- 保留真实坡道。合并云的 0.25 m 近点过滤和建图机身裁剪无法保证轮腿反射全部消失。若长走廊明显下沉，保存本次日志和已有数据。若此前未选 `raw`，复现时换新地图名并加 `--bag raw`。对照回程、逐点时间、IMU 同步、运动畸变及退化环境，勿用强制找平修改原图。
 - 停稳后用下面的命令正常结束。若换了 SSH 终端，`map-stop` 不带文件名会读取上次记录。关闭前确认是本次建图，避免把它当作导航停机命令。
 
 ```bash
 ./scripts/m20_gos.sh map-stop
 ./scripts/m20_gos.sh status
 ls -lht ../data/maps/*.pcd
-du -sh ../data/bags/*
+du -sh ../data/maps ../data/bags
 ```
 
-等待合并与录包退出。校验默认点数至少 5000、高度跨度至少 1 m、NaN 比例不超过 5%，只检查文件基本完整性。合并超时先看 `status` 和 `logs step0`，保留分片。新版拒绝同名成图，下一次开图前将旧 `PCD/` 分片移到 `maps/fragments.*/PCD`，注意存储占用。正常启动经 Step 0 录包时查 `logs step0`，`logs bag` 用于直接录包的后备分支。
+等待合并与录包退出。校验默认点数至少 5000、高度跨度至少 1 m、NaN 比例不超过 5%，只检查文件基本完整性。合并超时先看 `status` 和 `logs step0`，保留分片。新版拒绝同名成图，下一次开图前将旧 `PCD/` 分片移到 `maps/fragments.*/PCD`，注意存储占用。GOS 脚本的建图日志用 `./scripts/m20_gos.sh logs step0`，录包日志用 `./scripts/m20_gos.sh logs bag`。`map-stop` 核对本轮包目录和元数据。`off` 时跳过拉包步骤，别用 `--latest` 误拉旧包。
 
 **PC 拉回与检查。** 请将下方示例文件和包目录名换成 `gos-list` 实际输出。按名拉图会自动校验，`--latest` 依赖机载系统时间，`--all` 批量拉图后建议逐个验。
 
 ```bash
 ./scripts/m20_pc.sh gos-list
 ./scripts/m20_pc.sh pull-map site_1f.pcd
-./scripts/m20_pc.sh pull-bag site_1f_20261218_100000
+./scripts/m20_pc.sh pull-bag site_1f_20261218_100000_lite
 ./scripts/m20_pc.sh pull-routes
-ros2 bag info data/bags/site_1f_20261218_100000
+ros2 bag info data/bags/site_1f_20261218_100000_lite
 ./scripts/m20_pc.sh validate-map site_1f.pcd
 ```
 
@@ -334,9 +346,9 @@ unset M20_CPU_PROFILE
 | `check` 通过，`check-plan` 失败 | 前者查原始输入，后者查定位、过滤云、跨 DDS 桥接和空跑输出。核对 `ROS_DOMAIN_ID`、时间戳、`base_link`、可靠 QoS、`guard_reason` 与 CPU。 |
 | `START_MISMATCH` | 从当前位置重新联通。网页起点三维距离限 0.60 m、高差限 0.35 m，规划器另核对水平与高度。 |
 | `ODOM_LOST`、`cloud_timeout` 或 `cloud_stamp` | 停稳排除断流、时间滞后、重复时间戳、定位跳变。恢复后看 `estop_wait_new_path`，核实安全再重新下发。 |
-| 障碍移开仍绕或停 | 对照原图、局部占据、`guard_reason` 与观测方向。栅格在当前滑窗内命中至少保护 4 s，再靠射线清空。近距速度保护单独保留约 4 s。网页点消失不能证明可通行。 |
+| 障碍移开仍绕或停 | 对照原图、局部占据、`guard_reason` 与观测方向。滚动栅格先保护 4 s。无空闲射线时，1.4 m 外单次命中约 6.1 s、饱和约 8 s 后退回未知，输入中断暂停。1.4 m 内可能持续绕行，先停稳并确认实物及视场，勿靠等超时放行。近距速度保护独立保留约 4 s。网页点消失不能证明可通行。 |
 | `BLOCKED`、`STALLED`、`GOAL_MISSED` | 分别核对安全候选、约 12 s 内是否有 0.10 m 进展、末段真实误差。持续封路时停稳重选路线，不会自动切全局路线。 |
 | 无法切步态或楼梯口停住 | 检查 RL(17)、`gait_confirmed`、楼梯框、地图与 JSON 前缀、当前层与桥接回传边界。不要强行全程设成楼梯步态。 |
 | 日志被刷屏或重连后不知状态 | `logs step0`、`logs step1`、`logs imu`、`logs reloc`、`logs editor` 可加 `-f`。内嵌网页看 `step1`。过滤掉的 DDS 行可查 `../data/logs/` 原文件。 |
 
-需要保留现场证据时，记录代码提交、PCD 与标定文件名、运行模式、时间段、`cpu`、两项体检、`check-plan`、状态和日志。建图带回原始包。导航默认不会自动录包。
+需要保留现场证据时，记录代码提交、PCD 与标定文件名、运行模式、时间段、`cpu`、两项体检、`check-plan`、状态和日志。建图按需带回本轮包，用 `ros2 bag info` 核对话题与消息数。只有 `raw` 含输入点云。导航默认不会自动录包。

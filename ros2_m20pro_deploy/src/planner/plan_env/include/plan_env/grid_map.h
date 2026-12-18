@@ -4,6 +4,7 @@
 #include <Eigen/Eigen>
 #include <Eigen/StdVector>
 #include <algorithm>
+#include <array>
 #if __has_include(<cv_bridge/cv_bridge.hpp>)
 #include <cv_bridge/cv_bridge.hpp>
 #else
@@ -97,6 +98,8 @@ struct MappingParameters {
   int visualization_tick_ = 0;
   bool merged_lidar_ = false;
   std::uint32_t hit_memory_ms_ = 0;
+  std::uint32_t fading_time_ms_ = 0;
+  double fading_keep_radius_ = 0.;
   bool need_extrinsic_;
   Eigen::Matrix4d lidar_extrinsic_;
   Eigen::Matrix4d depth_extrinsic_;
@@ -111,7 +114,12 @@ struct MappingData {
   // main map data, occupancy of each voxel and Euclidean distance
 
   std::vector<double> occupancy_buffer_;
+  // One timestamp per cell. Zero means there is no occupied hit to age.
   std::vector<std::uint32_t> last_hit_ms_;
+  std::int64_t pose_stamp_ns_ = 0, cloud_stamp_ns_ = 0;
+  std::uint32_t observation_ms_ = 1, last_cloud_ms_ = 0;
+  std::array<std::uint32_t, 5> last_fade_ms_{};
+  std::size_t fade_slice_ = 0;
   std::vector<char> occupancy_buffer_inflate_;
   std::vector<int> occupancy_buffer_inflate_cnt_;
   vector<Eigen::Vector3i> inflate_offsets_;
@@ -222,6 +230,8 @@ private:
 
   // update occupancy by raycasting
   void updateOccupancyCallback();
+  bool advanceObservationClock(std::int64_t cloud_ns);
+  void fadeOccupancySlice();
   void visCallback();
 
   // main update process

@@ -48,13 +48,8 @@ step0_mapping:
     map_name: "building_1f_2f"
     record_bag: true
     bag_dir: "/ws/data/bags"
-    bag_topics:
-      - "/LIDAR/POINTS"
-      - "/m20/imu"
-      - "/lio/odom"
-      - "/lio/robo/odom"
-      - "/tf"
-      - "/tf_static"
+    # lite 只录转发 IMU 和里程计。raw 额外保留 SLAM 输入点云。关闭时用 "off"。
+    bag_mode: "lite"
 
   # 建图退出后的自动校验阈值（save_map.py 直接读取本节配置）
   validation:

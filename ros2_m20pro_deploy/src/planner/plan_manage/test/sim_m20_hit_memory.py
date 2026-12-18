@@ -23,7 +23,7 @@ def main():
                "--params-file", str(config / "planner.yaml"),
                "--params-file", str(config / "planner_m20.yaml")]
     for topic in ["cloud", "sensor_pose", "body_pose", "initial_path", "planning/bspline",
-                  "grid_map/occupancy", "planning/go2_execution_frozen"]:
+                  "grid_map/occupancy", "grid_map/occupancy_inflate", "planning/go2_execution_frozen"]:
         command += ["-r", f"{topic}:={ns}/{topic}"]
     rclpy.init()
     node = rclpy.create_node("memory_test", namespace=ns)
@@ -36,17 +36,29 @@ def main():
     msg.header.frame_id = "base_link"
     msg.fields = [PointField(name=c, offset=i*4, datatype=PointField.FLOAT32, count=1)
                   for i, c in enumerate("xyz")]
-    seen = []
+    # Coordinates in base_link, expected last positive time in seconds.
+    # At 5.6 s a 1.1 s sensing gap must freeze both hold and fade clocks.
+    cases = [
+        ("front", 1., 0., 4., 4.6),
+        ("blind side", 0., 1., 10., 10.7),
+        ("rear", -1., 0., 5.2, 5.9),
+        ("single", 1.5, 1., 7.1, 8.1),
+        ("saturated", 1.5, -1., 9.1, 10.1),
+        ("refreshed", -1.5, 1., 11., 12.),
+    ]
+    seen, inflated = [], []
     start = time.monotonic()
 
-    def observe(grid):
-        xy = [struct.unpack_from("<ff", grid.data, i * grid.point_step) for i in range(grid.width)]
-        front = any(abs(x - 1.025) < .01 for x, _ in xy)
-        side = any(abs(y - 1.025) < .01 for _, y in xy)
-        rear = any(abs(x + .975) < .01 for x, _ in xy)
-        seen.append((time.monotonic() - start, front, side, rear))
+    def observe(grid, history):
+        xy = {(round((x - .025) * 20), round((y - .025) * 20)) for x, y in
+              (struct.unpack_from("<ff", grid.data, i * grid.point_step) for i in range(grid.width))}
+        history.append((time.monotonic() - start, *[
+            (round(x * 20), round(y * 20)) in xy for _, x, y, _, _ in cases]))
 
-    sub = node.create_subscription(PointCloud2, "grid_map/occupancy", observe, qos_profile_sensor_data)
+    sub = node.create_subscription(PointCloud2, "grid_map/occupancy",
+                                   lambda grid: observe(grid, seen), qos_profile_sensor_data)
+    node.create_subscription(PointCloud2, "grid_map/occupancy_inflate",
+                             lambda grid: observe(grid, inflated), qos_profile_sensor_data)
     with tempfile.TemporaryFile() as log:
         proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -56,19 +68,29 @@ def main():
                     raise RuntimeError("GridMap topic discovery failed")
                 rclpy.spin_once(node, timeout_sec=.02)
             for _ in range(6):
+                odom.header.stamp = node.get_clock().now().to_msg()
                 pose.publish(odom)
                 time.sleep(.05)
             start = time.monotonic()
             seen.clear()
-            for i in range(65):
+            inflated.clear()
+            for i in range(125):
+                if 56 <= i < 66:
+                    while time.monotonic() < start + .1*(i+1):
+                        rclpy.spin_once(node, timeout_sec=.01)
+                    continue
+                odom.header.stamp = msg.header.stamp = node.get_clock().now().to_msg()
                 pose.publish(odom)
-                msg.header.stamp = node.get_clock().now().to_msg()
-                # Only the front has continuous free evidence. The side leaves the
-                # FOV for 5.7 s. A second rear hit at 1.2 s refreshes its hold.
                 points = [(1. if i == 0 else 2., 0., 0.),
                           (-1. if i in (0, 12) else -2., 0., 0.)]
-                if i == 0 or i >= 57:
+                if i == 0 or i >= 100:
                     points.append((0., 1. if i == 0 else 2., 0.))
+                if i == 0:
+                    points.append((1.5, 1., 0.))
+                if i in (0, 1):
+                    points.append((1.5, -1., 0.))
+                if i in (0, 20):
+                    points.append((-1.5, 1., 0.))
                 msg.width = len(points)
                 msg.row_step = msg.width * msg.point_step
                 msg.data = b"".join(struct.pack("<fff", *pt) for pt in points)
@@ -76,13 +98,13 @@ def main():
                 while time.monotonic() < start + .1*(i+1):
                     rclpy.spin_once(node, timeout_sec=.01)
             last = []
-            for index, name, earliest, latest in [(1, "front", 4., 4.6), (2, "blind side", 5.7, 6.3),
-                                                  (3, "rear", 5.2, 5.9)]:
-                positive = [frame[0] for frame in seen if frame[index]]
-                if not positive or not earliest - .06 <= max(positive) < latest or seen[-1][index]:
-                    raise RuntimeError(f"{name} unexpected occupied times {positive}")
-                if any(not frame[index] and .3 < frame[0] < earliest - .01 for frame in seen):
-                    raise RuntimeError(f"{name} disappeared before hold and clearing evidence")
+            for index, (name, _, _, earliest, latest) in enumerate(cases, 1):
+                for history in (seen, inflated):
+                    positive = [frame[0] for frame in history if frame[index]]
+                    if not positive or not earliest - .11 <= max(positive) < latest or history[-1][index]:
+                        raise RuntimeError(f"{name} unexpected occupied times {positive}")
+                    if any(not frame[index] and .3 < frame[0] < earliest - .05 for frame in history):
+                        raise RuntimeError(f"{name} disappeared prematurely")
                 last.append(f"{name} {max(positive):.2f}s")
             print("GridMap last occupied, then cleared: " + ", ".join(last))
         finally:
