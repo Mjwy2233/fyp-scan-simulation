@@ -410,25 +410,16 @@ cmd_map_start() {
   fi
 
   ensure_container
-  run_in_container "
-if [[ -e /ws/data/maps/${map_file} ]]; then
-  echo '[ERROR] Map already exists. Use a new name for each mapping run.' >&2
-  exit 1
-fi
-"
   ensure_imu_relay
   stop_workloads
   run_in_container "
-# The previous process can finish writing the file while stopping.
 if [[ -e /ws/data/maps/${map_file} ]]; then
-  echo '[ERROR] Map already exists. Use a new name for each mapping run.' >&2
-  exit 1
+  echo '[GOS] Removing existing map /ws/data/maps/${map_file} and stale floor/zone cache so this run overwrites cleanly.'
+  rm -f /ws/data/maps/${map_file} /ws/data/routes/${map_stem}.stairwell_zones.json
 fi
-# Super-LIO reuses PCD/ for fragments. Preserve the previous run, including crash recovery data.
+# Super-LIO reuses PCD/ for fragments. Clear previous fragments cleanly for the new run.
 if [[ -d /ws/data/maps/PCD ]]; then
-  BACKUP=\$(mktemp -d /ws/data/maps/fragments.XXXXXXXX)
-  mv /ws/data/maps/PCD \"\$BACKUP/\"
-  echo \"[GOS] Previous fragments: \$BACKUP/PCD\"
+  rm -rf /ws/data/maps/PCD
 fi
 printf '%s\n' '${map_stem}' > /ws/data/logs/.active_map_name
 # One explicit recorder for both launch paths, even with an older installed Step 0.
@@ -701,7 +692,7 @@ cmd_nav() {
   shift
   local pcd=""
   local route=""
-  local gait="flat"
+  local gait="basic"
   local body_height="${DEFAULT_BODY_HEIGHT}"
   local editor_port="8088"
   local no_editor=false
@@ -926,6 +917,39 @@ cmd_shell() {
   run_in_container_tty "exec bash"
 }
 
+cmd_hub() {
+  local action="${1:-status}"
+  local hub_py="${REPO_DIR}/scripts/m20_web_supervisor.py"
+  local log_file="${DATA_HOST_DIR}/logs/hub_8090.log"
+  mkdir -p "${DATA_HOST_DIR}/logs"
+  case "${action}" in
+    start)
+      pkill -f 'm20_web_supervisor\.py' 2>/dev/null || true
+      sleep 1
+      nohup python3 "${hub_py}" </dev/null >"${log_file}" 2>&1 &
+      sleep 1
+      if curl -sf http://127.0.0.1:8090/api/hub/status >/dev/null 2>&1; then
+        echo "[OK] M20 Web Control Hub running at http://10.21.31.104:8090 (log: ${log_file})"
+      else
+        echo "[ERROR] Failed to start M20 Web Control Hub. Check ${log_file}" >&2
+        exit 1
+      fi
+      ;;
+    stop)
+      pkill -f 'm20_web_supervisor\.py' 2>/dev/null || true
+      echo "[OK] Stopped M20 Web Control Hub (:8090)."
+      ;;
+    status)
+      if pgrep -fa 'm20_web_supervisor\.py' >/dev/null 2>&1; then
+        echo "[OK] M20 Web Control Hub (:8090) is running."
+        curl -s http://127.0.0.1:8090/api/hub/status | head -c 300; echo ""
+      else
+        echo "[INFO] M20 Web Control Hub (:8090) is not running. Start with: ./scripts/m20_gos.sh hub-start"
+      fi
+      ;;
+  esac
+}
+
 SUBCMD="${1:-help}"
 shift || true
 
@@ -947,6 +971,9 @@ case "${SUBCMD}" in
   cpu)          run_in_container 'python3 scripts/m20_cpu.py --report' ;;
   status)       cmd_status ;;
   logs)         cmd_logs "$@" ;;
+  hub-start)    cmd_hub "start" ;;
+  hub-stop)     cmd_hub "stop" ;;
+  hub-status)   cmd_hub "status" ;;
   shell)        cmd_shell ;;
   -h|--help|help) print_help ;;
   *)

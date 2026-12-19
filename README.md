@@ -1,5 +1,6 @@
 > **山猫 M20 Pro 实机分支 `ros2-m20pro-deploy`**　当前代码位于 [ros2_m20pro_deploy](ros2_m20pro_deploy/)。本次需全量编译。旧图的示例路线未通过当前通道检查。
 >
+> - [现场一键部署与桌面控制台指南（免 WSL / 管廊适配）](ros2_m20pro_deploy/docs/M20_FIELD_DEPLOY.md)
 > - [系统链路图、障碍物保留与 RK3588 分核](ros2_m20pro_deploy/docs/ARCHITECTURE.md)
 > - [部署手册 · 已知地图选点、空跑、实车、建图和排障](ros2_m20pro_deploy/OPERATION_MANUAL.md)
 > - [复测记录 · 已通过场景与实车边界](ros2_m20pro_deploy/M20_FIELD_UPDATE.md)

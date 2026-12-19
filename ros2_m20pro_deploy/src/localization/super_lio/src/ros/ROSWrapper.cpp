@@ -588,8 +588,9 @@ void ROSWrapper::stdMsgHandler(const sensor_msgs::msg::PointCloud2::SharedPtr ms
       const double z = readCloudNumericField(base, *fz);
       if (!validPoint(x, y, z)) continue;
       // Merged M20 returns are already in base_link. Keep the floor under the robot.
-      if (g_m20_self_filter && std::abs(x) <= 0.46 && std::abs(y) <= 0.30 &&
-          z >= -0.38 && z <= 0.25) continue;
+      // Expanded self-filter box (+0.20 m around larger body/dorsal payload, preserving floor z < -0.38).
+      if (g_m20_self_filter && std::abs(x) <= 0.66 && std::abs(y) <= 0.50 &&
+          z >= -0.38 && z <= 0.55) continue;
 
       float intensity = 1.0f;
       if (fi) {

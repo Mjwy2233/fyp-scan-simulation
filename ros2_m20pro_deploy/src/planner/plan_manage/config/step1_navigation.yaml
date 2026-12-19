@@ -40,8 +40,8 @@ step1_navigation:
     # 启用 Twist -> /NAV_CMD 桥接节点；首次上机默认 bridge_dryrun=true（仅发 /cmd_vel_dryrun）
     enable_nav_cmd_bridge: true
     bridge_dryrun: true
-    # 平地 0x3002，已标定楼梯间 0x3003，等反馈确认后再走。
-    default_gait: "flat"
+    # 默认普通模式 0x1001（后续调楼梯时可恢复 flat/stair）
+    default_gait: "basic"
     auto_set_gait: true
     # 真机默认启用 Web 地图选点编辑器（浏览器打开 http://10.21.31.104:8088 选 x,y 定目标/编路线/急停）
     enable_map_editor: true

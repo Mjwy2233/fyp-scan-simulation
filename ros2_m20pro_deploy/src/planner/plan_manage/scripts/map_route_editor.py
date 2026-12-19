@@ -480,9 +480,9 @@ def build_2d_occupancy_grid(
     points,
     z_floor,
     resolution=0.10,
-    inflate_radius=0.35,
+    inflate_radius=0.30,
     obs_z_lo=0.30,
-    obs_z_hi=1.35,
+    obs_z_hi=0.90,
     ground_z_lo=-0.35,
     ground_z_hi=0.22,
     padding_m=1.0,
@@ -584,8 +584,8 @@ def build_2d_occupancy_grid(
     inf_cells = max(1, int(math.ceil(inflate_radius / resolution)))
     inflated = _dilate_binary_grid(obstacle, inf_cells)
 
-    # 仅允许在有先验地面点云支撑的区域内通行（桥接 <=0.30m 稀疏扫描缝隙），
-    # 彻底防止 A* 绕到地图外空白区或楼梯井悬空区！
+    # 平层 2D A* 仅按机身高度障碍膨胀判定，不再因地面点云稀疏/缓坡导致平层误报无支撑；
+    # 楼梯间踏面支撑仍由 stairwell_planner 3D 体素规划与桥接层独立保留。
     if len(gnd_pts) > 0:
         ground = np.zeros((height, width), dtype=bool)
         ggx = np.clip(((gnd_pts[:, 0] - x_min) / resolution).astype(np.int32), 0, width - 1)
@@ -593,9 +593,9 @@ def build_2d_occupancy_grid(
         ground[ggy, ggx] = True
         gnd_bridge_cells = max(2, int(math.ceil(0.30 / resolution)))
         traversable_floor = _dilate_binary_grid(ground, gnd_bridge_cells)
-        blocked = inflated | (~traversable_floor)
     else:
-        blocked = np.ones_like(inflated)
+        traversable_floor = np.ones_like(inflated)
+    blocked = inflated
 
     # 靠墙缓冲带：A* 优先走走廊/门口中心，尽量不贴墙
     near_wall = _dilate_binary_grid(blocked, max(1, int(math.ceil(0.35 / resolution))))
@@ -608,6 +608,7 @@ def build_2d_occupancy_grid(
         "height": height,
         "obstacle": obstacle,
         "obstacle_xy": obs_pts[:, :2].copy() if retain_obstacles else None,
+        "traversable_floor": traversable_floor,
         "inflated": blocked,
         "near_wall": near_wall,
     }
@@ -708,16 +709,48 @@ def plan_2d_astar_path(grid, start_xy, goal_xy, spacing=1.0, max_expansions=1500
 
     s_raw = _world_to_grid(grid, start_xy[0], start_xy[1])
     g_raw = _world_to_grid(grid, goal_xy[0], goal_xy[1])
-    # Snapping the search then restoring the original endpoints invalidates clearance.
     start_cell, goal_cell = s_raw, g_raw
-    for (x, y), label in ((s_raw, "起点"), (g_raw, "目标点")):
-        if not (0 <= x < w and 0 <= y < h) or inflated[y, x]:
-            return None, f"{label}净空不足或无地面支撑，请重新选点"
+    sx, sy = s_raw
+    if not (0 <= sx < w and 0 <= sy < h):
+        return None, "起点净空不足，请重新选点"
+    start_snapped = False
+    if inflated[sy, sx]:
+        # 若机器人自身格并非实障，仅轻微落入墙体膨胀边带（如 2m 管廊贴边起步），
+        # 允许在 0.40 m 内吸附到最近自由格起步（目标点仍严格校验，实车运行期由 3D 实时避障兜底）。
+        raw_obs = grid.get("obstacle")
+        is_raw_obs = False if raw_obs is None else bool(raw_obs[sy, sx])
+        if not is_raw_obs:
+            max_r = max(1, int(math.ceil(0.40 / max(1e-3, grid["resolution"]))))
+            best_c = None
+            best_d2 = max_r * max_r + 1
+            for dy in range(-max_r, max_r + 1):
+                ny = sy + dy
+                if not (0 <= ny < h):
+                    continue
+                for dx in range(-max_r, max_r + 1):
+                    nx = sx + dx
+                    if not (0 <= nx < w) or inflated[ny, nx]:
+                        continue
+                    d2 = dx * dx + dy * dy
+                    if d2 <= max_r * max_r and d2 < best_d2:
+                        best_d2 = d2
+                        best_c = (nx, ny)
+            if best_c is not None:
+                start_cell = best_c
+                start_snapped = True
+            else:
+                return None, "起点净空不足，请重新选点"
+        else:
+            return None, "起点净空不足，请重新选点"
+
+    gx_c, gy_c = g_raw
+    if not (0 <= gx_c < w and 0 <= gy_c < h) or inflated[gy_c, gx_c]:
+        return None, "目标点净空不足，请重新选点"
     if start_cell == goal_cell:
         return [tuple(start_xy), tuple(goal_xy)], None
 
     # 若起终点间直线无遮挡，直接快速返回平滑重采样直线
-    if _line_of_sight_free(grid, start_xy, goal_xy):
+    if not start_snapped and _line_of_sight_free(grid, start_xy, goal_xy):
         return resample_polyline_2d([tuple(start_xy), tuple(goal_xy)], spacing=spacing), None
 
     def heuristic(a, b):
@@ -786,7 +819,9 @@ def plan_2d_astar_path(grid, start_xy, goal_xy, spacing=1.0, max_expansions=1500
 
     # 视线贪心拉直，去除锯齿
     candidates = [_grid_to_world(grid, *cell) for cell in cells]
-    candidates[0], candidates[-1] = tuple(start_xy), tuple(goal_xy)
+    if not start_snapped:
+        candidates[0] = tuple(start_xy)
+    candidates[-1] = tuple(goal_xy)
     world_pts = [candidates[0]]
     anchor = 0
     while anchor < len(cells) - 1:
@@ -811,7 +846,10 @@ def plan_2d_astar_path(grid, start_xy, goal_xy, spacing=1.0, max_expansions=1500
             world_pts.pop()
         world_pts.append(candidates[far])
         anchor = far
-    return resample_polyline_2d(_round_grid_turns(grid, world_pts), spacing=spacing), None
+    rounded = _round_grid_turns(grid, world_pts)
+    if start_snapped and math.hypot(rounded[0][0] - start_xy[0], rounded[0][1] - start_xy[1]) > 1e-3:
+        rounded = [tuple(start_xy)] + list(rounded)
+    return resample_polyline_2d(rounded, spacing=spacing), None
 
 
 def validate_waypoints_list(
@@ -958,9 +996,11 @@ def execution_route_error(cache, waypoints):
         dist2 = (x - dx*t)**2 + (y - dy*t)**2
         if np.any((dist2 < 0.28**2) & (height >= 0.29) & (height <= 0.80)):
             return f"段 {idx} 机身通道内有点云障碍，请复核原图、重新选点或重录地图"
-        support = t[(dist2 <= 0.35**2) & (np.abs(height) <= 0.22)]
-        if not len(support) or np.max(np.diff(np.r_[0., np.sort(support), 1.])) * length > 0.60:
-            return f"段 {idx} 地面或踏面支撑不足，请核对地图"
+        # 仅在跨高程/楼梯段 (|dz| > 0.12 m) 保留踏面支撑校验；平层不再因稀疏地面点拦截发车
+        if abs(dz) > 0.12:
+            support = t[(dist2 <= 0.35**2) & (np.abs(height) <= 0.22)]
+            if not len(support) or np.max(np.diff(np.r_[0., np.sort(support), 1.])) * length > 0.60:
+                return f"段 {idx} 地面或踏面支撑不足，请核对地图"
     return ""
 
 
@@ -1292,7 +1332,7 @@ def plan_mode3_goal_route(
     stairwell_zones=None,
     floor_z_threshold=0.8,
     resolution=0.10,
-    inflate_radius=0.35,
+    inflate_radius=0.30,
     waypoint_spacing=1.0,
     flat_lock_goal_z=None,
     use_astar=True,
@@ -1556,7 +1596,7 @@ def plan_multifloor_connected_route(
     floors,
     stairwell_zones,
     resolution=0.10,
-    inflate_radius=0.35,
+    inflate_radius=0.30,
     waypoint_spacing=1.0,
     use_astar=True,
     ref_height=DEFAULT_REF_HEIGHT_M,
@@ -1773,8 +1813,21 @@ def plan_multifloor_connected_route(
     }
 
 
-def extract_slice_payload(points, z_min, z_max, z_floor=None, max_points=35000):
-    """提取指定 Z 切片的俯视点云，区分地面点与墙体障碍点供浏览器高速 Canvas 渲染。"""
+def extract_slice_payload(
+    points,
+    z_min,
+    z_max,
+    z_floor=None,
+    max_points=35000,
+    view_mode="full",
+    body_lo=0.40,
+    body_hi=0.60,
+):
+    """提取指定 Z 切片的俯视点云，区分地面点与墙体障碍点供浏览器高速 Canvas 渲染。
+
+    当 view_mode='body' 时，基于局部地面高程仅提取机身身高带 [body_lo, body_hi]（默认 0.40~0.60 m）
+    内的点云，避免低矮管廊天花板、上方管线与多层结构重叠。
+    """
     if points is None or len(points) == 0:
         return {
             "ground_xy": [],
@@ -1782,6 +1835,7 @@ def extract_slice_payload(points, z_min, z_max, z_floor=None, max_points=35000):
             "bounds": {"x_min": -5.0, "x_max": 5.0, "y_min": -5.0, "y_max": 5.0, "z_min": z_min, "z_max": z_max},
             "total_in_slice": 0,
             "rendered_points": 0,
+            "view_mode": view_mode,
         }
 
     mask = (points[:, 2] >= z_min) & (points[:, 2] <= z_max)
@@ -1801,19 +1855,60 @@ def extract_slice_payload(points, z_min, z_max, z_floor=None, max_points=35000):
             },
             "total_in_slice": 0,
             "rendered_points": 0,
+            "view_mode": view_mode,
         }
-
-    if total > max_points:
-        stride = max(1, total // max_points)
-        sub = sub[::stride]
 
     if z_floor is None:
         z_floor = float(np.percentile(sub[:, 2], 12))
 
-    # 在当前切片高度内，距地 [0.25, 1.35] m 标为清晰墙体/栏杆障碍，其余标为地面/结构参考
-    is_obs = (sub[:, 2] >= z_floor + 0.25) & (sub[:, 2] <= z_floor + 1.35)
-    obs_pts = sub[is_obs]
-    gnd_pts = sub[~is_obs]
+    if view_mode == "body":
+        lo_h = float(min(body_lo, body_hi))
+        hi_h = float(max(body_lo, body_hi))
+        band_m = (sub[:, 2] >= z_floor - 0.65) & (sub[:, 2] <= z_floor + hi_h + 0.65)
+        band = sub[band_m]
+        if len(band) > 0:
+            x0 = float(band[:, 0].min()) - 0.5
+            x1 = float(band[:, 0].max()) + 0.5
+            y0 = float(band[:, 1].min()) - 0.5
+            y1 = float(band[:, 1].max()) + 0.5
+            coarse_res = 0.60
+            cw = max(2, int(math.ceil((x1 - x0) / coarse_res)))
+            ch = max(2, int(math.ceil((y1 - y0) / coarse_res)))
+            cgx = np.clip(((band[:, 0] - x0) / coarse_res).astype(np.int32), 0, cw - 1)
+            cgy = np.clip(((band[:, 1] - y0) / coarse_res).astype(np.int32), 0, ch - 1)
+            cid = cgy * cw + cgx
+            order = np.lexsort((band[:, 2], cid))
+            cid_s = cid[order]
+            z_s = band[order, 2]
+            uniq_c, first_idx, counts = np.unique(cid_s, return_index=True, return_counts=True)
+            p12_idx = first_idx + (counts * 0.12).astype(np.int64)
+            cell_gnd = np.full(ch * cw, np.inf, dtype=np.float32)
+            cell_gnd[uniq_c] = z_s[p12_idx]
+            g2d = cell_gnd.reshape(ch, cw)
+            pad = np.pad(g2d, 1, mode="edge")
+            neighbors = np.stack([pad[j:j + ch, i:i + cw] for j in range(3) for i in range(3)])
+            neighbors.sort(axis=0)
+            ranks = np.sum(np.isfinite(neighbors), axis=0) // 4
+            ref_z = np.clip(neighbors[ranks[cgy, cgx], cgy, cgx], z_floor - 0.45, z_floor + 0.45)
+            rel_z = band[:, 2] - ref_z
+            body_pts = band[(rel_z >= lo_h) & (rel_z <= hi_h)]
+        else:
+            body_pts = sub[:0]
+        total = int(len(body_pts))
+        if total > max_points:
+            stride = max(1, total // max_points)
+            body_pts = body_pts[::stride]
+        obs_pts = body_pts
+        gnd_pts = body_pts[:0]
+        rendered = int(len(obs_pts))
+    else:
+        if total > max_points:
+            stride = max(1, total // max_points)
+            sub = sub[::stride]
+        is_obs = (sub[:, 2] >= z_floor + 0.25) & (sub[:, 2] <= z_floor + 0.90)
+        obs_pts = sub[is_obs]
+        gnd_pts = sub[~is_obs]
+        rendered = int(len(sub))
 
     return {
         "ground_xy": np.round(gnd_pts[:, :2], 3).ravel().tolist(),
@@ -1828,7 +1923,8 @@ def extract_slice_payload(points, z_min, z_max, z_floor=None, max_points=35000):
             "z_floor": round(float(z_floor), 3),
         },
         "total_in_slice": total,
-        "rendered_points": int(len(sub)),
+        "rendered_points": rendered,
+        "view_mode": view_mode,
     }
 
 
@@ -3479,7 +3575,18 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                     z_max = float(qs.get("z_max", [default_layer["z_max"]])[0])
                     z_floor_raw = qs.get("z_floor", [None])[0]
                     z_floor = float(z_floor_raw) if z_floor_raw not in (None, "", "null") else None
-                    payload = extract_slice_payload(app_state.points, z_min, z_max, z_floor=z_floor)
+                    view_mode = str(qs.get("view_mode", ["full"])[0] or "full").strip().lower()
+                    body_lo = float(qs.get("body_lo", ["0.40"])[0])
+                    body_hi = float(qs.get("body_hi", ["0.60"])[0])
+                    payload = extract_slice_payload(
+                        app_state.points,
+                        z_min,
+                        z_max,
+                        z_floor=z_floor,
+                        view_mode=view_mode,
+                        body_lo=body_lo,
+                        body_hi=body_hi,
+                    )
                 self._send_json(payload)
                 return
 

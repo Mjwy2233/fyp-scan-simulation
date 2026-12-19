@@ -2,6 +2,7 @@
 
 本目录对应 `ros2-m20pro-deploy`。现场请从[操作手册](OPERATION_MANUAL.md)开始，已有部署需全量编译。旧图示例路线未通过当前通道检查。
 
+- [现场一键部署与桌面控制台指南（免 WSL / 双击网页总控）](docs/M20_FIELD_DEPLOY.md)
 - [系统架构与变更](docs/ARCHITECTURE.md)含三张链路图、传感器与执行话题、障碍记忆、换轨和 RK3588 线程分组。
 - [现场复测记录](M20_FIELD_UPDATE.md)列出仿真条件、误差和待实测项目。
 - [历史交接](SUPERVISOR_HANDOVER.md)、[三阶段记录](FIELD_TEST_3STAGE_PLAN.md)和[早期部署方案](DEPLOYMENT_PLAN.md)供追溯。以下保留上游 ROS 2 项目说明。

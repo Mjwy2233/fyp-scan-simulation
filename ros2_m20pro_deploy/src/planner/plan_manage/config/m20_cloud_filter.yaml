@@ -18,8 +18,9 @@ base_link_cloud_filter:
 
     input_qos_best_effort: true
     output_qos_reliable: true
-    # 若容器与 M20 PTP 时钟未对齐，可临时设为 true 重打戳至本机时间
-    restamp_to_now: false
+    # 重打戳至 GOS 本机单调时钟：消除原厂 rsdriver 双雷达合并帧头 120~290ms 扫描起始滞后与偶发重复戳
+    # （仅影响规划与避障过滤点云；Super-LIO 仍直收原始 /LIDAR/POINTS 逐点去畸变时间戳）
+    restamp_to_now: true
 
     min_range: 0.22
     max_range: 30.0
@@ -34,5 +35,6 @@ base_link_cloud_filter:
     pub_queue_depth: 2
     enable_self_filter: true
     # base_link 系裁剪盒 [x_min, y_min, z_min] .. [x_max, y_max, z_max] (m)
-    self_filter_min: [-0.46, -0.30, -0.38]
-    self_filter_max: [0.46, 0.30, 0.25]
+    # 适配加装机载负载后更大机身：在原机身上向外扩展 0.20 m（上方扩至 +0.55 m），保留脚下地面 (z < -0.38 m)
+    self_filter_min: [-0.66, -0.50, -0.38]
+    self_filter_max: [0.66, 0.50, 0.55]

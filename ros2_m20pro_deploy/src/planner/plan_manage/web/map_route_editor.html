@@ -1111,6 +1111,15 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
               适配视角
             </button>
+            <button class="tool-btn active" id="btnBodySlice" onclick="toggleBodySliceMode()" title="仅显示机器狗机身高度切片，避免管廊天花板/管线重叠">
+              机身切片
+            </button>
+            <div class="yaw-inline" id="bodySliceWrap" style="display:flex;gap:3px;align-items:center;" title="相对局部地面的机身切片高度范围 (m)">
+              <input id="bodySliceLo" type="number" step="0.05" value="0.40" style="width:46px;" onchange="onBodySliceRangeChange()" />
+              <span>~</span>
+              <input id="bodySliceHi" type="number" step="0.05" value="0.60" style="width:46px;" onchange="onBodySliceRangeChange()" />
+              <span>m</span>
+            </div>
           </div>
 
           <div class="float-bar rviz-bar" id="toolBar3D">
@@ -1439,6 +1448,8 @@
 // ==============================================================================
 // 1. 全局状态模型 (v2)
 // ==============================================================================
+const HIDE_STAIRWELL_UI = true; // 当前平层场景暂时隐藏楼梯间功能；后续调楼梯时改为 false 即可恢复
+
 const state = {
   online: false,           // 后端 ROS 2 桥接是否在线
   runMode: "sim",          // "sim" | "real"
@@ -1455,6 +1466,9 @@ const state = {
   activeLayerId: null,
   activeZoneId: null,
   markingPortalSide: "lower",
+  sliceViewMode: "body",   // "body" (仅机身高度 0.40~0.60m) | "full" (完整楼层切片)
+  bodySliceLo: 0.40,
+  bodySliceHi: 0.60,
   slice: { ground_xy: [], obs_xy: [], bounds: { x_min: -5, x_max: 5, y_min: -5, y_max: 5 } },
   cloud3d: null,           // { xyz: Float32Array, count, bounds }
   tool: "floor_path",      // "floor_path" | "goal" | "portal" | "box" | "pose"
@@ -1560,11 +1574,13 @@ function getActiveZone() {
   return state.stairwellZones.find(z => z.id === state.activeZoneId) || state.stairwellZones[0] || null;
 }
 function zonesForCurrentFloor() {
+  if (HIDE_STAIRWELL_UI) return [];
   const lyr = getActiveLayer();
   if (lyr.kind !== "floor") return state.stairwellZones;
   return state.stairwellZones.filter(z => z.from_floor === lyr.id || z.to_floor === lyr.id);
 }
 function portalsForCurrentFloor() {
+  if (HIDE_STAIRWELL_UI) return [];
   const lyr = getActiveLayer();
   if (lyr.kind !== "floor") return [];
   const out = [];
@@ -1738,7 +1754,7 @@ function renderFloorUI() {
   btn3d.onclick = () => switchTo3DView();
   bar.appendChild(btn3d);
 
-  if (state.storyHeights.length) {
+  if (!HIDE_STAIRWELL_UI && state.storyHeights.length) {
     const div = document.createElement("span");
     div.className = "dh-divider";
     bar.appendChild(div);
@@ -1847,6 +1863,13 @@ function renderZoneUI() {
   const body = document.getElementById("zoneEditorBody");
   const quickBox = document.getElementById("zoneQuickSummary");
   sel.innerHTML = "";
+
+  if (HIDE_STAIRWELL_UI) {
+    noNotice.style.display = "none";
+    body.style.display = "none";
+    quickBox.style.display = "none";
+    return;
+  }
 
   if (!state.stairwellZones.length) {
     noNotice.style.display = "block";
@@ -3063,9 +3086,32 @@ async function switchTo3DView() {
   rvizEngine.render();
 }
 
+function toggleBodySliceMode() {
+  state.sliceViewMode = state.sliceViewMode === "body" ? "full" : "body";
+  const btn = document.getElementById("btnBodySlice");
+  const wrap = document.getElementById("bodySliceWrap");
+  if (btn) {
+    btn.classList.toggle("active", state.sliceViewMode === "body");
+    btn.textContent = state.sliceViewMode === "body" ? "机身切片" : "全层视图";
+  }
+  if (wrap) wrap.style.display = state.sliceViewMode === "body" ? "flex" : "none";
+  loadMapSlice();
+}
+
+function onBodySliceRangeChange() {
+  const loEl = document.getElementById("bodySliceLo");
+  const hiEl = document.getElementById("bodySliceHi");
+  const lo = parseFloat(loEl ? loEl.value : "0.40");
+  const hi = parseFloat(hiEl ? hiEl.value : "0.60");
+  if (Number.isFinite(lo)) state.bodySliceLo = lo;
+  if (Number.isFinite(hi)) state.bodySliceHi = hi;
+  if (state.sliceViewMode === "body") loadMapSlice();
+}
+
 async function loadMapSlice() {
   const layer = getActiveLayer();
-  const qs = `z_min=${encodeURIComponent(layer.z_min)}&z_max=${encodeURIComponent(layer.z_max)}&z_floor=${encodeURIComponent(layer.z_floor)}`;
+  const mode = (layer.kind === "floor" && state.sliceViewMode === "body") ? "body" : "full";
+  const qs = `z_min=${encodeURIComponent(layer.z_min)}&z_max=${encodeURIComponent(layer.z_max)}&z_floor=${encodeURIComponent(layer.z_floor)}&view_mode=${encodeURIComponent(mode)}&body_lo=${encodeURIComponent(state.bodySliceLo)}&body_hi=${encodeURIComponent(state.bodySliceHi)}`;
   state.slice = await apiGet(`/api/map_slice?${qs}`);
   drawMap();
 }
@@ -4793,7 +4839,33 @@ async function pollLiveTick() {
   }
 }
 
+function applyStairwellUiVisibility() {
+  if (!HIDE_STAIRWELL_UI) return;
+  for (const id of ["toolPortal", "toolBox", "tabStairInfo", "panelStairInfo", "zoneQuickSummary"]) {
+    const el = document.getElementById(id);
+    if (el) el.style.display = "none";
+  }
+  const tabFloor = document.getElementById("tabFloorInfo");
+  if (tabFloor && tabFloor.parentElement) {
+    tabFloor.parentElement.style.display = "none";
+    const card = tabFloor.closest("section.side-card");
+    if (card) {
+      const title = card.querySelector(".sc-title");
+      if (title) title.innerHTML = '楼层信息 <span>(FLOOR INFO)</span>';
+    }
+  }
+  document.querySelectorAll(".map-legend .leg-item").forEach(el => {
+    const txt = el.textContent || "";
+    if (txt.includes("楼梯间") || txt.includes("楼梯口")) el.style.display = "none";
+  });
+  const btnConn = document.querySelector('button[onclick="connectFloorPaths()"]');
+  if (btnConn) btnConn.textContent = "🔗 生成平层路径 (自动规划 2D A*)";
+  const valSub = document.querySelector("#validationBanner .val-sub");
+  if (valSub) valSub.textContent = "在当前平层点击选点后点“生成平层路径”即可自动规划";
+}
+
 async function init() {
+  applyStairwellUiVisibility();
   const st = await apiGet("/api/state");
   state.online = !!st.online;
   state.runMode = state.online ? "real" : "sim";
@@ -4837,7 +4909,7 @@ async function init() {
   await loadMapSlice();
   resizeCanvases();
   resetView();
-  silentAutoPlanAllReadyZones();
+  if (!HIDE_STAIRWELL_UI) silentAutoPlanAllReadyZones();
 
   // 高频轻量闭环轮询 (~12.5 Hz 仿真流 / 在线 ROS 2 实时遥测)
   setInterval(pollLiveTick, 80);

@@ -57,9 +57,9 @@ public:
     pub_queue_depth_ = std::max(1, static_cast<int>(declare_parameter<int>("pub_queue_depth", 2)));
     enable_self_filter_ = declare_parameter<bool>("enable_self_filter", true);
     self_filter_min_ = declare_parameter<std::vector<double>>(
-        "self_filter_min", {-0.46, -0.30, -0.38});
+        "self_filter_min", {-0.66, -0.50, -0.38});
     self_filter_max_ = declare_parameter<std::vector<double>>(
-        "self_filter_max", {0.46, 0.30, 0.25});
+        "self_filter_max", {0.66, 0.50, 0.55});
 
     seen_voxels_.reserve(16384);
 

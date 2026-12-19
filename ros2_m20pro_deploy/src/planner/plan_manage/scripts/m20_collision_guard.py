@@ -49,6 +49,7 @@ class CollisionGuard:
         self.extra_hits = 0
         self.zone_id = None
         self.stamp = None
+        self._stale_stamp_streak = 0
         self.fault = "waiting_cloud"
 
     def update_pose(self, xyz, yaw, quaternion=None, stamp=None):
@@ -107,8 +108,11 @@ class CollisionGuard:
             self.fault = "cloud_stamp"
             return
         if self.stamp is not None and stamp <= self.stamp:
-            self.fault = "cloud_not_advancing"
+            self._stale_stamp_streak += 1
+            if self._stale_stamp_streak >= 3:
+                self.fault = "cloud_not_advancing"
             return
+        self._stale_stamp_streak = 0
         self.stamp = stamp
         self.fault = ""
         self.confirmed = None
