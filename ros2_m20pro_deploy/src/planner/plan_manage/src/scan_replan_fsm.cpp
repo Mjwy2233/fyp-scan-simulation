@@ -51,6 +51,14 @@ namespace scan_planner
     emergency_time_ = load_parameter<double>(node_, "fsm.emergency_time", 1.0);
     collision_replan_sec_ = load_parameter<double>(node_, "fsm.collision_replan_sec", 0.0);
     grade_speed_ = load_parameter<double>(node_, "fsm.grade_speed", 0.0);
+    stair_up_vx_ = load_parameter<double>(node_, "fsm.stair_up_vx", 0.0);
+    if (!(stair_up_vx_ >= 0. && stair_up_vx_ <= .70))
+      throw std::invalid_argument("Invalid stair ascent speed");
+    if (ordered_route_ && stair_up_vx_ > 0.)
+      climb_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
+          "/m20/climb_ready", 1, [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
+            climb_ready_until_ = msg->data ? node_->now().seconds()+.25 : -1.;
+          });
     bend_yaw_limit_ = load_parameter<double>(node_, "fsm.bend_yaw_limit", 0.0);
     if (collision_replan_sec_ > 0.0 && collision_replan_sec_ < emergency_time_)
       throw std::invalid_argument("Collision replan time must cover the emergency stop window");
@@ -1083,7 +1091,7 @@ namespace scan_planner
 
   bool SCANReplanFSM::tryOrderedSpline()
   {
-    const double length = std::min(planning_horizon_, route_.remaining());
+    double length = std::min(planning_horizon_, route_.remaining());
     const double window = std::clamp(self_double_cylinder_offset_, .15, .35);
     const auto& limits = planner_manager_->pp_;
     const bool graded = grade_speed_ > 0. && route_.gradedLeg(length);
@@ -1101,11 +1109,30 @@ namespace scan_planner
     const double v = std::min({limits.max_vel_, .90*bend_yaw_limit_/k, std::sqrt(limits.max_acc_/k),
                                graded ? grade_speed_ : limits.max_vel_});
     if (v < .15) return false;  // below the chassis dead zone
-    const double v0 = std::clamp(start_vel_.dot(tangent), 0., planner_manager_->pp_.max_vel_);
-    const double v1 = length >= route_.remaining() - 1e-4 ? 0. : v;
-    const double dist = length - from;
-    const double duration = dist / v + (std::max(0., v - v0) + (v - v1)) /
-                            (2. * planner_manager_->pp_.max_acc_);
+    double v0 = std::clamp(start_vel_.dot(tangent), 0., limits.max_vel_);
+    double v1 = length >= route_.remaining() - 1e-4 ? 0. : v;
+    double dist = length - from;
+    ClimbProfile profile{};
+    bool climbing = false;
+    if (graded && node_->now().seconds() <= climb_ready_until_ && stair_up_vx_ > grade_speed_)
+    {
+      double scale = 1.;
+      const double room = route_.straightAscent(scale)-from-window;
+      const double initial = std::max(0., start_vel_.dot(tangent));
+      // Only an observed, straight ascent. Do not increase max_vel for
+      // SCAN detours, ordinary flat segments, descent or a switchback.
+      if (room >= .80 && profile.plan(std::min(dist, room), room, initial,
+                                     stair_up_vx_*scale, v, limits.max_acc_))
+      {
+        climbing = true;
+        dist = profile.distance;
+        length = from+dist;
+        v0 = profile.start;
+        v1 = profile.finish;
+      }
+    }
+    const double duration = climbing ? profile.duration :
+        dist / v + (std::max(0., v - v0) + (v - v1)) / (2.*limits.max_acc_);
     if (!std::isfinite(duration) || duration > 20. || std::max(v0,v1)*duration > 2.8*dist)
       return false;
     const int n = std::max(6, static_cast<int>(std::ceil(duration / 0.33)));
@@ -1114,7 +1141,7 @@ namespace scan_planner
     for (int i = 0; i <= n; ++i)
     {
       const double u = i / double(n);
-      const double s = dist * u*u*(3. - 2.*u) +
+      const double s = climbing ? profile.at(u*duration) : dist * u*u*(3. - 2.*u) +
                        duration * u*(1.-u) * (v0*(1.-u) - v1*u);
       const double b = std::clamp(s / 0.60, 0., 1.);
       controls.col(i+1) = pt(from + s) + bias * (1. - b*b*(3. - 2.*b));
@@ -1130,7 +1157,7 @@ namespace scan_planner
     if (!planner_manager_->tryReferenceSpline(curve)) return false;
     local_target_pt_ = pt(length);
     RCLCPP_INFO(node_->get_logger(), "M20 reference %s %.2fm, %.2fs, curvature %.2f, cruise %.2f",
-                graded ? "grade" : "bend", dist, duration, k, v);
+                climbing ? "ascent" : (graded ? "grade" : "bend"), dist, duration, k, climbing ? profile.peak : v);
     return true;
   }
 

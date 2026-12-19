@@ -224,3 +224,38 @@ TEST(M20Grid, RayStopsAtLandingVoxelEvenWithNearIntegerRoundoff)
 }
 
 }  // namespace
+
+TEST(M20Route, ClimbEndsAtLandingAndIgnoresDescendingFlight)
+{
+  scan_planner::M20Route route;
+  std::vector<Eigen::Vector3d> pts{{0.,0.,0.},{1.,0.,.5},{3.,0.,1.5},{3.,1.,1.5},{0.,1.,3.}};
+  double scale = 0.;
+  route.reset(pts, 0.);
+  EXPECT_NEAR(route.straightAscent(scale), 3.*std::sqrt(1.25), 1e-6);
+  EXPECT_NEAR(scale, std::sqrt(1.25), 1e-6);
+  std::reverse(pts.begin(), pts.end());
+  route.reset(pts, 0.);
+  EXPECT_DOUBLE_EQ(route.straightAscent(scale), 0.);
+}
+
+TEST(M20Route, ClimbPreservesSpliceAndBrakesBeforeTurn)
+{
+  scan_planner::ClimbProfile profile{};
+  EXPECT_FALSE(profile.plan(.7, .7, .95, .78, .22, .40));
+  ASSERT_TRUE(profile.plan(2.9, 2.9, .20, .78, .22, .40));
+  EXPECT_DOUBLE_EQ(profile.peak, .78);
+  EXPECT_DOUBLE_EQ(profile.finish, .22);
+  EXPECT_NEAR(profile.at(0.), 0., 1e-6);
+  EXPECT_NEAR(profile.at(profile.duration), 2.9, 1e-6);
+  const double dt = profile.duration / 500.;
+  double v = profile.start;
+  for (int i = 1; i <= 500; ++i)
+  {
+    const double next = (profile.at(i*dt) - profile.at((i-1)*dt))/dt;
+    EXPECT_GE(next, 0.);
+    EXPECT_LE(next, .780001);
+    EXPECT_LE(std::abs(next-v), .40*dt + 1e-6);
+    v = next;
+  }
+  EXPECT_NEAR(v, profile.finish, .40*dt);
+}

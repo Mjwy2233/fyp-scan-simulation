@@ -1,0 +1,81 @@
+suite,trial,args,case,width,middle,steps,contacts,uneven,up_vx,pitch,height_bias,obstacle,late,ok,planner,status,crossed,entries,first_vx,second_vx,deck_vx,first_cruise,second_cruise,peak_vx,guard_mm,obstacle_mm,held,max_x,final_error,joins,max_dp,max_dv,seconds
+base,1,1 --uneven,up,1.4,1.0,False,False,True,,,,,,False,STALLED,stalled_or_blocked,True,1,,,,,,,65.5,,116,4.474,3.32,19,0.0027,0.0007,67.28
+base,2,1.2 --uneven,up,1.4,1.2,False,False,True,,,,,,False,STALLED,stalled_or_blocked,True,1,,,,,,,184.9,,119,4.558,3.313,19,0.0057,0.0021,68.09
+base,3,1.6 --uneven,up,1.4,1.6,False,False,True,,,,,,False,STALLED,stalled_or_blocked,True,1,,,,,,,278.6,,116,4.724,3.317,19,0.0039,0.0008,69.07
+base,4,2 --uneven,up,1.4,2.0,False,False,True,,,,,,False,STALLED,stalled_or_blocked,True,1,,,,,,,272.1,,116,4.922,3.306,20,0.0017,0.0005,71.8
+base,5,1.4 --uneven,up,1.4,1.4,False,False,True,,,,,,False,STALLED,stalled_or_blocked,True,1,,,,,,,265.0,,114,4.643,3.323,19,0.0019,0.0005,69.33
+base,6,1.2 --width 1.2 --uneven,up,1.2,1.2,False,False,True,,,,,,False,STALLED,stalled_or_blocked,True,1,,,,,,,157.5,,119,4.533,3.319,18,0.0016,0.0003,66.65
+base,7,1.6 --width 1 --uneven,up,1.0,1.6,False,False,True,,,,,,True,REACHED,goal_reached,True,1,,,,,,,34.1,,1,4.701,0.032,22,0.0036,0.0003,73.16
+base,8,1.2 --width 1 --uneven,up,1.0,1.2,False,False,True,,,,,,True,REACHED,goal_reached,True,1,,,,,,,42.4,,4,4.507,0.033,21,0.0033,0.0008,71.04
+fast,1,1.2 --uneven --up-vx 0.70,up,1.4,1.2,False,False,True,0.7,,0.0,,,False,STALLED,stalled_or_blocked,False,1,,,0.0,,,0.7,370.0,,119,3.042,4.432,8,0.0041,0.0013,28.24
+fast,2,1.6 --steps --up-vx 0.70,up,1.4,1.6,True,False,False,0.7,,0.0,,,False,REOBSERVING,stalled_or_blocked,False,1,,,0.0,,,0.7,370.0,,140,3.064,4.45,8,0.0016,0.0007,28.44
+fast,3,1.2 --width 1 --steps --up-vx 0.70,up,1.0,1.2,True,False,False,0.7,,0.0,,,False,STALLED,stalled_or_blocked,False,1,,,0.0,,,0.7,170.0,,121,3.028,4.3,8,0.0039,0.0018,28.37
+fast,4,1.6 --width 1 --uneven --up-vx 0.70,up,1.0,1.6,False,False,True,0.7,,0.0,,,False,STALLED,stalled_or_blocked,False,1,,,0.0,,,0.7,170.0,,120,3.034,4.306,8,0.0004,0.0002,28.37
+fast,5,1.2 --steps --contacts --up-vx 0.70,up,1.4,1.2,True,True,False,0.7,,0.0,,,False,REOBSERVING,stalled_or_blocked,False,1,,,0.0,,,0.7,370.0,,139,3.089,4.469,8,0.007,0.0034,28.57
+fast,6,1.6 --steps --obstacle box --up-vx 0.70,up,1.4,1.6,True,False,False,0.7,,0.0,box,,True,STALLED,stalled_or_blocked,False,1,,,0.0,,,0.444,16.6,38.8,130,2.15,3.943,6,0.1186,0.1382,33.13
+fast,7,1.6 --steps --obstacle post --up-vx 0.70,up,1.4,1.6,True,False,False,0.7,,0.0,post,,True,BLOCKED,stalled_or_blocked,False,1,,,0.0,,,0.296,370.0,1006.5,9,1.184,3.746,2,0.0045,0.0015,25.66
+fast,8,1.6 --steps --obstacle person --up-vx 0.70,up,1.4,1.6,True,False,False,0.7,,0.0,person,,True,BLOCKED,stalled_or_blocked,False,1,,,0.0,,,0.322,370.0,1045.6,10,1.144,3.728,2,0.0044,0.0015,25.53
+brake,1,1.2 --uneven --up-vx 0.70,up,1.4,1.2,False,False,True,0.7,,0.0,,,False,STALLED,stalled_or_blocked,True,1,0.7,0.688,0.15,7,0,0.7,198.9,,145,4.552,3.428,18,0.0072,0.0021,52.94
+brake,2,1.6 --steps --up-vx 0.70,up,1.4,1.6,True,False,False,0.7,,0.0,,,False,STALLED,stalled_or_blocked,True,1,0.7,0.689,0.183,8,0,0.7,286.6,,144,4.716,3.074,20,0.0067,0.002,55.2
+brake,3,1.2 --width 1 --steps --up-vx 0.70,up,1.0,1.2,True,False,False,0.7,,0.0,,,True,REACHED,goal_reached,True,1,0.7,0.679,0.15,7,0,0.7,52.6,,24,4.494,0.055,21,0.0096,0.0027,51.57
+brake,4,1.6 --width 1 --uneven --up-vx 0.70,up,1.0,1.6,False,False,True,0.7,,0.0,,,True,REACHED,goal_reached,True,1,0.7,0.685,0.266,7,0,0.7,50.5,,16,4.699,0.057,22,0.0002,0.0001,52.99
+brake,5,1.2 --steps --contacts --up-vx 0.70,up,1.4,1.2,True,True,False,0.7,,0.0,,,False,STALLED,stalled_or_blocked,True,1,0.7,0.63,0.15,7,0,0.7,188.2,,141,4.554,3.146,19,0.0062,0.0014,53.81
+brake,6,1.6 --steps --obstacle box --up-vx 0.70,up,1.4,1.6,True,False,False,0.7,,0.0,box,,True,STALLED,stalled_or_blocked,False,1,0.499,0.0,0.0,0,0,0.499,176.7,315.8,122,1.859,3.875,5,0.0238,0.0071,28.87
+brake,7,1.6 --steps --obstacle post --up-vx 0.70,up,1.4,1.6,True,False,False,0.7,,0.0,post,,True,BLOCKED,stalled_or_blocked,False,1,0.4,0.0,0.0,0,0,0.4,370.0,1032.6,7,1.157,3.734,2,0.0044,0.0015,24.51
+brake,8,1.6 --steps --obstacle person --up-vx 0.70,up,1.4,1.6,True,False,False,0.7,,0.0,person,,True,BLOCKED,stalled_or_blocked,False,1,0.399,0.0,0.0,0,0,0.399,370.0,1036.0,7,1.154,3.732,2,0.0049,0.0015,25.6
+verified,1,1 --uneven --up-vx .70,up,1.4,1.0,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,7,4,0.7,74.7,,0,4.468,0.034,22,0.0066,0.0032,51.04
+verified,2,1.2 --uneven --up-vx .70,up,1.4,1.2,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,8,4,0.7,194.7,,0,4.55,0.041,22,0.0074,0.0034,51.46
+verified,3,1.6 --uneven --up-vx .70,up,1.4,1.6,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,8,2,0.7,287.8,,0,4.718,0.08,22,0.0071,0.0038,56.09
+verified,4,2 --uneven --up-vx .70,up,1.4,2.0,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,7,4,0.7,279.3,,0,4.919,0.066,23,0.0162,0.0066,55.77
+verified,5,1.4 --uneven --up-vx .70,up,1.4,1.4,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,7,4,0.7,282.3,,0,4.64,0.054,23,0.0068,0.0095,54.97
+verified,6,1.2 --width 1.2 --uneven --up-vx .70,up,1.2,1.2,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,6,3,0.7,169.8,,0,4.528,0.065,21,0.0043,0.0027,52.89
+verified,7,1.6 --width 1 --uneven --up-vx .70,up,1.0,1.6,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,8,7,0.7,69.0,,0,4.702,0.034,22,0.0059,0.0011,51.08
+verified,8,1.2 --width 1 --uneven --up-vx .70,up,1.0,1.2,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,7,7,0.7,76.5,,0,4.497,0.047,21,0.0023,0.001,48.2
+verified,9,1 --uneven,up,1.4,1.0,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,63.4,,0,4.474,0.032,22,0.003,0.0011,72.44
+verified,10,1.2 --uneven,up,1.4,1.2,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,187.4,,0,4.557,0.034,22,0.0007,0.0002,73.18
+verified,11,1.6 --uneven,up,1.4,1.6,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,233.9,,0,4.722,0.031,22,0.0027,0.0007,74.81
+verified,12,2 --uneven,up,1.4,2.0,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,236.0,,0,4.923,0.033,23,0.0053,0.0014,77.6
+verified,13,1.4 --uneven,up,1.4,1.4,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,254.1,,0,4.644,0.031,22,0.0021,0.0006,74.19
+verified,14,1.2 --width 1.2 --uneven,up,1.2,1.2,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,154.4,,0,4.536,0.023,22,0.0043,0.0016,71.82
+verified,15,1.6 --width 1 --uneven,up,1.0,1.6,False,False,True,0.0,0.0,0.0,,False,False,STALLED,stalled_or_blocked,True,1,0.15,0.15,0.15,0,0,0.15,51.9,,115,4.701,1.531,22,0.0008,0.0003,79.18
+verified,16,1.2 --width 1 --uneven,up,1.0,1.2,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,53.3,,0,4.505,0.031,21,0.0016,0.0005,70.52
+finalslow,1,1 --uneven,up,1.4,1.0,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,71.2,,0,4.473,0.007,22,0.0023,0.0008,72.39
+finalslow,2,1.2 --uneven,up,1.4,1.2,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,183.2,,0,4.559,0.007,22,0.0037,0.0006,73.13
+finalslow,3,1.6 --uneven,up,1.4,1.6,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,281.3,,0,4.723,0.009,23,0.002,0.0004,74.77
+finalslow,4,2 --uneven,up,1.4,2.0,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,272.1,,1,4.923,0.03,23,0.0031,0.0008,77.49
+finalslow,5,1.4 --uneven,up,1.4,1.4,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,267.0,,0,4.642,0.023,22,0.0015,0.0004,74.09
+finalslow,6,1.2 --width 1.2 --uneven,up,1.2,1.2,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,162.4,,0,4.534,0.027,22,0.0016,0.0006,71.66
+finalslow,7,1.6 --width 1 --uneven,up,1.0,1.6,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,56.3,,1,4.702,0.004,22,0.003,0.0007,73.06
+finalslow,8,1.2 --width 1 --uneven,up,1.0,1.2,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,57.4,,0,4.504,0.026,21,0.0029,0.0007,70.34
+finalup,1,1 --uneven --up-vx .70,up,1.4,1.0,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.697,0.15,7,4,0.7,69.4,,0,4.468,0.036,22,0.0049,0.0021,51.05
+finalup,2,1.2 --uneven --up-vx .70,up,1.4,1.2,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.694,0.15,7,4,0.7,188.6,,0,4.553,0.036,22,0.0064,0.0036,51.7
+finalup,3,1.6 --uneven --up-vx .70,up,1.4,1.6,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,8,3,0.7,295.2,,0,4.716,0.065,22,0.0097,0.0062,53.01
+finalup,4,2 --uneven --up-vx .70,up,1.4,2.0,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.699,0.15,8,6,0.7,281.6,,0,4.919,0.067,23,0.0075,0.0023,55.98
+finalup,5,1.4 --uneven --up-vx .70,up,1.4,1.4,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,7,4,0.7,280.7,,0,4.641,0.033,22,0.0067,0.0028,54.48
+finalup,6,1.2 --width 1.2 --uneven --up-vx .70,up,1.2,1.2,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.698,0.15,7,3,0.7,167.5,,0,4.526,0.066,21,0.0097,0.0007,51.45
+finalup,7,1.6 --width 1 --uneven --up-vx .70,up,1.0,1.6,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,8,6,0.7,68.9,,0,4.698,0.049,22,0.0036,0.0017,51.25
+finalup,8,1.2 --width 1 --uneven --up-vx .70,up,1.0,1.2,False,False,True,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,8,7,0.7,77.3,,0,4.497,0.051,21,0.0051,0.0022,49.47
+finalmatrix,1,1.2 --steps --pitch 23 --up-vx .70,up,1.4,1.2,True,False,False,0.7,23.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.699,0.15,7,2,0.7,190.4,,0,4.553,0.039,22,0.0097,0.0025,51.6
+finalmatrix,2,1.2 --width 1 --steps --pitch 25 --contacts --up-vx .70,up,1.0,1.2,True,True,False,0.7,25.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.67,0.15,8,0,0.7,79.3,,0,4.497,0.037,21,0.0072,0.0038,53.83
+finalmatrix,3,1.6 --uneven --pitch 15 --up-vx .70,up,1.4,1.6,False,False,True,0.7,15.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,8,5,0.7,292.8,,0,4.716,0.076,22,0.0038,0.0018,53.08
+finalmatrix,4,1.6 --steps --pitch 23 --down --up-vx .70,down,1.4,1.6,True,False,False,0.7,23.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,273.1,,0,4.724,0.025,23,0.0056,0.0005,74.64
+finalmatrix,5,1.6 --steps --pitch 23 --obstacle box --late --up-vx .70,up,1.4,1.6,True,False,False,0.7,23.0,0.0,box,True,True,STALLED,stalled_or_blocked,False,1,0.577,0.0,0.0,0,0,0.577,253.5,292.7,118,1.887,3.893,5,0.0001,0.0001,29.83
+finalmatrix,6,1.6 --steps --pitch 23 --obstacle post --late --up-vx .70,up,1.4,1.6,True,False,False,0.7,23.0,0.0,post,True,True,STALLED,stalled_or_blocked,False,1,0.564,0.0,0.0,0,0,0.564,370.0,546.0,0,1.644,3.848,4,0.0001,0.0,26.42
+finalmatrix,7,1.6 --steps --pitch 23 --obstacle person --late --up-vx .70,up,1.4,1.6,True,False,False,0.7,23.0,0.0,person,True,True,STALLED,stalled_or_blocked,False,1,0.561,0.0,0.0,0,0,0.561,370.0,541.1,0,1.649,3.851,5,0.0049,0.0029,26.36
+finalmatrix,8,1.6 --steps --pitch 23 --obstacle low --late --up-vx .70,up,1.4,1.6,True,False,False,0.7,23.0,0.0,low,True,True,STALLED,stalled_or_blocked,False,1,0.675,0.0,0.0,0,0,0.675,370.0,497.3,120,1.913,3.919,5,0.0023,0.0014,26.68
+finalmatrix,9,1.6 --steps --up-vx .30,up,1.4,1.6,True,False,False,0.3,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.3,0.3,0.15,0,0,0.3,282.5,,0,4.72,0.023,23,0.0018,0.0004,59.52
+finalmatrix,10,1.6 --steps --up-vx .45,up,1.4,1.6,True,False,False,0.45,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.45,0.45,0.15,0,0,0.45,287.3,,0,4.718,0.031,23,0.0062,0.0012,55.31
+finalmatrix,11,1.6 --steps --up-vx .55,up,1.4,1.6,True,False,False,0.55,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.55,0.544,0.15,0,0,0.55,294.0,,1,4.716,0.023,23,0.0035,0.0009,54.45
+finalmatrix,12,1.6 --steps --up-vx .70,up,1.4,1.6,True,False,False,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,8,3,0.7,293.8,,1,4.716,0.036,23,0.0078,0.0038,53.52
+finalmatrix,13,1.6 --steps --up-vx .70 --height-bias .04,up,1.4,1.6,True,False,False,0.7,0.0,0.04,,False,True,REACHED,goal_reached,True,1,0.7,0.693,0.15,7,3,0.7,295.2,,0,4.717,0.077,22,0.0003,0.0001,54.28
+finalmatrix,14,1.6 --steps --up-vx .70 --height-bias -.04,up,1.4,1.6,True,False,False,0.7,0.0,-0.04,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,7,4,0.7,295.2,,1,4.718,0.073,22,0.0061,0.0031,53.26
+finalmatrix,15,1.2 --steps --contacts --up-vx .70,up,1.4,1.2,True,True,False,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.7,0.7,0.15,8,5,0.7,197.5,,0,4.552,0.047,22,0.0071,0.0034,51.89
+finalmatrix,16,1.2 --steps --contacts --up-vx .70 --width 1 --down,down,1.0,1.2,True,True,False,0.7,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,55.3,,0,4.505,0.018,21,0.0015,0.0005,70.38
+finalmatrix,17,1.6 --steps --up-vx .70 --obstacle box,up,1.4,1.6,True,False,False,0.7,0.0,0.0,box,False,True,STALLED,stalled_or_blocked,False,1,0.15,0.0,0.0,0,0,0.15,84.8,138.4,119,2.044,3.871,6,0.0163,0.0053,31.77
+finalmatrix,18,1.6 --steps --up-vx .70 --obstacle low,up,1.4,1.6,True,False,False,0.7,0.0,0.0,low,False,True,STALLED,stalled_or_blocked,False,1,0.687,0.0,0.0,0,0,0.687,370.0,500.1,120,1.91,3.917,5,0.002,0.0012,26.78
+finalmatrix,19,1.6 --steps --up-vx .70 --obstacle person,up,1.4,1.6,True,False,False,0.7,0.0,0.0,person,False,True,BLOCKED,stalled_or_blocked,False,1,0.414,0.0,0.0,0,0,0.414,370.0,994.4,0,1.196,3.752,2,0.0044,0.0015,24.72
+finalmatrix,20,1.6 --steps --up-vx .70 --obstacle post,up,1.4,1.6,True,False,False,0.7,0.0,0.0,post,False,True,BLOCKED,stalled_or_blocked,False,1,0.421,0.0,0.0,0,0,0.421,370.0,993.3,0,1.197,3.753,2,0.0048,0.0015,24.81
+finalmatrix,21,1.6 --width 1 --uneven,up,1.0,1.6,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,55.5,,0,4.702,0.006,22,0.0027,0.0001,73.02
+finalmatrix,22,1.6 --width 1 --uneven,up,1.0,1.6,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,52.7,,0,4.701,0.029,22,0.0029,0.0007,73.04
+finalmatrix,23,1.6 --width 1 --uneven,up,1.0,1.6,False,False,True,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,54.1,,0,4.702,0.007,22,0.0013,0.0003,73.04
+finalmatrix,24,1.2 --steps --down --width 1,down,1.0,1.2,True,False,False,0.0,0.0,0.0,,False,True,REACHED,goal_reached,True,1,0.15,0.15,0.15,0,0,0.15,55.3,,0,4.506,0.021,21,0.0022,0.0007,70.48

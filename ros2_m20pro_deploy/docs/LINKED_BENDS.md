@@ -2,6 +2,8 @@
 
 [操作手册](../OPERATION_MANUAL.md#test) · [链路图](ARCHITECTURE.md) · [单个直角弯](CORNER_TESTS.md) · [逐次结果](linked_bends.csv) · [平地脚本](../src/planner/plan_manage/test/sim_m20_passage.py) · [楼梯脚本](../src/planner/plan_manage/test/sim_m20_landing.py)
 
+> 本文保留 `c6267d3` 时的结果。第二段上行的 7 次误停及后续改动见[新版踏面匹配与速度复测](STAIR_TERRAIN.md)。
+
 ## 两个弯之间要留多长
 
 ![两种间距下的网页路线、闭环轨迹和三个时刻的带余量保护框](linked_bends.png)

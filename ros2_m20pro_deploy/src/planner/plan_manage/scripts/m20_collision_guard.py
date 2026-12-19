@@ -5,6 +5,8 @@ import math
 
 import numpy as np
 
+from m20_stair_terrain import rotation_matrix
+
 
 def cloud_xyz(msg):
     """Read the packed output of base_link_cloud_filter, including non-XYZ fields."""
@@ -39,17 +41,63 @@ class CollisionGuard:
         # 40 frames at 10 Hz, and the merged scanner can run faster.
         self.frames = deque()
         self.pose = None
+        self.flights = []
+        self.reach = 0.
+        self.poses = deque(maxlen=64)
+        self.confirmed = None
+        self.matches = 0
+        self.extra_hits = 0
+        self.zone_id = None
         self.stamp = None
         self.fault = "waiting_cloud"
 
-    def update_pose(self, xyz, yaw):
+    def update_pose(self, xyz, yaw, quaternion=None, stamp=None):
         jumped = self.pose is not None and (math.dist(self.pose[:3], xyz) > 0.45 or
                                       abs(math.remainder(yaw - self.pose[3], 2*math.pi)) > 0.45)
         if jumped:
             self.frames.clear()
+            self.poses.clear()
+            self.confirmed = None
             self.fault = "pose_jump"
         self.pose = (*xyz, yaw)
+        if quaternion is not None and stamp is not None:
+            self.poses.append((stamp, self.pose, quaternion))
         return jumped
+
+    def flight_state(self):
+        f = self.confirmed
+        if f is not None and f.zone_id == self.zone_id and f in self.flights:
+            return f.position(self.pose)
+        return None
+
+    def stays_centered(self):
+        """Coast straight only if the current heading stays inside the lane."""
+        state = self.flight_state()
+        if not state:
+            return False
+        x, y, _, angle = state
+        remaining = self.confirmed.length - x
+        end_y = y+math.tan(self.pose[3]-self.confirmed.heading)*remaining
+        return angle < .10 and max(abs(y), abs(end_y)) < .08
+
+    def up_limit(self, now, cruise, slow):
+        state = self.flight_state()
+        if (not state or cruise <= slow or self.health(now) or
+                now-self.frames[-1][0] > .16):
+            return slow
+        x, y, dz, angle = state
+        if x < -.15 or abs(y) > .10 or abs(dz) > .10 or angle > .15:
+            return slow
+        # Return to the slow profile before the landing, even when a local
+        # spline still commands a straight line. Allow for command latency.
+        # Measure from the leading edge, not the centre. Reserve 10 cm
+        # for sampling at the last observed tread and command discretization.
+        if self.reach-x < .80 and self.confirmed.length-x > 1.:
+            return slow
+        room = min(self.confirmed.length, self.reach)-x-.49-.10
+        t = self.reaction + now-self.frames[-1][0]
+        dv = t*self.decel
+        return max(slow, min(cruise, math.sqrt(dv*dv+2*self.decel*max(0., room)+slow**2)-dv))
 
     def observe(self, points, stamp, now, age):
         if self.pose is None or not len(points):
@@ -63,15 +111,43 @@ class CollisionGuard:
             return
         self.stamp = stamp
         self.fault = ""
-        px, py, pz, yaw = self.pose
-        c, s = math.cos(yaw), math.sin(yaw)
-        x, y, z = points.T
-        keep = (x*x + y*y <= 2.0**2) & (z >= -0.35) & (z <= 0.32)
-        x, y, z = x[keep], y[keep], z[keep]
-        # Remember actual hit positions, never a body-relative shadow moving with the robot.
-        world = np.column_stack((px + c*x - s*y, py + s*x + c*y, pz + z))
+        self.confirmed = None
+        self.matches = self.extra_hits = 0
+        pose = self.pose
+        rotation = None
+        synced = False
+        if self.poses:
+            when, pose, q = min(self.poses, key=lambda sample: abs(sample[0]-stamp))
+            synced = abs(when-stamp) <= .05
+            rotation = rotation_matrix(q)
+        if rotation is None:
+            c, s = math.cos(pose[3]), math.sin(pose[3])
+            rotation = np.array([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
+        # Apply pitch and roll before the height gate. A yaw-only transform
+        # writes treads and rails into memory at the wrong height on a slope.
+        local = points @ rotation.T
+        near = (local[:, 0]**2 + local[:, 1]**2 <= 2.**2)
+        local = local[near]
+        world = local + pose[:3]
+        raw = (local[:, 2] >= -.35) & (local[:, 2] <= .32)
+        flight, terrain, extra = None, None, None
+        if synced and self.flights:
+            candidates = [(f, f.position(pose, preview=True)) for f in self.flights]
+            active = [(f, p) for f, p in candidates if p is not None]
+            if len(active) == 1:
+                flight, state = active[0]
+                terrain, extra, confident, self.reach = flight.classify(world, state[0])
+                if confident:
+                    self.confirmed = flight
+                    self.matches = int(terrain.sum())
+                self.extra_hits = int(extra.sum())
+        hits = world[raw]
+        # Keep the unmodified returns for the fallback guard. Never relabel
+        # hits from another flight or an earlier route as known terrain.
+        reduced = hits if self.confirmed is None else world[raw & ~terrain]
+        obstacles = None if extra is None or not extra.any() else world[extra]
         self._expire(now)
-        self.frames.append((now - max(0.0, age), world))
+        self.frames.append((now-max(0., age), hits, flight, reduced, obstacles))
 
     def _expire(self, now):
         while self.frames and now - self.frames[0][0] > self.memory:
@@ -125,10 +201,23 @@ class CollisionGuard:
         # Reproject recent hits in all directions. An obstacle seen only once
         # can move from the front to the blind side while the body turns.
         lower = -0.10 if stair else -0.32
-        wx, wy, wz = np.concatenate([pts for _, pts in self.frames]).T
+        active = self.confirmed if stair and self.flight_state() else None
+        wx, wy, wz = np.concatenate([reduced if active is not None and active is f else raw
+                                   for _, raw, f, reduced, _ in self.frames]).T
         keep = (wz - pz >= lower) & (wz - pz <= 0.28)
-        if np.any(keep):
+        more = [obs for _, _, _, _, obs in self.frames if obs is not None]
+        if np.any(keep) or more:
             dx, dy = wx[keep] - px, wy[keep] - py
+            if more:
+                hits = np.concatenate(more)
+                # Do not creep up to a low obstacle by repeatedly reducing
+                # the speed request after a stop. Retain a 15 cm front gap.
+                if stair and command[0] > 0.:
+                    ax, ay = hits[:, 0]-px, hits[:, 1]-py
+                    front = c*ax + s*ay
+                    if np.any((front >= 0.) & (front < .64) & (np.abs(-s*ax+c*ay) < .33)):
+                        return "obstacle"
+                dx, dy = np.r_[dx, hits[:, 0]-px], np.r_[dy, hits[:, 1]-py]
             x, y = c*dx + s*dy, -s*dx + c*dy
             age = now - self.frames[-1][0]
             if self._swept(x, y, command, age) or (any(measured) and self._swept(x, y, measured, age)):

@@ -23,6 +23,7 @@ public:
   ClosedLoopController() : Node("closed_loop_controller")
   {
     m20_tracking_ = declare_parameter<bool>("m20_tracking", false);
+    fast_ascent_ = m20_tracking_ && declare_parameter<double>("stair_up_vx", 0.0) > .30;
     if (m20_tracking_) {
       hold_sub_ = create_subscription<std_msgs::msg::Bool>(
           "/m20/execution_hold", 1, [this](const std_msgs::msg::Bool::ConstSharedPtr msg) {
@@ -241,7 +242,14 @@ private:
     // Blend back to normal gain at rest rather than inducing a spin.
     const double turn_weight = boost_heading_ ?
         std::clamp(traj_[1].evaluateDeBoorT(t_eval).head<2>().norm() / 0.24, 0., 1.) : 0.;
-    const double gain = (1. + turn_weight) * kp_yaw_;
+    // Correct uphill drift before the rear corner runs out of turning
+    // space at the exit. Keep the ordinary gain on landings and descent.
+    const auto ref_vel = traj_[1].evaluateDeBoorT(t_eval);
+    const double run_speed = ref_vel.head<2>().norm();
+    const double uphill = m20_tracking_ && ref_vel.z() > .18*run_speed
+        ? std::clamp(run_speed/.16, 0., 1.) : 0.;
+    const double fast_up = fast_ascent_ ? std::clamp((run_speed-.30)/.25, 0., 1.) : 0.;
+    const double gain = (1. + turn_weight + uphill*(.85 + .65*fast_up)) * kp_yaw_;
     const double yaw_command = std::clamp(gain * yaw_error, -max_vyaw_, max_vyaw_);
     // Keep the exit threshold above the bridge yaw cutoff (0.22 / 1.5).
     const double align_threshold = (m20_tracking_ && aligning_)
@@ -287,7 +295,14 @@ private:
       if (!allow_reverse_) command.linear.x = std::max(0.0, command.linear.x);
       // Reduce forward speed during alignment, before switching to pure spin.
       const double turn_fraction = std::min(1.0, std::abs(yaw_error) / std::max(0.01, heading_error_threshold_));
-      command.linear.x *= 1.0 - 0.45 * turn_fraction * turn_fraction;
+      // On a fast uphill spline the bridge discards tiny yaw/lateral
+      // corrections. Preserve the requested planar speed inside that
+      // deadband instead of attenuating it twice after a switchback.
+      if (fast_ascent_ && vel_des.z() > .18*vel_des.head<2>().norm() && vel_des.head<2>().norm() > .55 &&
+          command.linear.x > .55 && std::abs(command.linear.y) < .10 && std::abs(yaw_command) < .22)
+        command.linear.x = std::min(max_vx_, vel_world.norm());
+      else
+        command.linear.x *= 1.0 - 0.45 * turn_fraction * turn_fraction;
     }
     command.angular.z = yaw_command;
     if (exec_time_ >= traj_duration_ && pos_error.norm() < finish_dist_)
@@ -307,6 +322,7 @@ private:
   rclcpp::TimerBase::SharedPtr cmd_timer_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr hold_sub_;
   bool boost_heading_{false};
+  bool fast_ascent_{false};
   bool lag_paused_{false}, m20_tracking_{false}, aligning_{false}, bridge_hold_{false};
   bool receive_traj_{false};
   bool have_odom_{false};

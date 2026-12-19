@@ -171,8 +171,31 @@ flowchart TB
 - [网页](../src/planner/plan_manage/scripts/map_route_editor.py) 在载图时建立 2 m 分块索引，最多缓存六个平层栅格。能直连就直连，绕障用 A*、视线拉直和逐段复核的圆角。粗栅格搜索失败时在有限范围用 5 cm 栅格重试，最多扩展 12000 次。平层单弯还用局部 5 cm 栅格复核圆角。保留地面支撑与膨胀半径，细搜索返回的每一段再与障碍点核对实际距离。人工指定的必经点保留。跨层用[楼梯规划](../src/planner/plan_manage/scripts/stairwell_planner.py)，校验楼层交接位置、地面支撑、机身净空和桥接区域。`--route` 走另一个发布器，GOS 脚本检查通道，但缺少网页的在线区域比对。
 - [Mode 3](../src/planner/plan_manage/src/scan_replan_fsm.cpp) 按三维折线推进，向前投影上限 0.85 m，默认前瞻 2.4 m，原 SCAN 求解器在弯道收短目标距离。约每走 0.45 m 刷新，末段避免无效重算。滞后超过 0.18 m 时从实测状态重新接入。新段起点位置、速度偏差上限分别为 0.06 m、0.12 m/s，参考通道水平 0.85 m、高度 0.35 m。无法保证每次加速度连续。没有全局动态换路或行人运动预测。
 - [控制器](../src/planner/plan_manage/src/closed_loop_controller.cpp) 偏航差超过 0.35 rad 原地转向，收至 0.18 rad 内再推进。水平滞后超过 0.14 m 冻结参考进度，约 0.10 m 内恢复。桥接保护独立于规划器，以半长 0.49 m、半宽 0.33 m 的矩形检查扫掠。反应时间 0.25 s、减速度 0.65 m/s² 为待实测初值。
-- [底盘桥](../src/planner/plan_manage/scripts/twist_to_nav_cmd_bridge.py) 平地默认 0x3002，进入标定区预留的 XY 0.25 m、Z 0.35 m 缓冲后先停稳再申请 0x3003，等待反馈。平地与楼梯前向速度上限分别为 0.55、0.15 m/s。空跑不发步态请求。跨层的规划模式保持 3。
+- [底盘桥](../src/planner/plan_manage/scripts/twist_to_nav_cmd_bridge.py) 平地默认 0x3002，进入标定区预留的 XY 0.25 m、Z 0.35 m 缓冲后先停稳再申请 0x3003，等待反馈。平地上限 0.55 m/s，楼梯基础上限 0.15 m/s，符合条件的上行直段可单独指定巡航目标。空跑不发步态请求。跨层的规划模式保持 3。
 - **到达**　原终点水平误差 ≤ 0.12 m、高差 ≤ 0.18 m、余下弧长 ≤ 0.24 m、实测速度 < 0.06 m/s、偏航角速度绝对值 < 0.12 rad/s 连续满足 0.40 s。终点无朝向约束。网页按时间戳匹配 `/planning/route_status`，下发成功、`TRACKING`、`REACHED` 是三个不同阶段。异常分支见[手册](../OPERATION_MANUAL.md)。
+
+### 直梯上行如何授权
+
+```mermaid
+flowchart LR
+  P["先验 PCD + 楼梯区 + /initial_path"] --> F["按上行直段预计算踏面索引"]
+  L["过滤后的 base_link 点云"] --> B["桥接按采样时间和完整姿态变换"]
+  O["/lio/odom"] --> B
+  F --> T["核对横向支撑、前方连续观测和偏差"]
+  B --> T
+  L --> G["GridMap 保留原始输入"]
+  G --> M["Mode 3 轨迹及碰撞检查"]
+  T --> A["步态、剩余距离、速度上限"]
+  A -->|"/m20/climb_ready，有效期 0.25 s"| M
+  M --> C["闭环控制器"]
+  C --> H["底盘桥检查目标、限幅输出和实测速度"]
+  A --> H
+  T --> H
+  H --> N["/NAV_CMD 或空跑输出"]
+  H -->|"/m20/execution_hold"| C
+```
+
+[踏面索引](../src/planner/plan_manage/scripts/m20_stair_terrain.py)只在指定梯段内解释与先验相符的回波。桥接保留原始近障记忆，路线变化、姿态不符或实时支持不足时恢复普通检查。`--stair-up-vx` 默认关闭提速。启用后只有已确认的直梯上行可使用专用弧长速度曲线，平台、转向、下行和普通绕障仍走原限速。详见[楼梯测试](STAIR_TERRAIN.md)。
 
 ### 平地弯道如何接入
 

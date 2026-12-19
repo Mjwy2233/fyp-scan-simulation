@@ -332,6 +332,11 @@ def _setup(context):
         )
         safety = real_cfg.get("safety_limits", {})
         max_vx = float(safety.get("max_vx", 0.80))
+        stair_up_vx = float(LaunchConfiguration("stair_up_vx").perform(context))
+        if stair_up_vx != 0. and not .15 <= stair_up_vx <= .70:
+            raise ValueError("stair_up_vx must be 0 or 0.15..0.70 m/s")
+        if stair_up_vx and not enable_bridge:
+            raise ValueError("stair_up_vx requires the M20 safety bridge")
         max_vx_reverse = float(safety.get("max_vx_reverse", max_vx))
         max_vy = float(safety.get("max_vy", 0.40))
         max_vyaw = float(safety.get("max_vyaw", 0.65))
@@ -339,7 +344,8 @@ def _setup(context):
         allow_reverse = bool(safety.get("allow_reverse", False))
         controller_overrides = {
             **common,
-            "max_vx": max_vx,
+            "max_vx": max(max_vx, stair_up_vx),
+            "stair_up_vx": stair_up_vx,
             "max_vx_reverse": max_vx_reverse,
             "max_vy": max_vy,
             "max_vyaw": max_vyaw,
@@ -457,6 +463,10 @@ def _setup(context):
                             "target_gait": default_gait,
                             "flat_zone_gait": default_gait,
                             "auto_set_gait": auto_set_gait,
+                            "stair_map_file": pcd_map_file,
+                            "stair_map_frame": map_frame_id,
+                            "stair_body_height": body_height,
+                            "stair_up_vx": stair_up_vx,
                             "stairwell_zones_file": stairwell_zones_file,
                             "max_vx": max_vx,
                             "max_vy": max_vy,
@@ -641,6 +651,7 @@ def _setup(context):
                 {
                     **common,
                     "fsm.navi_mode": navi_mode,
+                    "fsm.stair_up_vx": stair_up_vx if is_real else 0.0,
                     "fsm.bend_yaw_limit": max_vyaw if is_real else 0.0,
                     "grid_map.frame_id": map_frame_id,
                     "grid_map.sensor_type": "lidar",
@@ -843,6 +854,8 @@ def generate_launch_description():
                                   description="Web 地图选点编辑器监听端口 (默认 8088)"),
             DeclareLaunchArgument("routes_dir", default_value="",
                                   description="Mode 3 路线 YAML 目录 (默认 /ws/data/routes)"),
+            DeclareLaunchArgument("stair_up_vx", default_value="0.0",
+                                  description="Optional verified straight ascent target, 0 or 0.15..0.70 m/s"),
             DeclareLaunchArgument("stair_skeleton_file", default_value="",
                                   description="可选跨楼层楼梯中轴骨架 YAML 路径"),
             DeclareLaunchArgument("enable_rviz", default_value="true",

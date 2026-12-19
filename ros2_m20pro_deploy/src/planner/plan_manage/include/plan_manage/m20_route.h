@@ -7,6 +7,38 @@
 
 namespace scan_planner
 {
+struct ClimbProfile
+{
+  double start, finish, peak, acc, up, down, duration, distance;
+
+  // Traverse the straight run with a bounded acceleration. Reserve room
+  // past this local horizon for braking before the actual landing.
+  bool plan(double dist, double room, double initial, double cruise,
+            double landing, double acceleration)
+  {
+    if (dist < .5 || acceleration <= 0. || cruise <= landing) return false;
+    distance = dist;
+    acc = acceleration;
+    start = initial;
+    finish = std::min({cruise, std::sqrt(landing*landing+2.*acc*std::max(0.,room-dist)),
+                       std::sqrt(start*start+2.*acc*dist)});
+    if (start*start > finish*finish+2.*acc*dist) return false;
+    peak = std::max(start, std::min(cruise, std::sqrt(acc*dist+.5*(start*start+finish*finish))));
+    up = (peak-start)/acc;
+    down = (peak-finish)/acc;
+    duration = (dist + .5*acc*(up*up+down*down))/peak;
+    return std::isfinite(duration) && duration >= .5;
+  }
+
+  double at(double t) const
+  {
+    if (t < up) return t*(start+.5*acc*t);
+    const double left = duration-t;
+    if (left < down) return distance-left*(finish+.5*acc*left);
+    return peak*t-.5*acc*up*up;
+  }
+};
+
 // Arc length on the confirmed, ground-supported polyline. No global nearest
 // point search: a returning flight of stairs can be very close in XY.
 class M20Route
@@ -143,6 +175,27 @@ public:
       a = b;
     }
     return true;
+  }
+
+  // Stop the accelerated profile at the first change of pitch or turn.
+  // Return 3-D arc length and the conversion from horizontal to arc speed.
+  double straightAscent(double& scale) const
+  {
+    const size_t first = segment(progress_);
+    const Point d = points_[first+1] - points_[first];
+    const double run = d.head<2>().norm();
+    if (run < .04 || d.z() < .18*run || d.z() > .70*run) return 0.;
+    scale = d.norm()/run;
+    double end = arc_[first+1];
+    for (size_t i = first+1; i+1 < points_.size(); ++i)
+    {
+      const Point step = points_[i+1]-points_[i];
+      const double xy = step.head<2>().norm();
+      if (xy < .04 || step.head<2>().dot(d.head<2>()) < .995*run*xy ||
+          std::abs(step.z()/xy-d.z()/run) > .09) break;
+      end = arc_[i+1];
+    }
+    return end-progress_;
   }
 
   Point rounded(double offset, double window) const

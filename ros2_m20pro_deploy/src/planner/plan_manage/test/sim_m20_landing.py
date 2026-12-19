@@ -98,13 +98,14 @@ def contact_height(x, y, yaw, center, steps):
     return sum(heights)/4
 
 
-def run(depth, width, steps, down, directory, contacts=False, uneven=False):
+def run(depth, width, steps, down, directory, contacts=False, uneven=False,
+        up_vx=0., obstacle=None, height_bias=0., pitch=0., late=False):
     import sim_mode3_route as sim
 
     points, walls, zone = stair_scene(depth, width, steps, uneven)
     route, error = route_for(points, zone, down)
     result = dict(case="down" if down else "up", middle=depth, width=width, steps=steps, contacts=contacts,
-                  uneven=uneven, route=route)
+                  uneven=uneven, route=route, up_vx=up_vx, obstacle=obstacle, height_bias=height_bias, pitch=pitch, late=late)
     if error:
         return dict(result, status="editor_veto", error=error)
     pcd, path, zones = directory/"stair.pcd", directory/"route.yaml", directory/"zones.json"
@@ -115,7 +116,19 @@ def run(depth, width, steps, down, directory, contacts=False, uneven=False):
     zones.write_text(json.dumps(dict(stairwell_zones=[zone])))
     args = SimpleNamespace(pcd=str(pcd), route=str(path), zones_json=str(zones), body_height=.5,
                            max_vx=.55, max_vy=.35, max_vyaw=.55, planning_horizon=2.4, z_up=.1,
-                           max_time=95., with_bridge=True, clear_door_radius=0.)
+                           max_time=95., with_bridge=True, clear_door_radius=0., stair_up_vx=up_vx)
+    # Added only to the live scan. Do not alter the planning PCD, foot
+    # elevation estimator or cached stair geometry.
+    returns = None
+    face = 2.90 if obstacle == "low" else 2.68
+    if obstacle:
+        half, tall = {"low": (.14, .12), "box": (.14, .18), "post": (.025, .58), "person": (.19, 1.65)}[obstacle]
+        yy, zz = np.meshgrid(np.arange(-half, half+.001, .025), np.arange(.02, tall+.001, .02))
+        returns = np.c_[np.full(yy.size, face), yy.ravel(), .90+zz.ravel()]
+    def incline(x):
+        # Nose up (negative ROS pitch), ramped over the first and last 45 cm.
+        return math.radians(pitch)*(1 if down else -1)*max(0., min(1., (x-1.)/.45, (4.-x)/.45))
+
     poses = []
     ground = None
     if contacts:
@@ -124,15 +137,31 @@ def run(depth, width, steps, down, directory, contacts=False, uneven=False):
 
     summary, history, _, _, _ = sim.run_ros2_mode3_simulation(
         args, initial_yaw=0., observe_pose=lambda *p: poses.append(p), log_dir=directory,
-        terrain_height=ground)
+        terrain_height=ground, height_bias=height_bias, terrain_pitch=incline,
+        extra_returns=(lambda x: returns if not late or x >= 1.55 else None))
     gap = min(separation(x, y, angle, wall) for _, x, y, angle in poses for wall in walls)
     peak = max(p[1] for p in poses)
     crossing = [r for r in history if abs(r["y"]-zone["entry_upper"][1]/2) < .2]
     crossed = bool(crossing and all(r["x"] > 4. and abs(r["z"]-2.) < .18 for r in crossing))
     result.update(splice_stats(directory))
+    speeds = [r["vx"] for r in history if 1. <= r["x"] < 4.]
+    deck = [abs(r["vx"]) for r in history if r["x"] >= 4. and .20 < r["y"] < zone["entry_upper"][1]-.20]
+    for key, upper in (("first", False), ("second", True)):
+        leg = [r["vx"] for r in history if 1. <= r["x"] < 4.
+               and (r["y"] > zone["entry_upper"][1]/2) == upper]
+        result[key+"_vx"] = max(leg, default=0.)
+        result[key+"_cruise"] = sum(v >= .69 for v in leg)
+    result.update(peak_vx=max(speeds, default=0.), deck_vx=max(deck, default=0.),
+                  cruise_samples=sum(v >= .69 for v in speeds))
+    passed = summary["ok"] and gap > 0 and crossed and joined(result) and summary["stairwell_entries"] == 1
+    if obstacle:
+        panel = (face, -half, face, half)
+        distance = min(separation(x, y, yaw, panel) for _, x, y, yaw in poses)
+        result["obstacle_mm"] = round(distance*1000., 1)
+        passed = (summary["planner_status"] in ("STALLED", "BLOCKED") and distance > 0 and gap > 0
+                  and not crossed and peak < face)
     return dict(result, status=summary["done_reason"], planner=summary["planner_status"],
-                ok=bool(summary["ok"] and gap > 0 and crossed and joined(result) and
-                        summary["stairwell_entries"] == 1),
+                ok=bool(passed),
                 max_x=round(peak, 3), crossed=crossed, entries=summary["stairwell_entries"],
                 guard_mm=round(gap*1000, 1), held=summary["execution_hold_ticks"],
                 final_error=summary["final_goal_err_3d_m"], seconds=summary["elapsed_sec"])
@@ -147,7 +176,18 @@ def main():
     parser.add_argument("--uneven", action="store_true", help="Uneven sampled treads, for stress tests")
     parser.add_argument("--contacts", action="store_true", help="Independent four-contact height model")
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--up-vx", type=float, default=0., help="Straight ascent cruise request in m/s")
+    parser.add_argument("--pitch", type=float, default=0., help="Body pitch magnitude on a flight (degrees)")
+    parser.add_argument("--late", action="store_true", help="Obstacle becomes visible at x=1.55 m")
+    parser.add_argument("--height-bias", type=float, default=0., help="Offset simulated body above terrain (m)")
+    parser.add_argument("--obstacle", choices=("box", "post", "person", "low"), help="Live-only obstruction on first flight")
     args = parser.parse_args()
+    if not 0. <= args.pitch <= 27. or (args.late and not args.obstacle):
+        parser.error("Pitch must be 0..27 degrees, --late requires --obstacle")
+    if args.obstacle and args.down:
+        parser.error("Obstacle scene requires an ascent")
+    if not ((args.up_vx == 0. or .15 <= args.up_vx <= .70) and abs(args.height_bias) <= .12):
+        parser.error("Ascent speed must be 0 or 0.15..0.70 and body height offset within 12 cm")
     if args.uneven and (args.steps or args.contacts):
         parser.error("Use --uneven by itself, with the PCD height estimator")
     if not (0.8 <= args.depth <= 3. and 1. <= args.width <= 2.):
@@ -158,7 +198,8 @@ def main():
                 "FASTDDS_DEFAULT_PROFILES_FILE"):
         os.environ.pop(key, None)
     with tempfile.TemporaryDirectory() as root:
-        result = run(args.depth, args.width, args.steps, args.down, Path(root), args.contacts, args.uneven)
+        result = run(args.depth, args.width, args.steps, args.down, Path(root), args.contacts, args.uneven,
+                     args.up_vx, args.obstacle, args.height_bias, args.pitch, args.late)
     print("RESULT", json.dumps(result, ensure_ascii=False), flush=True)
     if args.check and not result.get("ok"):
         raise SystemExit(1)

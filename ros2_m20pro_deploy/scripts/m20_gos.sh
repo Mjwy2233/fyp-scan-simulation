@@ -101,6 +101,7 @@ print_help() {
                                       S1b 空跑预演 (仅发 /cmd_vel_dryrun；不传 --route 时由网页交互选点发车)
   nav-live   --pcd <你的地图.pcd> [--route <你的路线.yaml>] [--gait stair|flat] [--init-pose x,y,z,r,p,yaw] [--port 8088]
                                       实车闭环导航 (默认 flat，已标定楼梯区切 stair，--gait stair 设置全程楼梯)
+  --stair-up-vx 0.70                  nav-dryrun / nav-live 可选直梯上行目标，默认不提速，须实机验证
 
 运维与观测命令:
   stop                                优雅停止当前建图/重定位/导航/编辑器/录包进程 (保留容器与 IMU 转发)
@@ -705,6 +706,7 @@ cmd_nav() {
   local editor_port="8088"
   local no_editor=false
   local auto_gait="true"
+  local stair_up_vx="0.0"
   local stair_skeleton=""
   local init_pose=""
   local zones_file=""
@@ -719,6 +721,12 @@ cmd_nav() {
       --port)           [[ $# -ge 2 ]] || { echo "[ERROR] --port requires a value" >&2; exit 2; }; editor_port="$2"; shift 2 ;;
       --no-editor)      no_editor=true; shift ;;
       --auto-gait)      [[ $# -ge 2 ]] || { echo "[ERROR] --auto-gait requires a value" >&2; exit 2; }; auto_gait="$2"; shift 2 ;;
+      --stair-up-vx)
+        if [[ $# -lt 2 || ! "${2:-}" =~ ^(0([.]0+)?|0?[.](1[5-9]|[2-6][0-9]?|70?))$ ]]; then
+          echo "[ERROR] --stair-up-vx expects 0 or 0.15..0.70 m/s" >&2
+          exit 2
+        fi
+        stair_up_vx="$2"; shift 2 ;;
       --stair-skeleton) [[ $# -ge 2 ]] || { echo "[ERROR] --stair-skeleton requires a value" >&2; exit 2; }; stair_skeleton="$2"; shift 2 ;;
       --init-pose)      [[ $# -ge 2 ]] || { echo "[ERROR] --init-pose requires a value" >&2; exit 2; }; init_pose="$2"; shift 2 ;;
       --zones)          [[ $# -ge 2 ]] || { echo "[ERROR] --zones requires a value" >&2; exit 2; }; zones_file="$2"; shift 2 ;;
@@ -752,7 +760,7 @@ cmd_nav() {
     bridge_flag="--live-chassis"
     echo "========================================================================"
     echo " [LIVE CHASSIS MODE] Will publish /GAIT (${gait}, auto=${auto_gait}) and /NAV_CMD!"
-    echo " Safety limits: vx <= 0.55 m/s (stair 0.15) | vy <= 0.35 m/s | vyaw <= 0.55 rad/s"
+    echo " Flat vx <= 0.55 m/s | stair fallback 0.15 m/s | vy <= 0.35 m/s | vyaw <= 0.55 rad/s"
     echo " Verify BEFORE robot moves:"
     echo "   1. NOS (10.21.31.106) original planner.service is STOPPED."
     echo "   2. Robot is in Navigation Mode + RL(17) and stationary for gait switch."
@@ -761,7 +769,8 @@ cmd_nav() {
     echo "========================================================================"
   fi
 
-  local extra_flags=()
+  echo "[NAV] straight stair ascent target ${stair_up_vx} m/s (0 disables boost)"
+  local extra_flags=(--stair-up-vx "${stair_up_vx}")
   [[ -n "${route}" ]] && extra_flags+=(--route "${route}")
   [[ "${no_editor}" == "true" ]] && extra_flags+=(--no-editor)
   [[ -n "${editor_port}" ]] && extra_flags+=(--editor-port "${editor_port}")

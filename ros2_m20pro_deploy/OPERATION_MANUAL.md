@@ -179,8 +179,20 @@ POSE='1.20,-0.80,0.03,0,0,90'
 
 1. 核对楼层实际高度、名称和上下行方向。选择先验图对应的 `data/routes/地图名.stairwell_zones.json`，在网页“楼梯间信息”检查框、上下口、平台和剖面。自动标定结果需逐段复核，特别是折返平台和下楼口。备份旧文件后重新标定、计算三维通路并核对新路线。已有 `auto_path` 缓存和直接加载的 YAML 不会自动重拟合。检查折返点高度与平台一致，两段坡道各自在隔墙的一侧。
 2. 按实际通行顺序在不同楼层选点，点“一键联通多层路径”。核对每次换层都通过正确楼梯区，网页与 `/m20/bridge_status` 的 `gait_zone_bounds` 一致。在路线执行期间不要改框。地图、标定或步态配置有变先重启再复核。
-3. 保持 `--gait flat` 与默认 `--auto-gait true`。标定区内切楼梯，出区恢复平地。标定区含预进入缓冲，默认前进上限从 0.45 降为 0.15 m/s，平地上限仍为 0.55 m/s。确认实车在这个楼梯步态死区边界能可靠起步。若台阶回波使保护停车，查看桥接保护原因和机身高度，勿屏蔽回波或取消保护。`--gait stair` 会把区外默认步态也设成楼梯。空跑只能看区域识别和限速，无法确认真机切换。实际切换需停稳并等反馈，核对 `gait_confirmed`、`active_gait_name` 与 `in_stairwell`。
-4. 分别验平地、进入缓冲区、短段上行、平台、下行，确认轮腿包络、制动和落差风险后再组合。旧图未通过、桥接分区不一致、无下行保护或未实测的楼梯不能直接一键贯通。
+3. 保持 `--gait flat` 与默认 `--auto-gait true`。进入标定区缓冲带后停稳、切换 0x3003 并等待反馈，离开后恢复平地。`--gait stair` 会把区外默认步态也设成楼梯。核对 `gait_confirmed`、`active_gait_name` 与 `in_stairwell`。空跑不会实际换步态。
+4. 平地前进上限为 0.55 m/s。平台、下行和未确认的楼梯区域为 0.15 m/s。仅在指定 `--stair-up-vx` 且地图、当前路线、实时踏面和姿态均符合要求时，直线上行才允许提速。`0.70` 是巡航目标，前后要加减速。若现场必须全段维持 0.70 才能上楼，这个配置不能保证通过。
+5. 先做下方检查和空跑。`stair_flights` 只统计有地图支撑的上行直段。没有、少于实际梯段数或路线净空不通过时，逐段核对原图与路线。进入直梯后查看 `/m20/bridge_status` 的 `stair_confirmed`、`stair_matches`、`stair_extra_hits`、`limits` 和 `guard_reason`。站在入口不动不能验收整段。见[识别方法、逐次结果和退回条件](docs/STAIR_TERRAIN.md)。
+6. 真机先在防护条件下单独核实步态、进梯速度、制动、急停及平台净空，再分别验上行、下行。`nav-live` 接受同名选项。未验证能在限速或失去匹配时安全停稳、没有防坠保护、实测速度不足或地图被否决时，不要自动跨层。
+
+```bash
+# PC 端，替换成同一次建图与确认路线的文件名
+python3 src/planner/plan_manage/test/check_m20_stair_prior.py \
+  --pcd data/maps/site.pcd --route data/routes/site_up.yaml --check
+
+# GOS 端，首次更新需编译 C++ 和安装新增脚本
+./scripts/m20_gos.sh build
+./scripts/m20_gos.sh nav-dryrun --pcd site.pcd --gait flat --stair-up-vx 0.70
+```
 
 **关于 `--route`**　下方只演示空跑。GOS 先做 `validate_route.py --check-corridor`，然后发布器在收到里程计并满足等待与订阅条件后自动发一次。无需点网页，不能依靠页面确认来阻止动作。此入口没有网页的在线区域一致性检查。`--no-editor` 会去掉网页。直接向 ROS 发 `/initial_path` 还会绕过网页和 GOS 的地图复核。
 
@@ -317,6 +329,8 @@ python3 "$TEST/sim_m20_passage.py" chicane 1.0 --middle 1.2 --check
 python3 "$TEST/sim_m20_passage.py" hairpin 1.0 --middle 1.2 --check
 python3 "$TEST/sim_m20_passage.py" hairpin 1.0 --middle 2.5 --middle-barrier clear --check
 python3 "$TEST/sim_m20_landing.py" 1.6 --steps --down --check
+python3 "$TEST/sim_m20_landing.py" 1.6 --width 1 --uneven --up-vx 0.70 --check
+python3 "$TEST/sim_m20_landing.py" 1.6 --steps --pitch 23 --up-vx 0.70 --obstacle low --late --check
 ```
 
 [直角弯分模块复测](docs/CORNER_TESTS.md)包含新旧轨迹图和复现命令。净宽 1 m 的平地单个直角弯在 PC 合成场景中 42/42 次到达，出口突然封死时 4/4 次停车报 `STALLED`。最紧的一次通过仅剩约 2.6 cm 保护框间隙，实车先从宽弯低风险场地复测。带突出物的门框需单独验证。

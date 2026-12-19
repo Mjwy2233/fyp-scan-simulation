@@ -74,7 +74,7 @@ def main():
         write_fixtures(out)
         args = ["ros2", "launch", "scan_planner", "step1_navigation.launch.py",
                 "mode:=real", "enable_rviz:=false", "localization_backend:=external",
-                "enable_imu_relay:=false", "bridge_dryrun:=true", f"editor_port:={port}",
+                "stair_up_vx:=0.70", "enable_imu_relay:=false", "bridge_dryrun:=true", f"editor_port:={port}",
                 f"pcd_map_file:={out}/hall.pcd", f"routes_dir:={out}",
                 "launch-prefix:=python3 scripts/m20_cpu.py"]
         spin = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
@@ -97,6 +97,10 @@ def main():
                 if (live["planner_subscribers"] and live["odom_alive"] and
                         status.get("dryrun") is True and status.get("guard_reason") == ""):
                     break
+            # The ascent option must survive the real launch chain while
+            # this flat corridor retains its ordinary speed limit.
+            assert status["stair_up_vx"] == .70 and status["limits"][0] == .55, status
+            assert not status["stair_confirmed"] and not status["stair_flights"], status
             if node.count_publishers("/NAV_CMD") or node.count_publishers("/GAIT"):
                 raise RuntimeError("Unexpected live publisher")
             plan = api("connect_floor_paths", {"floor_paths": [

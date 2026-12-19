@@ -33,8 +33,8 @@ twist_to_nav_cmd_bridge:
     flat_zone_gait: "flat"
     stair_zone_margin_xy: 0.25
     stair_zone_margin_z: 0.35
-    # Keep the stopping sweep short on rising treads. At the 0x3003
-    # 0.15 m/s forward dead zone. Verify on the actual staircase and chassis.
+    # Fallback for landings, descent and uncertain alignment or coverage.
+    # Only --stair-up-vx enables faster, verified straight uphill sections.
     stair_max_vx: 0.15
     stair_max_vy: 0.35
     stair_max_vyaw: 0.55
@@ -79,7 +79,7 @@ twist_to_nav_cmd_bridge:
     odom_max_stamp_lag_sec: 0.40
     odom_max_abs_coord_m: 250.0
 
-    # 平地安全速度上限（楼梯间由上方 stair_max_* 自动收紧至 0.15 / 0.35 / 0.55）
+    # 平地安全速度上限（楼梯间基础限幅为 0.15 / 0.35 / 0.55）
     max_vx: 0.55
     max_vy: 0.35
     max_vyaw: 0.55

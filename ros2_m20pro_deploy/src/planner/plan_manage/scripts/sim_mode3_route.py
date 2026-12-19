@@ -147,7 +147,7 @@ class PcdEnvironment:
             return max(blended, ref_hint_z - 0.10)
         return float(ref_hint_z)
 
-    def crop_base_link_lidar(self, x, y, z, yaw, max_range=6.5, z_half=2.8):
+    def crop_base_link_lidar(self, x, y, z, yaw, max_range=6.5, z_half=2.8, pitch=0., extra=None):
         """Crop local 3D LiDAR points in M20 base_link frame (mirrors /m20/lidar/points_filtered)."""
         dx = self.pts[:, 0] - x
         dy = self.pts[:, 1] - y
@@ -168,6 +168,16 @@ class PcdEnvironment:
         bx = c * lx + s * ly
         by = -s * lx + c * ly
         bz = lz
+
+        if extra is not None:
+            ex, ey, ez = (extra - (x, y, z)).T
+            visible = (ex*ex+ey*ey <= max_range**2) & (np.abs(ez) <= z_half)
+            bx = np.r_[bx, (c*ex+s*ey)[visible]]
+            by = np.r_[by, (-s*ex+c*ey)[visible]]
+            bz = np.r_[bz, ez[visible]]
+        if pitch:
+            cp, sp = math.cos(pitch), math.sin(pitch)
+            bx, bz = cp*bx-sp*bz, sp*bx+cp*bz
 
         # Exact m20_cloud_filter.yaml self-body box & min_range crop
         r2 = bx * bx + by * by + bz * bz
@@ -233,7 +243,8 @@ def load_sidecar_zones(pcd_path, routes_dir=None, zones_json=None):
 # ==============================================================================
 # 4. Real ROS 2 Mode 3 Simulation Runner
 # ==============================================================================
-def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_dir="/tmp", terrain_height=None):
+def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_dir="/tmp", terrain_height=None,
+                              extra_returns=None, height_bias=0., terrain_pitch=None):
     import rclpy
     from geometry_msgs.msg import PoseStamped, Twist
     from nav_msgs.msg import Odometry, Path
@@ -249,7 +260,8 @@ def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_
     env = PcdEnvironment(args.pcd, waypoints, voxel_res=0.10, clear_door_radius=args.clear_door_radius)
 
     body_height = float(args.body_height)
-    max_vx = float(args.max_vx)
+    up_vx = float(getattr(args, "stair_up_vx", 0.))
+    max_vx = max(float(args.max_vx), up_vx)
     max_vy = float(args.max_vy)
     max_vyaw = float(args.max_vyaw)
     max_sim_time = float(args.max_time) if args.max_time > 0 else max(110.0, env.total_ref_len / 0.18 + 30.0)
@@ -300,11 +312,13 @@ def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_
         "-p", "grid_map.need_extrinsic:=false",
         "-p", f"fsm.planning_horizon:={float(args.planning_horizon)}",
         "-p", f"manager.planning_horizon:={float(args.planning_horizon)}",
-        "-p", f"manager.max_vel:={max_vx}",
-        "-p", f"optimization.max_vel:={max_vx}",
+        "-p", f"manager.max_vel:={float(args.max_vx)}",
+        "-p", f"fsm.stair_up_vx:={up_vx}",
+        "-p", f"optimization.max_vel:={float(args.max_vx)}",
         "-r", f"body_pose:={odom_topic}",
         "-r", f"sensor_pose:={odom_topic}",
         "-r", f"cloud:={cloud_topic}",
+        "-r", f"/m20/climb_ready:={ns}/climb_ready",
         "-r", f"initial_path:={path_topic}",
         "-r", f"planning/route_status:={ns}/route_status",
         "-r", f"planning/bspline:={bspline_topic}",
@@ -323,6 +337,7 @@ def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_
         "-p", "finish_dist:=0.10",
         "-p", "max_tracking_lag:=0.14",
         "-p", "m20_tracking:=true",
+        "-p", f"stair_up_vx:={up_vx}",
         "-p", "heading_error_threshold:=0.35",
         "-p", "allow_reverse:=false",
         "-r", f"/m20/execution_hold:={ns}/execution_hold",
@@ -350,9 +365,11 @@ def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_
                   "-r", f"/planning/bspline:={bspline_topic}",
                   "-p", "dryrun:=true", "-p", f"cmd_vel_topic:={cmd_topic}",
                   "-p", f"dryrun_topic:={output_topic}", "-p", f"odom_topic:={odom_topic}",
-                  "-p", f"cloud_topic:={cloud_topic}", "-p", f"max_vx:={max_vx}",
+                  "-p", f"cloud_topic:={cloud_topic}", "-p", f"max_vx:={float(args.max_vx)}",
+                  "-p", f"stair_map_file:={args.pcd}", "-p", f"stair_map_frame:={frame_id}",
+                  "-p", f"stair_body_height:={body_height}", "-p", f"stair_up_vx:={up_vx}",
                   "-p", f"max_vy:={max_vy}", "-p", f"max_vyaw:={max_vyaw}"]
-        for topic in ("/initial_path", "/m20/execution_hold", "/m20/stairwell_zones",
+        for topic in ("/initial_path", "/m20/climb_ready", "/m20/execution_hold", "/m20/stairwell_zones",
                       "/m20/bridge_status", "/m20/editor_estop", "/MOTION_STATE", "/MOTION_INFO",
                       "/HES_STATUS", "/NAV_CMD", "/GAIT"):
             bridge.extend(["-r", f"{topic}:={ns}/{topic.split('/')[-1]}"])
@@ -390,9 +407,10 @@ def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_
             self.x = float(w0[0])
             self.y = float(w0[1])
             self.ground_z = float(w0[2])
-            self.z = self.ground_z + body_height
+            self.z = self.ground_z + body_height + height_bias
             self.yaw = (math.atan2(w1[1] - w0[1], w1[0] - w0[0])
                         if initial_yaw is None else float(initial_yaw))
+            self.pitch = 0.0
             self.vx = 0.0
             self.vy = 0.0
             self.vyaw = 0.0
@@ -467,7 +485,9 @@ def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_
             print(f"[SIM] Published /initial_path ({len(waypoints)} ground waypoints, Mode 3 adds +{body_height:.2f}m)")
 
         def _pub_lidar(self):
-            pts_bl = env.crop_base_link_lidar(self.x, self.y, self.z, self.yaw, max_range=6.5, z_half=2.8)
+            extra = extra_returns(self.x) if callable(extra_returns) else extra_returns
+            pts_bl = env.crop_base_link_lidar(self.x, self.y, self.z, self.yaw, max_range=6.5,
+                                              z_half=2.8, pitch=self.pitch, extra=extra)
             msg = PointCloud2()
             msg.header.stamp = self.get_clock().now().to_msg()
             msg.header.frame_id = "base_link"
@@ -539,7 +559,7 @@ def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_
             # Smooth vertical step climbing (M20 max vertical climb speed ~0.35 m/s)
             dz_lim = 0.45 * dt
             self.ground_z += max(-dz_lim, min(dz_lim, target_gz - self.ground_z))
-            self.z = self.ground_z + body_height
+            self.z = self.ground_z + body_height + height_bias
 
             step_dist = math.sqrt((self.x - old_x) ** 2 + (self.y - old_y) ** 2 + (self.z - old_z) ** 2)
             self.traveled_len += step_dist
@@ -552,8 +572,14 @@ def run_ros2_mode3_simulation(args, *, initial_yaw=None, observe_pose=None, log_
             odom.pose.pose.position.x = self.x
             odom.pose.pose.position.y = self.y
             odom.pose.pose.position.z = self.z
-            odom.pose.pose.orientation.z = math.sin(0.5 * self.yaw)
-            odom.pose.pose.orientation.w = math.cos(0.5 * self.yaw)
+            if terrain_pitch is not None:
+                self.pitch = terrain_pitch(self.x)
+            cp, sp = math.cos(.5*self.pitch), math.sin(.5*self.pitch)
+            cy, sy = math.cos(.5*self.yaw), math.sin(.5*self.yaw)
+            odom.pose.pose.orientation.x = -sy*sp
+            odom.pose.pose.orientation.y = cy*sp
+            odom.pose.pose.orientation.z = sy*cp
+            odom.pose.pose.orientation.w = cy*cp
             odom.twist.twist.linear.x = vx_w
             odom.twist.twist.linear.y = vy_w
             odom.twist.twist.linear.z = (self.z - old_z) / dt
@@ -916,6 +942,7 @@ def main():
     parser.add_argument("--output-json", default="", help="Optional JSON metrics report path")
     parser.add_argument("--body-height", type=float, default=0.50, help="M20 reference CoM height above ground (m)")
     parser.add_argument("--z-up", type=float, default=0.10, help="grid_map.obstacles_inflation_z_up (m)")
+    parser.add_argument("--stair-up-vx", type=float, default=0., help="Verified ascent target with --with-bridge (m/s)")
     parser.add_argument("--max-vx", type=float, default=0.55, help="M20 flat max forward velocity (m/s)")
     parser.add_argument("--max-vy", type=float, default=0.35, help="M20 stair max lateral velocity (m/s)")
     parser.add_argument("--max-vyaw", type=float, default=0.55, help="M20 max yaw rate (rad/s)")
@@ -936,6 +963,8 @@ def main():
     except ImportError:
         cli_args = sys.argv[1:]
     args = parser.parse_args(cli_args)
+    if args.stair_up_vx and (not args.with_bridge or not .15 <= args.stair_up_vx <= .70):
+        parser.error("--stair-up-vx needs --with-bridge and a target of 0.15..0.70 m/s")
 
     summary, history, env, waypoints, zones = run_ros2_mode3_simulation(args)
     print("\n================ Mode 3 Point-Mass Simulation Summary ================")

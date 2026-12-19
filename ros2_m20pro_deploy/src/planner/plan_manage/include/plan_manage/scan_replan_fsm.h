@@ -57,6 +57,8 @@ namespace scan_planner
     bool ordered_route_{false}, settled_{false}, observing_{false};
     int64_t route_stamp_{0};
     double last_odom_sec_{-1.0}, last_odom_stamp_{-1.0}, retry_after_{0.};
+    double stair_up_vx_{0.}, climb_ready_until_{-1.};
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr climb_sub_;
     bool tryOrderedSpline();
     bool admissible(UniformBspline& spline, double start, bool joining);
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr result_pub_;

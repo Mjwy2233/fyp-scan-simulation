@@ -53,6 +53,7 @@ DEFAULT_GAIT=""
 AUTO_SET_GAIT=""
 ENABLE_MAP_EDITOR=""
 EDITOR_PORT=""
+STAIR_UP_VX="0.0"
 STAIR_SKELETON=""
 INIT_POSE=""
 ZONES_FILE=""
@@ -95,6 +96,7 @@ Options:
   --auto-gait <true|false>    实车 RL 静止时是否自动发 /GAIT 切至目标步态 (默认 true)
   --no-editor                 关闭机载 Web 地图选点编辑器
   --editor-port <port>        Web 地图选点编辑器监听端口 (默认 8088)
+  --stair-up-vx <m/s>         直线上楼巡航目标（0 关闭，或 0.15..0.70）
   --stair-skeleton <path>     跨楼层单点目标使用的楼梯中轴骨架 YAML 路径
   --slam-backend <name>       覆盖定位后端 (默认 super_lio；可选 external)
   --enable-fusion <true|false> 覆盖双雷达融合开关 (GOS 直连 /LIDAR/POINTS 默认 false)
@@ -129,6 +131,7 @@ while [[ $# -gt 0 ]]; do
     --auto-gait)              AUTO_SET_GAIT="$2"; shift 2 ;;
     --no-editor)              ENABLE_MAP_EDITOR="false"; shift ;;
     --editor-port)            EDITOR_PORT="$2"; shift 2 ;;
+    --stair-up-vx)            STAIR_UP_VX="$2"; shift 2 ;;
     --stair-skeleton)         STAIR_SKELETON="$2"; shift 2 ;;
     --init-pose)              INIT_POSE="$2"; shift 2 ;;
     --zones)                  ZONES_FILE="$2"; shift 2 ;;
@@ -401,6 +404,7 @@ else
   [[ -n "${AUTO_SET_GAIT}" ]] && LAUNCH_ARGS+=("auto_set_gait:=${AUTO_SET_GAIT}")
   [[ -n "${ENABLE_MAP_EDITOR}" ]] && LAUNCH_ARGS+=("enable_map_editor:=${ENABLE_MAP_EDITOR}")
   [[ -n "${EDITOR_PORT}" ]] && LAUNCH_ARGS+=("editor_port:=${EDITOR_PORT}")
+  LAUNCH_ARGS+=("stair_up_vx:=${STAIR_UP_VX}")
   [[ -n "${STAIR_SKELETON}" ]] && LAUNCH_ARGS+=("stair_skeleton_file:=${STAIR_SKELETON}")
   [[ -n "${INIT_POSE}" ]] && LAUNCH_ARGS+=("init_pose:=${INIT_POSE}")
   [[ -n "${ZONES_FILE}" ]] && LAUNCH_ARGS+=("stairwell_zones_file:=${ZONES_FILE}")

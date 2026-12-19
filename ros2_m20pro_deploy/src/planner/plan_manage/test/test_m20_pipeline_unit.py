@@ -1195,7 +1195,12 @@ def test_bridge_requires_fresh_path_spline_and_command_after_stop():
     bridge.get_logger = lambda: types.SimpleNamespace(info=lambda text: None)
     def stamp(seconds):
         return types.SimpleNamespace(sec=seconds, nanosec=0)
-    path = types.SimpleNamespace(header=types.SimpleNamespace(stamp=stamp(8)), poses=[1, 2])
+    bridge.map_frame, bridge.stair_map, bridge.stairwell_zones = "world", None, []
+    bridge.stair_body_height, bridge.stair_up_vx = .50, 0.
+    bridge.guard = GUARD.CollisionGuard()
+    ns = types.SimpleNamespace
+    path = ns(header=ns(stamp=stamp(8), frame_id="world"),
+              poses=[ns(pose=ns(position=ns(x=x, y=0., z=0.))) for x in (0., 1.)])
     bridge._initial_path_callback(path)
     assert bridge.estop_wait_new_path
     path.header.stamp = stamp(12)
@@ -1484,3 +1489,78 @@ def test_stair_correction_never_invents_rotation_or_overrides_braking():
     # A point outside the current footprint but inside a rotating corner.
     guard.observe(np.array([[.51, -.25, 0.]]), 2., 2., 0.)
     assert only(guard, 2., target, ramp, ZERO, ZERO) is None
+
+
+@pytest.fixture
+def tread_scene():
+    from sim_m20_landing import stair_scene
+    from m20_stair_terrain import build_flights
+    points, _, zone = stair_scene(1.2, steps=True)
+    route = [(1., 0., 0.), (4., 0., 1.5), (4., 1.6, 1.5), (1., 1.6, 3.)]
+    g = GUARD.CollisionGuard()
+    g.zone_id = zone["id"]
+    g.flights = build_flights(points, route, [zone], .50)
+    assert len(g.flights) == 2
+    return g, points, zone, route
+
+
+def test_stair_prior_requires_surveyed_width_and_continuity(tread_scene):
+    from m20_stair_terrain import build_flights
+    g, points, zone, route = tread_scene
+    for cloud in (None, points[np.abs(points[:, 1]) < .10],
+                  points[np.abs(points[:, 0]-2.) > .30], points + [0., 0., .30]):
+        assert not build_flights(cloud, route, [zone], .50)
+    assert not build_flights(points, route[::-1], [zone], .50)
+    assert not build_flights(points, route, [zone, zone], .50)
+    assert not build_flights(points, route, [], .50)
+
+
+def stair_scan(g, points, t=1., lag=0., yaw=0., pitch=-.42, roll=.09):
+    # Construct a scan as seen by a tilted chassis, including both wheel tracks.
+    from scipy.spatial.transform import Rotation
+    rot = Rotation.from_euler("xyz", (roll, pitch, yaw))
+    pos = np.array([1.8, 0., .90])
+    g.update_pose(tuple(pos), yaw, tuple(rot.as_quat()), t-lag)
+    local = rot.inv().apply(points-pos)
+    g.observe(local, t, t, 0.)
+
+
+def test_stair_compensates_pitch_and_roll_and_requires_current_route(tread_scene):
+    g, points, _, _ = tread_scene
+    stair_scan(g, points)
+    assert g.up_limit(1., .70, .15) == .70
+    assert g.matches > 20 and not g.extra_hits and g.stays_centered()
+    assert g.check(1., (.70, 0., 0.), ZERO, True) == ""
+    assert g.check(1., (.70, 0., 0.), ZERO, False) == "obstacle"
+    assert g.up_limit(1.2, .70, .15) == .15
+    g.zone_id = "other"
+    assert g.up_limit(1., .70, .15) == .15
+    assert g.check(1., (.70, 0., 0.), ZERO, True) == "obstacle"
+    g.flights = []
+    assert g.check(1., (.70, 0., 0.), ZERO, True) == "obstacle"
+
+
+@pytest.mark.parametrize("mode", ["missing", "late", "edge", "short", "turn", "biased"])
+def test_stair_no_boost_on_weak_or_inconsistent_returns(tread_scene, mode):
+    g, p, _, _ = tread_scene
+    if mode == "missing":
+        g.flights = []
+    if mode == "edge":
+        p = p[p[:, 1] > .05]
+    if mode == "short":
+        p = p[p[:, 0] < 2.58]
+    if mode == "biased":
+        p = p + [0., 0., .18]
+    stair_scan(g, p, lag=.09 if mode == "late" else 0., yaw=.40 if mode == "turn" else 0.)
+    assert g.up_limit(1., .70, .15) == .15
+
+
+@pytest.mark.parametrize("hit", [(2.50, .01, .93), (2.60, .06, 1.30), (2.60, .02, .87)])
+def test_stair_unmapped_objects_survive_matching_and_memory(tread_scene, hit):
+    g, points, _, _ = tread_scene
+    stair_scan(g, np.vstack([points, hit]))
+    assert g.extra_hits == 1
+    assert g.check(1., (.70, 0., 0.), ZERO, True) == "obstacle"
+    stair_scan(g, points, 5.)
+    assert g.check(5., (.15, 0., 0.), (.70, 0., 0.), True) == "obstacle"
+    assert g.check(5.01, (.70, 0., 0.), ZERO, True) == ""

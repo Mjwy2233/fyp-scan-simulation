@@ -29,6 +29,7 @@ import rclpy
 from geometry_msgs.msg import Twist
 from sensor_msgs.msg import PointCloud2
 from nav_msgs.msg import Odometry, Path
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from std_msgs.msg import Bool, String
@@ -37,6 +38,7 @@ SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+from m20_stair_terrain import build_flights  # noqa: E402
 from m20_collision_guard import CollisionGuard, cloud_xyz  # noqa: E402
 from stairwell_planner import find_active_stairwell_zone, normalize_stairwell_zone, zone_bounds  # noqa: E402
 
@@ -467,7 +469,7 @@ class TwistToNavCmdBridge(Node):
         self.odom_max_stamp_lag_sec = float(self.declare_parameter("odom_max_stamp_lag_sec", 0.80).value)
         self.odom_max_abs_coord_m = float(self.declare_parameter("odom_max_abs_coord_m", 250.0).value)
 
-        # 安全速度上限（平地 <=0.55 m/s，进入楼梯间自动收紧至 stair_max_vx，默认 0.15 m/s）
+        # 安全速度上限（平地 <=0.55 m/s，楼梯基础限速 0.15 m/s，已核实的上行直段可单独授权）
         self.max_vx = float(self.declare_parameter("max_vx", 0.55).value)
         self.max_vy = float(self.declare_parameter("max_vy", 0.35).value)
         self.max_vyaw = float(self.declare_parameter("max_vyaw", 0.55).value)
@@ -508,7 +510,22 @@ class TwistToNavCmdBridge(Node):
             reaction=float(self.declare_parameter("reaction_sec", 0.25).value),
             decel=float(self.declare_parameter("brake_decel", 0.65).value),
         )
+        self.stair_up_vx = float(self.declare_parameter("stair_up_vx", 0.0).value)
+        if self.stair_up_vx and not .15 <= self.stair_up_vx <= .70:
+            raise ValueError("stair_up_vx must be 0 or 0.15..0.70 m/s")
+        self.stair_body_height = float(self.declare_parameter("stair_body_height", .50).value)
+        self.stair_map = None
+        self.stair_path = []
+        self.map_frame = str(self.declare_parameter("stair_map_frame", "world").value)
+        pcd = str(self.declare_parameter("stair_map_file", "").value)
+        if pcd and self.zone_adaptive_mode:
+            try:
+                from map_route_editor import load_pcd_points
+                self.stair_map = load_pcd_points(pcd)
+            except (OSError, ValueError, RuntimeError) as exc:
+                self.get_logger().warning(f"No stair prior, retaining standard guard: {exc}")
         self.guard_reason = "waiting_cloud"
+        self.climb_pub = self.create_publisher(Bool, "/m20/climb_ready", 1)
         self.guard_pub = self.create_publisher(Bool, "/m20/execution_hold", 1)
         self.cloud_sub = self.create_subscription(
             PointCloud2, self.declare_parameter("cloud_topic", "/m20/lidar/points_filtered").value,
@@ -641,6 +658,18 @@ class TwistToNavCmdBridge(Node):
             self.has_cmd = False
             self.awaiting_spline = False
 
+    def _refresh_flights(self):
+        self.guard.flights = []
+        self.guard.confirmed = None
+        try:
+            self.guard.flights = build_flights(self.stair_map, self.stair_path,
+                                               self.stairwell_zones, self.stair_body_height)
+            if self.stairwell_zones and self.stair_path:
+                self.get_logger().info(f"PCD-supported ascending flights: {len(self.guard.flights)}, "
+                                       f"requested cruise: {self.stair_up_vx:.2f} m/s")
+        except (ValueError, IndexError, KeyError, TypeError) as exc:
+            self.get_logger().warning(f"Invalid stair prior, no ascent profile: {exc}")
+
     def _initial_path_callback(self, msg):
         if self.editor_estop_active or self.hard_estop_active or self.soft_estop_active:
             return
@@ -650,6 +679,9 @@ class TwistToNavCmdBridge(Node):
             if stamp <= self.path_stamp_ns or not -0.1 <= age <= 1.0:
                 return
             self.path_stamp_ns = stamp
+            self.stair_path = [(p.pose.position.x, p.pose.position.y, p.pose.position.z)
+                               for p in msg.poses] if msg.header.frame_id == self.map_frame else []
+            self._refresh_flights()
             self.awaiting_spline = self.spline_stamp_ns < stamp
             self.current_out = self.latest_cmd = (0.0, 0.0, 0.0)
             self.has_cmd = False
@@ -738,7 +770,10 @@ class TwistToNavCmdBridge(Node):
                     "Zeroing /NAV_CMD & latching stop until next /initial_path.",
                     throttle_duration_sec=1.0,
                 )
-        if self.guard.update_pose(cur_xyz, yaw) and self._path_seq:
+        odom_time = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if msg.header.frame_id != self.map_frame:
+            self.guard.flights = []
+        if self.guard.update_pose(cur_xyz, yaw, (q.x, q.y, q.z, q.w), odom_time) and self._path_seq:
             self.odom_jump_fault = self.estop_wait_new_path = True
             self.odom_fault_reason = "pose_jump"
             self.has_cmd = False
@@ -751,9 +786,10 @@ class TwistToNavCmdBridge(Node):
             payload = json.loads(msg.data)
             raw_list = payload.get("zones", []) if isinstance(payload, dict) else payload
             if isinstance(raw_list, list):
-                self.stairwell_zones = [
-                    normalize_stairwell_zone(z) for z in raw_list if isinstance(z, dict)
-                ]
+                zones = [normalize_stairwell_zone(z) for z in raw_list if isinstance(z, dict)]
+                if zone_bounds(zones) != zone_bounds(self.stairwell_zones):
+                    self.stairwell_zones = zones
+                    self._refresh_flights()
                 self.get_logger().info(
                     f"Updated {len(self.stairwell_zones)} stairwell zone(s) from {self.stairwell_zones_topic}"
                 )
@@ -1008,12 +1044,28 @@ class TwistToNavCmdBridge(Node):
         gait = GAIT_AGILE_STAIR if self.dryrun and self.in_stairwell else self.active_gait
         dz_x, dz_y, dz_yaw = select_gait_deadzones(gait, self.default_gait)
         raw_x, raw_y, raw_yaw = self.latest_cmd
+        self.guard.zone_id = self.active_stairwell_zone_id if self.in_stairwell else None
+        if (self.in_stairwell and gait == GAIT_AGILE_STAIR and raw_x > 0.
+                and abs(raw_y) < self.stop_epsilon_y):
+            limit = self.guard.up_limit(now_mono, self.stair_up_vx, eff_max_vx)
+            # Avoid toggling the 0.40 rad/s stair yaw deadzone and braking
+            # repeatedly for small tracking corrections after a switchback.
+            # Keep the correction if projected to drift outside the centre.
+            if (limit > eff_max_vx and abs(raw_yaw) < .30 and abs(raw_y) < .10
+                    and self.guard.stays_centered()):
+                raw_yaw = 0.
+            if abs(raw_yaw) < self.stop_epsilon_yaw:
+                eff_max_vx = limit
+        self.active_limits = (eff_max_vx, eff_max_vy, eff_max_vyaw)
         tgt_x = apply_deadzone(raw_x, dz_x, self.stop_epsilon_x, eff_max_vx, self.deadzone_mode)
         tgt_y = apply_deadzone(raw_y, dz_y, self.stop_epsilon_y, eff_max_vy, self.deadzone_mode)
         tgt_yaw = apply_deadzone(raw_yaw, dz_yaw, self.stop_epsilon_yaw, eff_max_vyaw, self.deadzone_mode)
 
         # 5. 变化率限制（目标为 0 时直接归零保证迅速制动）
         out_x = 0.0 if tgt_x == 0.0 else apply_rate_limit(self.current_out[0], tgt_x, self.max_acc_x, dt)
+        # A lower cap takes effect immediately even if the previous
+        # ascent command would otherwise decay over several bridge ticks.
+        out_x = min(out_x, eff_max_vx)
         out_y = 0.0 if tgt_y == 0.0 else apply_rate_limit(self.current_out[1], tgt_y, self.max_acc_y, dt)
         out_yaw = 0.0 if tgt_yaw == 0.0 else apply_rate_limit(self.current_out[2], tgt_yaw, self.max_acc_yaw, dt)
 
@@ -1046,6 +1098,12 @@ class TwistToNavCmdBridge(Node):
         payload = {
             "dryrun": self.dryrun,
             "guard_reason": self.guard_reason,
+            "stair_flights": len(self.guard.flights),
+            "stair_up_vx": self.stair_up_vx,
+            "stair_confirmed": bool(self.in_stairwell and not self.guard.health(now_mono)
+                                    and self.guard.flight_state()),
+            "stair_matches": self.guard.matches,
+            "stair_extra_hits": self.guard.extra_hits,
             "measured_vel": list(self.measured_vel),
             "cloud_age_sec": round(now_mono - self.guard.frames[-1][0], 3) if self.guard.frames else None,
             "motion_state": self.motion_state,
@@ -1088,6 +1146,9 @@ class TwistToNavCmdBridge(Node):
                          or (not self.dryrun and (self.motion_state != STATE_RL_CONTROL
                              or (self.auto_set_gait and self.active_gait != self.gait_sm.target_gait))))
         self.guard_pub.publish(hold)
+        if self.stair_up_vx > 0.:
+            self.climb_pub.publish(Bool(data=bool(not hold.data and self.in_stairwell
+                                               and self.active_limits[0] > self.stair_max_vx and vx > 0.)))
         self._maybe_publish_status(now_mono)
 
         nonzero = (abs(vx) > 1e-3) or (abs(vy) > 1e-3) or (abs(vyaw) > 1e-3)
@@ -1135,12 +1196,12 @@ def main(args=None):
     try:
         node = TwistToNavCmdBridge()
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         if node is not None:
-            # 退出前补发一帧零速度确保底盘平稳停机
-            if not node.dryrun and node.nav_cmd_pub is not None:
+            # A closed ROS context cannot publish a final command.
+            if rclpy.ok() and not node.dryrun and node.nav_cmd_pub is not None:
                 zero = NavCmd()
                 node.nav_cmd_pub.publish(zero)
             node.destroy_node()
