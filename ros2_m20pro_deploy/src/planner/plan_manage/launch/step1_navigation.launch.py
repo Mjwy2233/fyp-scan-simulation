@@ -340,7 +340,7 @@ def _setup(context):
         max_vx_reverse = float(safety.get("max_vx_reverse", max_vx))
         max_vy = float(safety.get("max_vy", 0.40))
         max_vyaw = float(safety.get("max_vyaw", 0.65))
-        heading_error_threshold = float(safety.get("heading_error_threshold", 0.35))
+        heading_error_threshold = float(safety.get("heading_error_threshold", 0.48))
         allow_reverse = bool(safety.get("allow_reverse", False))
         controller_overrides = {
             **common,
@@ -349,10 +349,11 @@ def _setup(context):
             "max_vx_reverse": max_vx_reverse,
             "max_vy": max_vy,
             "max_vyaw": max_vyaw,
+            "kp_yaw": float(safety.get("kp_yaw", 1.15)),
             "heading_error_threshold": heading_error_threshold,
             "allow_reverse": allow_reverse,
             "m20_tracking": True,
-            "max_tracking_lag": 0.14,
+            "max_tracking_lag": float(safety.get("max_tracking_lag", 0.35)),
             "finish_dist": 0.10,
         }
 

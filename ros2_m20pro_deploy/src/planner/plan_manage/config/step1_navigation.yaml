@@ -87,7 +87,9 @@ step1_navigation:
       max_vx_reverse: 0.50
       max_vy: 0.35
       max_vyaw: 0.55
-      heading_error_threshold: 0.35
+      kp_yaw: 1.15
+      heading_error_threshold: 0.48
+      max_tracking_lag: 0.35
       allow_reverse: false
 
   # --------------------------------------------------------------------------

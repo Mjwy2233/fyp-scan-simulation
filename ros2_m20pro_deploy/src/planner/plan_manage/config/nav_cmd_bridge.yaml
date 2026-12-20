@@ -66,7 +66,7 @@ twist_to_nav_cmd_bridge:
     stop_epsilon_xy: 0.06
     stop_epsilon_x: 0.06
     stop_epsilon_y: 0.24
-    stop_epsilon_yaw: 0.22
+    stop_epsilon_yaw: 0.26
     # 收到 /MOTION_INFO 后要求 state==17 (RL 控制) 才允许非零输出
     require_rl_state: true
     # 运行期 /lio/odom 发散与队列积压延迟熔断（彻底杜绝数秒滞后闭环甩尾）
@@ -85,4 +85,4 @@ twist_to_nav_cmd_bridge:
     # 加速度 / 变化率限制 (m/s^2, rad/s^2)
     max_acc_x: 1.0
     max_acc_y: 0.8
-    max_acc_yaw: 1.5
+    max_acc_yaw: 1.0

@@ -214,7 +214,7 @@ private:
       // carrying a lateral offset all the way to the bottom wall.
       const Eigen::Vector3d tangent = traj_[1].evaluateDeBoorT(t_eval);
       const double slope = tangent.z() / std::max(0.08, tangent.head<2>().norm());
-      const double recovery = 0.55 + std::clamp((slope - 0.10) / 0.25, 0., 1.);
+      const double recovery = 0.90 + std::clamp((slope - 0.10) / 0.25, 0., 1.);
       desired_yaw += std::clamp(std::atan2(cross, recovery), -0.45, 0.45);
       if (traj_duration_ - t_eval < 0.25 && pre_pos_error.norm() > finish_dist_)
         desired_yaw = std::atan2(pre_pos_error.y(), pre_pos_error.x());
@@ -251,9 +251,9 @@ private:
     const double fast_up = fast_ascent_ ? std::clamp((run_speed-.30)/.25, 0., 1.) : 0.;
     const double gain = (1. + turn_weight + uphill*(.85 + .65*fast_up)) * kp_yaw_;
     const double yaw_command = std::clamp(gain * yaw_error, -max_vyaw_, max_vyaw_);
-    // Keep the exit threshold above the bridge yaw cutoff (0.22 / 1.5).
+    // Keep the exit threshold above the bridge yaw cutoff (stop_epsilon_yaw / kp_yaw).
     const double align_threshold = (m20_tracking_ && aligning_)
-        ? std::min(0.18, heading_error_threshold_) : heading_error_threshold_;
+        ? std::min(0.24, heading_error_threshold_) : heading_error_threshold_;
     aligning_ = std::abs(yaw_error) > align_threshold;
     if (aligning_)
     {
@@ -263,10 +263,15 @@ private:
       return;
     }
 
-    // 跟踪滞后配速：当机身落后轨迹参考点超过 max_tracking_lag_（如楼梯限速 0.15 m/s）时，
-    // 暂停推进 exec_time_ 并冻结规划器时间轴，避免参考点甩开狗拐过楼梯隔墙引发切角撞墙
+    // 跟踪滞后配速：仅在沿轨迹切向真正落后超过 max_tracking_lag_（或总体偏离极大）时才暂停推进
+    // exec_time_，避免十几厘米横向偏离落入底盘死区后永久冻结时间轴导致 12s 无进展卡死
     const double threshold = max_tracking_lag_ * (m20_tracking_ && lag_paused_ ? 0.70 : 1.0);
-    lag_paused_ = max_tracking_lag_ > 0.0 && exec_time_ < traj_duration_ && pre_pos_error.norm() > threshold;
+    const Eigen::Vector2d ref_vel_xy = ref_vel.head<2>();
+    const double along_lag = ref_vel_xy.norm() > 0.05
+        ? pre_pos_error.dot(ref_vel_xy.normalized())
+        : pre_pos_error.norm();
+    lag_paused_ = max_tracking_lag_ > 0.0 && exec_time_ < traj_duration_ &&
+        (along_lag > threshold || pre_pos_error.norm() > std::max(0.45, 2.0 * threshold));
     // Keep sending the proposed twist so the bridge can re-evaluate it on
     // fresh returns. Freeze both trajectory clocks while the bridge holds zero.
     if (lag_paused_ || bridge_hold_)
