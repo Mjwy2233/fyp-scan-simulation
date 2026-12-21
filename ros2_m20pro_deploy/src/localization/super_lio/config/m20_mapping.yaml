@@ -23,19 +23,23 @@
     lio.map.map_name: "building_1f_2f.pcd"
     # 实机 1F-2F 楼梯验证：0.10 m 体素下采样可清晰保留台阶与扶手轮廓，全图约 1.1 MB
     lio.map.ds_size: 0.10
-    lio.map.save_interval: 500
+    # -1 = 不分片（全程内存缓存，结束建图时一次性降采样落盘单个 .pcd，避免每 500 帧同步写盘导致转弯卡顿重影）
+    lio.map.save_interval: -1
 
     # 山猫 M20 Pro 默认传感器话题（GOS CycloneDDS 模式下由 launch/m20_gos.sh 覆写为 /m20/imu）
     lio.ros.lidar_topic: "/LIDAR/POINTS"
     lio.ros.imu_topic: "/IMU"
+    # 建图雷达队列上限：防止大帧/转弯偶发算力波动累积队列延迟
+    lio.ros.max_lidar_buffer: 4
 
     # 8 = ROBOSENSE（按字段名解析，同时兼容 RoboSense XYZIRT 与纯 XYZI，
     #     并安全处理前后拼接点云的非单调时间戳；如实测确认与 Hesai 完全一致也可试 2）
     lio.sensor.lidar_type: 8
     lio.sensor.m20_self_filter: true
-    lio.sensor.blind: 0.25
-    lio.sensor.maxrange: 60.0
-    lio.sensor.filter_rate: 2
+    lio.sensor.blind: 0.15
+    # 室内/管廊建图收紧至 30.0 m + filter_rate=3，将 RK3588 Observe 耗时由 ~69 ms 压低，防止转弯掉帧重影
+    lio.sensor.maxrange: 30.0
+    lio.sensor.filter_rate: 3
     lio.sensor.enable_downsample: true
     # [调优批注 2026-12-06] 由 0.30 降至 0.15 m：楼梯单段净宽仅 ~1.45 m、踢面 ~0.15 m、踏面 ~0.28 m，
     #   原 0.30 m 降采样过粗会丢失台阶与墙角配准约束导致层间错位；已同步在 super_lio.h/.cpp 将
@@ -60,10 +64,8 @@
     lio.extrinsic.odom_robo: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
     lio.hash_map.hash_capacity: 20000000
-    # [调优批注 2026-12-06] 由 0.30 降至 0.20 m：OctVoxMap 内部八等分为 0.10 m 子体素（与子体素内部
-    #   0.10 m 融合阈值对齐），更贴合楼梯台阶尺度；已同步在 OctVoxMap.hpp 按 resolution_/0.5 缩放
-    #   HKNN 早停距离表 orders_min_dis2，避免近邻搜索提前截断。不宜继续低于 0.15 m 以免搜索半径过窄。
-    lio.hash_map.vox_resolution: 0.20
+    # 0.25 m 体素网格（子体素 0.125 m）：兼顾室内/管廊精度与转弯近邻捕获半径，并加速 RK3588 Observe 查表
+    lio.hash_map.vox_resolution: 0.25
 
     lio.kf.kf_type: 0
     # [批注 2026-12-06] 保持 4 次：ESKF.cpp 在 iter > 2 时写死冻结 KNN 近邻与平面重拟合，
@@ -77,7 +79,8 @@
     lio.output.plan_env_world: false
     lio.output.plan_env_body: false
     lio.output.planner: false
-    lio.output.map: true
+    # 无头 GOS 建图关闭 /lio/cloud_world 实时发布，节省 RK3588 CPU 与 DDS 开销
+    lio.output.map: false
     lio.output.dense: false
     lio.output.pub_step: 5
 

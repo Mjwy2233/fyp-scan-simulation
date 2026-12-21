@@ -55,11 +55,23 @@ namespace scan_planner
     /* parameters */
     M20Route route_;
     bool ordered_route_{false}, settled_{false}, observing_{false};
+    bool flat_follow_odom_z_{false};
+    bool stop_at_corners_{false};
+    double goal_tolerance_{0.12};
+    bool final_goal_occupied_clamped_{false};
+    Eigen::Vector3d clamped_final_pt_{Eigen::Vector3d::Zero()};
+    double clamped_settled_since_{-1.0};
+    double last_odom_yaw_rate_{0.0};
     int64_t route_stamp_{0};
     double last_odom_sec_{-1.0}, last_odom_stamp_{-1.0}, retry_after_{0.};
+    double last_replan_end_sec_{-1.0};
+    double last_unfreeze_sec_{-1.0};
+    double prev_odom_yaw_{0.0};
+    bool have_prev_odom_yaw_{false};
     double stair_up_vx_{0.}, climb_ready_until_{-1.};
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr climb_sub_;
     bool tryOrderedSpline();
+    bool findNearestReachableBeforeObstacle(Eigen::Vector3d& out_pt) const;
     bool admissible(UniformBspline& spline, double start, bool joining);
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr result_pub_;
     void reportRoute(const std::string& state);

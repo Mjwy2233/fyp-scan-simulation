@@ -17,6 +17,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/MotionInfo.msg"
   "msg/StdMsgInt32.msg"
   "msg/StdStatus.msg"
+  "msg/SteerValue.msg"
+  "msg/Steer.msg"
 )
 
 ament_export_dependencies(rosidl_default_runtime)

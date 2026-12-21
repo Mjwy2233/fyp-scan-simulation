@@ -43,6 +43,11 @@ namespace scan_planner
     navi_mode_ = load_parameter<int>(node_, "fsm.navi_mode", -1);
     ordered_route_ = load_parameter<bool>(node_, "fsm.ordered_route", false) &&
                      navi_mode_ == NAVI_MODE::REFERENCE_PATH;
+    flat_follow_odom_z_ = load_parameter<bool>(node_, "fsm.flat_follow_odom_z", false);
+    stop_at_corners_ = load_parameter<bool>(node_, "fsm.stop_at_corners", false);
+    goal_tolerance_ = load_parameter<double>(node_, "fsm.goal_tolerance", 0.12);
+    route_.setFlatMode(flat_follow_odom_z_);
+    route_.setGoalTolerance(goal_tolerance_);
     if (ordered_route_)
       result_pub_ = node_->create_publisher<std_msgs::msg::String>("planning/route_status", 10);
     replan_thresh_ = load_parameter<double>(node_, "fsm.thresh_replan", -1.0);
@@ -382,7 +387,11 @@ namespace scan_planner
       const Eigen::Vector3d b = spline.evaluateDeBoorT(start + (duration - start) * i / steps);
       const double t = start + (duration - start) * (i - 1) / steps;
       const double yaw = estimateYawFromSegment(sweepOrigin(spline, start, t, a, b), b);
-      if (!withinReferenceCorridor(b, reference_route_, max_detour_xy_, max_detour_z_) ||
+      const double allowed_corridor_z = flat_follow_odom_z_ ? 100.0 : max_detour_z_;
+      const bool flat_z_ok = !flat_follow_odom_z_ ||
+                             std::abs(b.z() - odom_pos_.z()) <= std::max(0.25, max_detour_z_);
+      if (!flat_z_ok ||
+          !withinReferenceCorridor(b, reference_route_, max_detour_xy_, allowed_corridor_z) ||
           planner_manager_->grid_map_->getInflateOccupancy(a, yaw) != 0 ||
           (i == steps && planner_manager_->grid_map_->getInflateOccupancy(b, yaw) != 0))
         return false;
@@ -403,6 +412,8 @@ namespace scan_planner
   {
     callEmergencyStop(odom_pos_);
     observing_ = false;
+    final_goal_occupied_clamped_ = false;
+    clamped_settled_since_ = -1.0;
     planner_manager_->grid_map_->setFrontRecheck(false);
     have_target_ = trigger_ = need_hover_stop_ = false;
     replan_fail_count_ = 0;
@@ -444,15 +455,24 @@ namespace scan_planner
       // polynomial that can overshoot turns or skip a nearby return leg.
       route_stamp_ = rclcpp::Time(msg->header.stamp).nanoseconds();
       const Eigen::Vector3d initial_error = waypoints.front() - odom_pos_;
-      if (initial_error.head<2>().norm() > 0.60 || std::abs(initial_error.z()) > 0.35)
+      if (initial_error.head<2>().norm() > 0.60 ||
+          (!flat_follow_odom_z_ && std::abs(initial_error.z()) > 0.35))
         return endRoute("START_MISMATCH");
-      if (initial_error.norm() > 0.08)
+      if (flat_follow_odom_z_)
+      {
+        for (auto &wp : waypoints) wp.z() = odom_pos_.z();
+        end_pt_.z() = odom_pos_.z();
+      }
+      const double init_dist = flat_follow_odom_z_ ? initial_error.head<2>().norm() : initial_error.norm();
+      if (init_dist > 0.08)
         waypoints.insert(waypoints.begin(), odom_pos_);
       reference_route_ = waypoints;
       route_.reset(waypoints, node_->now().seconds());
       visualization_->displayGlobalPathList(waypoints, 0.1, 0);
       have_target_ = have_new_target_ = true;
       observing_ = false;
+      final_goal_occupied_clamped_ = false;
+      clamped_settled_since_ = -1.0;
       planner_manager_->grid_map_->setFrontRecheck(false);
       settled_ = need_hover_stop_ = false;
       replan_fail_count_ = 0;
@@ -492,7 +512,7 @@ namespace scan_planner
     const auto& q = msg->pose.pose.orientation;
     const double age = node_->now().seconds() - stamp;
     if (ordered_route_ && (!std::isfinite(p.x+p.y+p.z+v.x+v.y+v.z+msg->twist.twist.angular.z) ||
-        !std::isfinite(q.x+q.y+q.z+q.w) || stamp <= last_odom_stamp_ || age > 0.35 || age < -0.10))
+        !std::isfinite(q.x+q.y+q.z+q.w) || stamp <= last_odom_stamp_ || age > 0.80 || age < -0.10))
     {
       settled_ = false;
       return;
@@ -519,11 +539,29 @@ namespace scan_planner
     odom_orient_.y() = msg->pose.pose.orientation.y;
     odom_orient_.z() = msg->pose.pose.orientation.z;
 
+    const double prev_stamp = last_odom_stamp_;
     last_odom_stamp_ = stamp;
     last_odom_sec_ = node_->now().seconds();
+    const double cur_yaw = getOdomYaw();
+    double eff_yaw_rate = msg->twist.twist.angular.z;
+    if (!std::isfinite(eff_yaw_rate)) eff_yaw_rate = 0.0;
+    if (have_prev_odom_yaw_ && stamp > prev_stamp + 1e-3 && stamp - prev_stamp < 0.30)
+    {
+      double dy = cur_yaw - prev_odom_yaw_;
+      while (dy > M_PI) dy -= 2.0 * M_PI;
+      while (dy < -M_PI) dy += 2.0 * M_PI;
+      const double fd_wz = dy / (stamp - prev_stamp);
+      if (std::abs(eff_yaw_rate) < 1e-4 && std::abs(fd_wz) > 1e-3)
+        eff_yaw_rate = fd_wz;
+    }
+    last_odom_yaw_rate_ = have_prev_odom_yaw_
+        ? (0.65 * last_odom_yaw_rate_ + 0.35 * std::clamp(eff_yaw_rate, -3.0, 3.0))
+        : std::clamp(eff_yaw_rate, -3.0, 3.0);
+    prev_odom_yaw_ = cur_yaw;
+    have_prev_odom_yaw_ = true;
     if (ordered_route_ && have_target_)
     {
-      const double yaw_rate = msg->twist.twist.angular.z;
+      const double yaw_rate = last_odom_yaw_rate_;
       settled_ = route_.observe(odom_pos_, odom_vel_.norm(), yaw_rate, last_odom_sec_);
       // Extra observations do not command motion, advance the route or
       // reset the 12 s watchdog. A new return still wins in the same scan.
@@ -656,7 +694,47 @@ namespace scan_planner
     if (ordered_route_ && have_target_)
     {
       const double now = node_->now().seconds();
-      if (now - last_odom_sec_ > 0.35) return endRoute("ODOM_LOST");
+      // Single-threaded rclcpp::spin: a heavy A* replan can delay odometryCallback
+      // beyond 0.35s even while /lio/odom is healthy (nav_cmd_bridge enforces 0.35s
+      // real-time braking independently). Allow 1.50s and 0.30s post-replan grace.
+      if (now - last_odom_sec_ > 1.50 && now - last_replan_end_sec_ > 0.30)
+        return endRoute("ODOM_LOST");
+      if (final_goal_occupied_clamped_)
+      {
+        Eigen::Vector3d end_eval = end_pt_;
+        if (flat_follow_odom_z_) end_eval.z() = odom_pos_.z();
+        const double end_yaw = estimateYawFromSegment(odom_pos_, end_eval);
+        const bool still_occ = planner_manager_->grid_map_->getInflateOccupancy(end_eval, end_yaw) != 0;
+        if (!still_occ)
+        {
+          final_goal_occupied_clamped_ = false;
+          clamped_settled_since_ = -1.0;
+        }
+        else
+        {
+          const double d_clamped = (clamped_final_pt_ - odom_pos_).head<2>().norm();
+          if (d_clamped <= 0.35 && odom_vel_.norm() < 0.08)
+          {
+            if (clamped_settled_since_ < 0.0) clamped_settled_since_ = now;
+            if (now - clamped_settled_since_ >= 2.5)
+            {
+              RCLCPP_INFO(node_->get_logger(),
+                          "[M20_TARGET_RECOVERY] Final goal remains occupied; settled at nearest reachable point (%.2f, %.2f), %.2fm from goal",
+                          odom_pos_.x(), odom_pos_.y(), (end_pt_ - odom_pos_).head<2>().norm());
+              return endRoute("REACHED");
+            }
+            if (exec_state_ == GEN_NEW_TRAJ)
+            {
+              retry_after_ = now + 0.35;
+              return;
+            }
+          }
+          else
+          {
+            clamped_settled_since_ = -1.0;
+          }
+        }
+      }
       if (route_.stalled(now)) return endRoute("STALLED");
       if (settled_ && !need_hover_stop_ && exec_state_ == EXEC_TRAJ)
         return endRoute("REACHED");
@@ -796,16 +874,42 @@ namespace scan_planner
       {
         // Allow the controller to finish braking. A spline expiring is
         // never proof of arrival, and a blocked goal stays the original goal.
-        const double distance = (end_pt_ - odom_pos_).norm();
-        const bool last_leg = (local_target_pt_ - end_pt_).norm() < 0.02 &&
+        const double distance = flat_follow_odom_z_
+            ? (end_pt_ - odom_pos_).head<2>().norm()
+            : (end_pt_ - odom_pos_).norm();
+        const double local_to_end = flat_follow_odom_z_
+            ? (local_target_pt_ - end_pt_).head<2>().norm()
+            : (local_target_pt_ - end_pt_).norm();
+        const bool last_leg = local_to_end < 0.02 &&
                               route_.remaining() < planning_horizon_ + 0.25;
-        if (last_leg && distance < 0.45)
+        if (last_leg && distance < std::max(0.45, goal_tolerance_))
         {
+          if (goal_tolerance_ > 0.20 && distance <= goal_tolerance_)
+            return endRoute("REACHED");
           if ((time_now - info->start_time_).seconds() > info->duration_ + 2.5)
             endRoute("GOAL_MISSED");
           return;
         }
         if (time_now.seconds() < retry_after_) return;
+        // Only unfreeze if robot is truly idle (neither translating NOR spinning in place)
+        // and enforce a 3.0s cooldown + 2.5s trajectory age so we never spam replans at 50 Hz.
+        const double now_s = time_now.seconds();
+        const bool traj_old_enough = (now_s - info->start_time_.seconds()) >= 2.5;
+        const bool unfreeze_cooled = (now_s - last_unfreeze_sec_) >= 3.0;
+        const bool stuck_in_exec = !last_leg && traj_old_enough && unfreeze_cooled &&
+                                   odom_vel_.norm() < 0.06 &&
+                                   std::abs(last_odom_yaw_rate_) < 0.12 &&
+                                   route_.secondsWithoutProgress(now_s) >= 3.0;
+        if (stuck_in_exec)
+        {
+          last_unfreeze_sec_ = now_s;
+          RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                               "[M20_UNFREEZE] Robot idle %.1fs in EXEC_TRAJ (wz=%.2f); replanning from current odom",
+                               route_.secondsWithoutProgress(now_s), last_odom_yaw_rate_);
+          go2_execution_frozen_ = false;
+          changeFSMExecState(GEN_NEW_TRAJ, "M20_UNFREEZE");
+          return;
+        }
         if (t_cur >= info->duration_ - 0.01 ||
             (!last_leg && (info->start_pos_ - pos).norm() >= replan_thresh_))
           changeFSMExecState(REPLAN_TRAJ, "M20_PROGRESS");
@@ -1091,14 +1195,22 @@ namespace scan_planner
 
   bool SCANReplanFSM::tryOrderedSpline()
   {
+    if (stop_at_corners_) return false;
     double length = std::min(planning_horizon_, route_.remaining());
-    const double window = std::clamp(self_double_cylinder_offset_, .15, .35);
+    // 紧致过弯：小窗口仅做极轻微内切圆角，不提前大绕弯
+    const double window = 0.14;
     const auto& limits = planner_manager_->pp_;
     const bool graded = grade_speed_ > 0. && route_.gradedLeg(length);
+    Eigen::Vector3d route_origin = route_.ahead(0.);
+    if (flat_follow_odom_z_) route_origin.z() = odom_pos_.z();
     if (!(length >= 0.8 && length <= 4. && limits.max_vel_ > 0. && limits.max_acc_ > 0. &&
           bend_yaw_limit_ > 0.) || (!graded && !route_.flatBend(length, window)) ||
-        (route_.ahead(0.) - start_pt_).norm() > 0.28) return false;
-    auto pt = [&](double s) { return route_.rounded(s, window); };
+        (route_origin - start_pt_).norm() > 0.28) return false;
+    auto pt = [&](double s) {
+      Eigen::Vector3d p = route_.rounded(s, window);
+      if (flat_follow_odom_z_) p.z() = odom_pos_.z();
+      return p;
+    };
     const double step = 0.04;
     const Eigen::Vector3d tangent = (pt(step) - pt(0.)).normalized();
     const double from = std::clamp(tangent.dot(start_pt_ - pt(0.)), -0.12, 0.22);
@@ -1135,7 +1247,7 @@ namespace scan_planner
         dist / v + (std::max(0., v - v0) + (v - v1)) / (2.*limits.max_acc_);
     if (!std::isfinite(duration) || duration > 20. || std::max(v0,v1)*duration > 2.8*dist)
       return false;
-    const int n = std::max(6, static_cast<int>(std::ceil(duration / 0.33)));
+    const int n = std::max(6, static_cast<int>(std::ceil(duration / 0.22)));
     const double dt = duration / n;
     Eigen::MatrixXd controls(3, n + 3);
     for (int i = 0; i <= n; ++i)
@@ -1161,6 +1273,46 @@ namespace scan_planner
     return true;
   }
 
+  bool SCANReplanFSM::findNearestReachableBeforeObstacle(Eigen::Vector3d& out_pt) const
+  {
+    const double max_scan = std::min(planning_horizon_, route_.remaining());
+    if (max_scan < 0.40) return false;
+    auto routePt = [&](double d) {
+      Eigen::Vector3d p = route_.ahead(d);
+      if (flat_follow_odom_z_) p.z() = odom_pos_.z();
+      return p;
+    };
+    double last_free_d = -1.0;
+    bool hit_obstacle = false;
+    for (double d = 0.25; d <= max_scan; d += 0.12)
+    {
+      const Eigen::Vector3d p = routePt(d);
+      const Eigen::Vector3d prev = routePt(std::max(0.0, d - 0.15));
+      const double yaw = estimateYawFromSegment(prev, p);
+      if (planner_manager_->grid_map_->getInflateOccupancy(p, yaw) != 0)
+      {
+        hit_obstacle = true;
+        break;
+      }
+      last_free_d = d;
+    }
+    double chosen_d = hit_obstacle ? (last_free_d - 0.18) : (0.55 * max_scan);
+    if (chosen_d < 0.35) return false;
+    const Eigen::Vector3d cand = routePt(chosen_d);
+    const double yaw = estimateYawFromSegment(start_pt_, cand);
+    if (planner_manager_->grid_map_->getInflateOccupancy(cand, yaw) != 0) return false;
+    if ((cand - start_pt_).head<2>().norm() < 0.35) return false;
+    if ((cand - local_target_pt_).head<2>().norm() < 0.30) return false;
+    // Never pick a fallback target behind the robot's current pose along the route!
+    const Eigen::Vector2d seg_dir = (routePt(std::min(route_.remaining(), chosen_d + 0.20)) -
+                                     routePt(std::max(0.0, chosen_d - 0.20))).head<2>();
+    if (seg_dir.norm() > 1e-4 &&
+        (cand - odom_pos_).head<2>().dot(seg_dir.normalized()) <= 0.25)
+      return false;
+    out_pt = cand;
+    return true;
+  }
+
   bool SCANReplanFSM::callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj)
   {
 
@@ -1170,6 +1322,23 @@ namespace scan_planner
       getLocalTarget();
       plan_success = planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_,
           local_target_vel_, (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj);
+      if (!plan_success && ordered_route_ && !flag_randomPolyTraj)
+      {
+        Eigen::Vector3d fallback_pt;
+        if (findNearestReachableBeforeObstacle(fallback_pt))
+        {
+          local_target_pt_ = fallback_pt;
+          local_target_vel_.setZero();
+          plan_success = planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_,
+              local_target_pt_, local_target_vel_, true, false);
+          if (plan_success)
+          {
+            RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                                 "[M20_TARGET_RECOVERY] Corridor blocked ahead; advancing to nearest reachable point (%.2f, %.2f) before replanning onward",
+                                 local_target_pt_.x(), local_target_pt_.y());
+          }
+        }
+      }
     }
     have_new_target_ = false;
 
@@ -1229,6 +1398,7 @@ namespace scan_planner
       visualization_->displayOptimalTraj(info->position_traj_, 0);
     }
 
+    last_replan_end_sec_ = node_->now().seconds();
     return plan_success;
   }
 
@@ -1274,22 +1444,103 @@ namespace scan_planner
     const double max_acc = planner_manager_->pp_.max_acc_;
     if (ordered_route_)
     {
-      const double ahead = route_.lookahead(planning_horizon_);
-      local_target_pt_ = route_.ahead(ahead);
+      auto routePt = [&](double d) {
+        Eigen::Vector3d p = route_.ahead(d);
+        if (flat_follow_odom_z_) p.z() = odom_pos_.z();
+        return p;
+      };
+      auto routeTangent = [&](double d) {
+        const double d0 = std::max(0.0, d - 0.18);
+        const double d1 = std::min(route_.remaining(), d + 0.18);
+        Eigen::Vector3d dir = routePt(d1) - routePt(d0);
+        if (flat_follow_odom_z_) dir.z() = 0.0;
+        if (dir.head<2>().norm() < 1e-4)
+        {
+          const double y = getOdomYaw();
+          return Eigen::Vector3d(std::cos(y), std::sin(y), 0.0);
+        }
+        return dir.normalized();
+      };
+      auto ptOccupied = [&](const Eigen::Vector3d &p, double yaw) {
+        return planner_manager_->grid_map_->getInflateOccupancy(p, yaw) != 0;
+      };
+      auto setVelocityForDistance = [&](double d_arc, bool force_stop) {
+        local_target_vel_.setZero();
+        if (force_stop) return;
+        const double after = route_.remaining() - d_arc;
+        if (after > 0.02 && max_acc > 0.)
+        {
+          Eigen::Vector3d dir = routeTangent(d_arc);
+          const double cruise = max_vel;
+          double v_mag = std::min(cruise, std::sqrt(2. * max_acc * after));
+          // 弯道防外摆/防猛提前绕弯：若末端切向与起止弦线夹角较大，将末端速度收敛到弦线方向并顺势减速，
+          // 避免 5 次多项式为凑出弯切向而向外甩大弯（允许紧贴折线或轻微内切）。
+          Eigen::Vector2d chord = (local_target_pt_ - start_pt_).head<2>();
+          if (chord.norm() > 0.20)
+          {
+            const Eigen::Vector2d chord_dir = chord.normalized();
+            const Eigen::Vector2d tang_dir = dir.head<2>().normalized();
+            const double cos_ang = std::clamp(chord_dir.dot(tang_dir), -1.0, 1.0);
+            if (cos_ang < 0.96)
+            {
+              Eigen::Vector2d blended = chord_dir * 0.75 + tang_dir * 0.25;
+              if (blended.norm() > 1e-4)
+              {
+                blended.normalize();
+                dir.x() = blended.x();
+                dir.y() = blended.y();
+              }
+              v_mag *= std::clamp(cos_ang, 0.15, 1.0);
+            }
+          }
+          local_target_vel_ = dir * v_mag;
+          if (flat_follow_odom_z_) local_target_vel_.z() = 0.0;
+        }
+      };
+
+      double ahead = route_.lookahead(planning_horizon_);
+      bool stopping_at_corner = false;
+      if (stop_at_corners_)
+      {
+        // Stop cleanly at sharp corners (>35 deg) instead of curving early;
+        // once within 0.28m of the apex, advance target onto the outgoing leg
+        // so the controller spins in place and departs straight.
+        const double corner_d = route_.nextCornerDist(ahead, 0.61, 0.28);
+        if (corner_d > 0.0 && corner_d < ahead - 0.05)
+        {
+          ahead = corner_d;
+          stopping_at_corner = true;
+        }
+      }
+      local_target_pt_ = routePt(ahead);
+
+      // Track whether the final route endpoint itself is occupied in live GridMap.
+      Eigen::Vector3d end_eval = end_pt_;
+      if (flat_follow_odom_z_) end_eval.z() = odom_pos_.z();
+      const double end_yaw = estimateYawFromSegment(
+          routePt(std::max(0.0, route_.remaining() - 0.30)), end_eval);
+      const bool final_end_occ =
+          (route_.remaining() <= planning_horizon_ + 0.5) && ptOccupied(end_eval, end_yaw);
+      if (!final_end_occ)
+      {
+        final_goal_occupied_clamped_ = false;
+        clamped_settled_since_ = -1.0;
+      }
+
       // A local goal on the far edge of a box forces SCAN to return too
       // soon. Try a parallel exit on straight flat sections only. The full
       // optimized curve must still pass admissible() before publication.
-      const Eigen::Vector3d origin = route_.ahead(0.);
+      const Eigen::Vector3d origin = routePt(0.);
       const Eigen::Vector3d delta = local_target_pt_ - origin;
       const double length = delta.head<2>().norm();
-      if (length > 1.0 && length >= 0.99 * ahead && std::abs(delta.z()) < 0.08)
+      if (length > 1.0 && length >= 0.99 * ahead &&
+          (flat_follow_odom_z_ || std::abs(delta.z()) < 0.08))
       {
         const Eigen::Vector3d tangent(delta.x()/length, delta.y()/length, 0.);
         const Eigen::Vector3d normal(-tangent.y(), tangent.x(), 0.);
         const double yaw = std::atan2(delta.y(), delta.x());
         auto occupied = [&](double d, double offset) {
-          return planner_manager_->grid_map_->getInflateOccupancy(
-              route_.ahead(d) + offset * normal, yaw) != 0;
+          return ptOccupied(routePt(d) + offset * normal, yaw);
         };
         double first = -1., last = -1.;
         for (double d = 0.; d <= ahead; d += 0.05)
@@ -1302,29 +1553,121 @@ namespace scan_planner
         {
           const double side = (start_pt_ - origin).dot(normal) < -0.04 ? -1. : 1.;
           const double exit = std::min(ahead, std::max(1.15, last + 0.15));
-          for (double offset : {0.68 * side, 0.78 * side, -0.68 * side, -0.78 * side})
+          for (double offset : {0.48 * side, 0.68 * side, 0.78 * side,
+                                -0.48 * side, -0.68 * side, -0.78 * side})
           {
-            if (std::abs(offset) > max_detour_xy_) continue;
+            if (max_detour_xy_ > 0. && std::abs(offset) > max_detour_xy_) continue;
             bool clear = true;
             for (double d = first; clear && d < exit; d += 0.04)
               clear = !occupied(d, offset);
             if (!clear || occupied(exit, offset)) continue;
-            local_target_pt_ = route_.ahead(exit) + offset * normal;
+            local_target_pt_ = routePt(exit) + offset * normal;
             local_target_vel_ = tangent * (0.65 * max_vel);
+            if (flat_follow_odom_z_) local_target_vel_.z() = 0.0;
             return;
           }
         }
       }
-      local_target_vel_.setZero();
-      const double after = route_.remaining() - ahead;
-      if (after > 0.02)
+
+      setVelocityForDistance(ahead, stopping_at_corner);
+
+      // Automatic occupied-target recovery: if the local target (or a clicked
+      // waypoint) falls inside a live obstacle, shift laterally, skip forward
+      // to the next clear point on the route, or clamp to the nearest reachable
+      // free point before the obstacle so the robot advances and keeps replanning.
+      const double target_yaw = estimateYawFromSegment(
+          routePt(std::max(0.0, ahead - 0.30)), local_target_pt_);
+      if (ptOccupied(local_target_pt_, target_yaw))
       {
-        // Do not impose a stop on a moving local horizon just before the
-        // actual endpoint. Preserve room to brake along the remaining arc.
-        const Eigen::Vector3d dir = route_.ahead(ahead + 0.18) - route_.ahead(ahead - 0.18);
-        const double cruise = max_vel * std::clamp(ahead / planning_horizon_, 0.45, 1.0);
-        if (dir.norm() > 1e-4 && max_acc > 0.)
-          local_target_vel_ = dir.normalized() * std::min(cruise, std::sqrt(2.*max_acc*after));
+        const double max_lat = max_detour_xy_ > 0.05 ? max_detour_xy_ : 0.85;
+        const Eigen::Vector3d t_hat = routeTangent(ahead);
+        const Eigen::Vector3d n_hat(-t_hat.y(), t_hat.x(), 0.0);
+        const double side = (start_pt_ - routePt(0.)).dot(n_hat) < -0.04 ? -1. : 1.;
+
+        // Tier 1: lateral bypass right around the occupied local target
+        for (double mag : {0.18, 0.32, 0.48, 0.64, 0.80})
+        {
+          if (mag > max_lat) continue;
+          for (double sgn : {side, -side})
+          {
+            const Eigen::Vector3d cand = local_target_pt_ + (mag * sgn) * n_hat;
+            const double yaw = estimateYawFromSegment(start_pt_, cand);
+            if (!ptOccupied(cand, yaw))
+            {
+              local_target_pt_ = cand;
+              setVelocityForDistance(ahead, route_.remaining() - ahead < 0.25);
+              RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                                   "[M20_TARGET_RECOVERY] Target occupied at ahead=%.2fm; shifted laterally by %.2fm",
+                                   ahead, mag * sgn);
+              return;
+            }
+          }
+        }
+
+        // Tier 2: skip forward along the route to the next clear point (replan onward)
+        const double max_fwd = std::min(route_.remaining(), ahead + 3.0);
+        for (double d = ahead + 0.15; d <= max_fwd + 1e-6; d += 0.15)
+        {
+          const Eigen::Vector3d base = routePt(d);
+          const Eigen::Vector3d td = routeTangent(d);
+          const Eigen::Vector3d nd(-td.y(), td.x(), 0.0);
+          for (double off : {0.0, 0.25 * side, -0.25 * side, 0.48 * side, -0.48 * side,
+                             0.70 * side, -0.70 * side})
+          {
+            if (std::abs(off) > max_lat) continue;
+            const Eigen::Vector3d cand = base + off * nd;
+            const double yaw = estimateYawFromSegment(routePt(std::max(0.0, d - 0.30)), cand);
+            if (!ptOccupied(cand, yaw))
+            {
+              local_target_pt_ = cand;
+              setVelocityForDistance(d, false);
+              route_.noteOccupiedSkip(route_.progress() + d);
+              RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                                   "[M20_TARGET_RECOVERY] Waypoint occupied at ahead=%.2fm; skipped forward to d=%.2fm (lat=%.2fm)",
+                                   ahead, d, off);
+              return;
+            }
+          }
+        }
+
+        // Tier 3: pull back to the farthest reachable free point before the obstacle
+        for (double d = ahead - 0.15; d >= 0.25; d -= 0.15)
+        {
+          const Eigen::Vector3d base = routePt(d);
+          const Eigen::Vector3d td = routeTangent(d);
+          const Eigen::Vector3d nd(-td.y(), td.x(), 0.0);
+          for (double off : {0.0, 0.20 * side, -0.20 * side, 0.42 * side, -0.42 * side,
+                             0.65 * side, -0.65 * side})
+          {
+            if (std::abs(off) > max_lat) continue;
+            const Eigen::Vector3d cand = base + off * nd;
+            // Never pull back to a point behind the robot's current pose along the route
+            if (td.head<2>().norm() > 1e-4 &&
+                (cand - odom_pos_).head<2>().dot(td.head<2>().normalized()) <= 0.20)
+              continue;
+            const double yaw = estimateYawFromSegment(start_pt_, cand);
+            if (!ptOccupied(cand, yaw))
+            {
+              local_target_pt_ = cand;
+              local_target_vel_.setZero();
+              if (final_end_occ)
+              {
+                final_goal_occupied_clamped_ = true;
+                clamped_final_pt_ = local_target_pt_;
+              }
+              RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                                   "[M20_TARGET_RECOVERY] Target occupied; clamped to nearest reachable point d=%.2fm (lat=%.2fm, final_occ=%d)",
+                                   d, off, final_end_occ ? 1 : 0);
+              return;
+            }
+          }
+        }
+
+        if (final_end_occ && route_.remaining() <= 1.8)
+        {
+          final_goal_occupied_clamped_ = true;
+          clamped_final_pt_ = odom_pos_;
+        }
       }
       return;
     }

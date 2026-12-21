@@ -40,8 +40,8 @@ step1_navigation:
     # 启用 Twist -> /NAV_CMD 桥接节点；首次上机默认 bridge_dryrun=true（仅发 /cmd_vel_dryrun）
     enable_nav_cmd_bridge: true
     bridge_dryrun: true
-    # 默认普通模式 0x1001（后续调楼梯时可恢复 flat/stair）
-    default_gait: "basic"
+    # 默认楼梯模式 (agile_stair 0x3003)
+    default_gait: "stair"
     auto_set_gait: true
     # 真机默认启用 Web 地图选点编辑器（浏览器打开 http://10.21.31.104:8088 选 x,y 定目标/编路线/急停）
     enable_map_editor: true
@@ -83,11 +83,18 @@ step1_navigation:
     # 平地 vx<=0.55，标定楼梯区由 nav_cmd_bridge 自动收紧至 vx<=0.15。
     # 默认先原地转向，回差 0.35 / 0.18 rad。
     safety_limits:
-      max_vx: 0.55
-      max_vx_reverse: 0.50
+      max_vx: 0.80
+      max_vx_reverse: 0.60
       max_vy: 0.35
       max_vyaw: 0.55
-      kp_yaw: 1.15
+      time_forward: 0.20
+      kp_yaw: 1.45
+      kd_yaw: 0.25
+      turn_boost_gain: 0.0
+      turn_slowdown_factor: 0.0
+      cross_track_recovery: 1.30
+      max_cross_track_yaw: 0.25
+      finish_dist: 0.45
       heading_error_threshold: 0.48
       max_tracking_lag: 0.35
       allow_reverse: false

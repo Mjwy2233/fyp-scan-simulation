@@ -349,12 +349,18 @@ def _setup(context):
             "max_vx_reverse": max_vx_reverse,
             "max_vy": max_vy,
             "max_vyaw": max_vyaw,
-            "kp_yaw": float(safety.get("kp_yaw", 1.15)),
+            "time_forward": float(safety.get("time_forward", 0.25)),
+            "kp_yaw": float(safety.get("kp_yaw", 1.35)),
+            "kd_yaw": float(safety.get("kd_yaw", 0.24)),
+            "turn_boost_gain": float(safety.get("turn_boost_gain", 0.0)),
+            "turn_slowdown_factor": float(safety.get("turn_slowdown_factor", 0.0)),
+            "cross_track_recovery": float(safety.get("cross_track_recovery", 1.45)),
+            "max_cross_track_yaw": float(safety.get("max_cross_track_yaw", 0.28)),
             "heading_error_threshold": heading_error_threshold,
             "allow_reverse": allow_reverse,
             "m20_tracking": True,
             "max_tracking_lag": float(safety.get("max_tracking_lag", 0.35)),
-            "finish_dist": 0.10,
+            "finish_dist": float(safety.get("finish_dist", 0.45)),
         }
 
         # GOS 跨版本 DDS IMU 转发：以 FastDDS 接收 AOS /IMU 并转发至本机 /m20/imu

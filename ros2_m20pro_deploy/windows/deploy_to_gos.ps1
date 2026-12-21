@@ -133,7 +133,7 @@ fi
 if [ "$doSvc" = "true" ]; then
   bash "`$REPO/scripts/install_gos_hub_service.sh"
 else
-  pkill -f 'm20_web_supervisor\.py' || true
+  pkill -f '[m]20_web_supervisor\.py' || true
   sleep 1
   nohup python3 "`$REPO/scripts/m20_web_supervisor.py" </dev/null >"`$WS/data/logs/hub_8090.log" 2>&1 &
   sleep 1

@@ -193,6 +193,26 @@
     border: 1px solid #FCA5A5;
     color: #B91C1C;
   }
+  .inspection-done-pill {
+    position: absolute;
+    left: 14px;
+    bottom: 14px;
+    z-index: 16;
+    display: none;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 16px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 800;
+    background: rgba(236, 253, 245, 0.97);
+    border: 1.5px solid #10B981;
+    color: #047857;
+    box-shadow: 0 6px 18px rgba(16, 185, 129, 0.22);
+    backdrop-filter: blur(8px);
+    pointer-events: none;
+  }
+  .inspection-done-pill.show { display: inline-flex; }
   .tele-pill b {
     font-family: var(--mono);
     font-variant-numeric: tabular-nums;
@@ -291,7 +311,7 @@
     height: 100%;
     display: block;
   }
-  #mapCanvas { cursor: crosshair; }
+  #mapCanvas { cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M12 2v7M12 15v7M2 12h7M15 12h7' stroke='%23052E16' stroke-width='3.2' stroke-linecap='round'/%3E%3Cpath d='M12 2v7M12 15v7M2 12h7M15 12h7' stroke='%2316A34A' stroke-width='1.8' stroke-linecap='round'/%3E%3Ccircle cx='12' cy='12' r='1.6' fill='%2316A34A' stroke='%23052E16' stroke-width='0.8'/%3E%3C/svg%3E") 12 12, crosshair; }
   #rvizCanvas { display: none; cursor: grab; background: #F8FAFC; }
   #rvizCanvas:active { cursor: grabbing; }
 
@@ -1091,6 +1111,17 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="1" fill="currentColor"/></svg>
               单点目标
             </button>
+            <button id="toolEraser" class="tool-btn" onclick="setTool('eraser')" title="橡皮擦：按住左键涂抹去除当前切片噪点（不改原始 .pcd 地图）">
+              🧹 橡皮擦
+            </button>
+            <div id="eraserInlineWrap" class="yaw-inline" title="仅擦除当前切片噪点，不修改原始地图文件">
+              <span>半径</span>
+              <input id="eraserRadiusM" type="number" step="0.05" min="0.10" max="2.50" value="0.35" style="width:46px;" />
+              <span>m</span>
+              <button class="btn btn-xs" onclick="undoEraserStroke()" title="撤销上一笔擦除">↩撤销</button>
+              <button class="btn btn-xs btn-solid-primary" onclick="saveErasedSlice()" title="将当前切片与擦除结果额外保存为独立切片文件（不覆盖原 .pcd）">💾保存切片</button>
+              <button class="btn btn-xs" onclick="resetErasedSlice()" title="还原未擦除的原图切片">↺还原</button>
+            </div>
             <button id="toolPortal" class="tool-btn" onclick="setTool('portal')" title="在当前平层点击标定楼梯口点 (stair1 / stair2)，标齐后自动静默生成 3D 楼梯路径">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 4h3a2 2 0 0 1 2 2v14"/><path d="M2 20h3"/><path d="M13 20h9"/><path d="M10 12v.01"/><path d="M13 4.562v16.157a1 1 0 0 1-1.242.97L5 20V5.562a2 2 0 0 1 1.515-1.94l4-1A2 2 0 0 1 13 4.561Z"/></svg>
               标楼梯口
@@ -1110,6 +1141,15 @@
             <button class="tool-btn" onclick="resetView()" title="视图自动居中适配">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
               适配视角
+            </button>
+            <button class="tool-btn" onclick="rotateMapView(2)" title="平面图逆时针旋转 2°（仅旋转显示视角，不改变地图坐标）">
+              ↺ 逆时针2°
+            </button>
+            <button class="tool-btn" id="btnViewRotReset" onclick="rotateMapView(0, true)" title="点击重置旋转角为 0°" style="min-width:38px;justify-content:center;font-family:var(--mono);font-size:11px;padding:4px 6px;">
+              0°
+            </button>
+            <button class="tool-btn" onclick="rotateMapView(-2)" title="平面图顺时针旋转 2°（仅旋转显示视角，不改变地图坐标）">
+              ↻ 顺时针2°
             </button>
             <button class="tool-btn active" id="btnBodySlice" onclick="toggleBodySliceMode()" title="仅显示机器狗机身高度切片，避免管廊天花板/管线重叠">
               机身切片
@@ -1141,6 +1181,8 @@
 
         <!-- 左下角机器狗位置提示条（跨层跳转 / 越界告警） -->
         <button id="robotLocatePill" class="robot-locate-pill" onclick="onRobotLocatePillClick()"></button>
+        <!-- 左下角巡检完成提示 -->
+        <div id="inspectionDonePill" class="inspection-done-pill">✓ 巡检完成</div>
 
         <!-- 右下角悬浮图例 -->
         <div class="map-legend">
@@ -1155,9 +1197,9 @@
       </div>
 
       <!-- 下方双副显示区 (32%, 50% : 50%) -->
-      <div class="bottom-row">
+      <div class="bottom-row" id="bottomRow">
         <!-- 左下：路径高程剖面图 (S -> Z) -->
-        <div class="card sub-card">
+        <div class="card sub-card" id="profileSubCard">
           <div class="sub-hdr">
             <div class="sub-title">路径高程剖面 <span>(S → Z)</span></div>
             <div class="sub-stats" id="profileStats">总长: <b>--</b> | 高差: <b>--</b> | 最大坡度: <b>--</b></div>
@@ -1222,6 +1264,16 @@
         <div id="simCtrlSubrow" class="cta-subrow">
           <button class="btn" onclick="stopSimulation(false)">⏸ 暂停</button>
           <button class="btn" onclick="stopSimulation(true)">⏹ 重置起点</button>
+        </div>
+        <div id="realResumeSubrow" class="cta-subrow" style="flex-direction:column;gap:6px;">
+          <button id="btnResumeRoute" class="btn btn-primary" style="width:100%;" onclick="resumeRemainingRoute()">↻ 从当前位置继续 / 恢复重试</button>
+          <label style="display:flex;align-items:center;justify-content:space-between;font-size:11.5px;color:var(--text-2);cursor:pointer;padding:2px 4px;">
+            <span style="display:flex;align-items:center;gap:6px;">
+              <input id="chkAutoRetry" type="checkbox" checked onchange="onToggleAutoRetry(this.checked)" />
+              <span>遇障/停顿自动重试</span>
+            </span>
+            <span id="autoRetryBadge" style="font-size:10.5px;color:#047857;font-weight:700;">已开启</span>
+          </label>
         </div>
         <div id="realPreflightBox" class="preflight-box">
           <div class="pf-hdr">
@@ -1497,9 +1549,13 @@ const state = {
   poseDragWorld: null,
   lastPreflight: null,
   // 2D 视图变换与交互
-  view: { cx: 0, cy: 0, scale: 46 },
+  view: { cx: 0, cy: 0, scale: 46, rotDeg: 0 },
   panning: false,
   panStart: null,
+  erasing: false,
+  eraserStrokeCircles: [],
+  eraserStrokeCount: 0,
+  eraserErasedPoints: 0,
   boxDrawing: false,
   boxStartWorld: null,
   boxPreviewWorld: null,
@@ -1621,18 +1677,44 @@ function getActiveRobotPose() {
 // ==============================================================================
 // 3. 2D 坐标变换与视角适配
 // ==============================================================================
+function getViewRotRad() {
+  return ((state.view.rotDeg || 0) * Math.PI) / 180.0;
+}
+function rotateMapView(deltaDeg, reset = false) {
+  if (reset) {
+    state.view.rotDeg = 0;
+  } else {
+    let next = Math.round(((state.view.rotDeg || 0) + deltaDeg) * 10) / 10;
+    while (next > 180) next -= 360;
+    while (next <= -180) next += 360;
+    state.view.rotDeg = next;
+  }
+  const lbl = document.getElementById("btnViewRotReset");
+  if (lbl) lbl.textContent = `${state.view.rotDeg}°`;
+  drawMap();
+}
 function worldToScreen(wx, wy) {
   const w = mapCanvas.clientWidth, h = mapCanvas.clientHeight;
+  const dx = wx - state.view.cx;
+  const dy = wy - state.view.cy;
+  const th = getViewRotRad();
+  const c = Math.cos(th), s = Math.sin(th);
+  const rx = dx * c - dy * s;
+  const ry = dx * s + dy * c;
   return [
-    w * 0.5 + (wx - state.view.cx) * state.view.scale,
-    h * 0.5 - (wy - state.view.cy) * state.view.scale,
+    w * 0.5 + rx * state.view.scale,
+    h * 0.5 - ry * state.view.scale,
   ];
 }
 function screenToWorld(sx, sy) {
   const w = mapCanvas.clientWidth, h = mapCanvas.clientHeight;
+  const rx = (sx - w * 0.5) / state.view.scale;
+  const ry = -(sy - h * 0.5) / state.view.scale;
+  const th = getViewRotRad();
+  const c = Math.cos(th), s = Math.sin(th);
   return [
-    state.view.cx + (sx - w * 0.5) / state.view.scale,
-    state.view.cy - (sy - h * 0.5) / state.view.scale,
+    state.view.cx + rx * c + ry * s,
+    state.view.cy - rx * s + ry * c,
   ];
 }
 function resetView() {
@@ -1642,24 +1724,32 @@ function resetView() {
   }
   const gxy = state.slice.ground_xy || [];
   const oxy = state.slice.obs_xy || [];
-  const xs = [], ys = [];
-  for (let i = 0; i < gxy.length; i += 2) { xs.push(gxy[i]); ys.push(gxy[i + 1]); }
-  for (let i = 0; i < oxy.length; i += 2) { xs.push(oxy[i]); ys.push(oxy[i + 1]); }
-  let xMin, xMax, yMin, yMax;
-  if (xs.length >= 20) {
-    xs.sort((a, b) => a - b); ys.sort((a, b) => a - b);
-    xMin = xs[Math.floor(xs.length * 0.03)]; xMax = xs[Math.floor(xs.length * 0.97)];
-    yMin = ys[Math.floor(ys.length * 0.03)]; yMax = ys[Math.floor(ys.length * 0.97)];
+  const th = getViewRotRad();
+  const c = Math.cos(th), s = Math.sin(th);
+  const rxs = [], rys = [];
+  const pushRot = (x, y) => { rxs.push(x * c - y * s); rys.push(x * s + y * c); };
+  for (let i = 0; i < gxy.length; i += 2) pushRot(gxy[i], gxy[i + 1]);
+  for (let i = 0; i < oxy.length; i += 2) pushRot(oxy[i], oxy[i + 1]);
+  let rxMin, rxMax, ryMin, ryMax;
+  if (rxs.length >= 20) {
+    rxs.sort((a, b) => a - b); rys.sort((a, b) => a - b);
+    rxMin = rxs[Math.floor(rxs.length * 0.03)]; rxMax = rxs[Math.floor(rxs.length * 0.97)];
+    ryMin = rys[Math.floor(rys.length * 0.03)]; ryMax = rys[Math.floor(rys.length * 0.97)];
   } else {
     const b = state.slice.bounds || { x_min: -5, x_max: 5, y_min: -5, y_max: 5 };
-    xMin = b.x_min; xMax = b.x_max; yMin = b.y_min; yMax = b.y_max;
+    const corners = [[b.x_min, b.y_min], [b.x_min, b.y_max], [b.x_max, b.y_min], [b.x_max, b.y_max]];
+    const crs = corners.map(([x, y]) => [x * c - y * s, x * s + y * c]);
+    rxMin = Math.min(...crs.map(p => p[0])); rxMax = Math.max(...crs.map(p => p[0]));
+    ryMin = Math.min(...crs.map(p => p[1])); ryMax = Math.max(...crs.map(p => p[1]));
   }
-  const dx = Math.max(2.5, xMax - xMin);
-  const dy = Math.max(2.5, yMax - yMin);
+  const dx = Math.max(2.5, rxMax - rxMin);
+  const dy = Math.max(2.5, ryMax - ryMin);
   const w = mapCanvas.clientWidth || 900;
   const h = mapCanvas.clientHeight || 560;
-  state.view.cx = 0.5 * (xMin + xMax);
-  state.view.cy = 0.5 * (yMin + yMax);
+  const rcx = 0.5 * (rxMin + rxMax);
+  const rcy = 0.5 * (ryMin + ryMax);
+  state.view.cx = rcx * c + rcy * s;
+  state.view.cy = -rcx * s + rcy * c;
   state.view.scale = Math.max(10, Math.min(180, 0.78 * Math.min(w / dx, h / dy)));
   drawMap();
 }
@@ -1671,13 +1761,74 @@ function setTool(tool) {
   state.tool = tool;
   document.getElementById("toolFloorPath").className = "tool-btn" + (tool === "floor_path" ? " active" : "");
   document.getElementById("toolGoal").className = "tool-btn" + (tool === "goal" ? " active-amber" : "");
+  const btnEr = document.getElementById("toolEraser");
+  if (btnEr) btnEr.className = "tool-btn" + (tool === "eraser" ? " active-amber" : "");
+  const erWrap = document.getElementById("eraserInlineWrap");
+  if (erWrap) erWrap.classList.toggle("show", tool === "eraser" || state.eraserStrokeCount > 0);
   document.getElementById("toolPortal").className = "tool-btn" + (tool === "portal" ? " active-purple" : "");
   document.getElementById("toolBox").className = "tool-btn" + (tool === "box" ? " active-purple" : "");
   document.getElementById("toolPose").className = "tool-btn" + (tool === "pose" ? " active" : "");
   document.getElementById("yawInlineWrap").classList.toggle("show", tool === "pose");
-  mapCanvas.style.cursor = tool === "box" ? "cell" : "crosshair";
+  const greenCrosshair = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M12 2v7M12 15v7M2 12h7M15 12h7' stroke='%23052E16' stroke-width='3.2' stroke-linecap='round'/%3E%3Cpath d='M12 2v7M12 15v7M2 12h7M15 12h7' stroke='%2316A34A' stroke-width='1.8' stroke-linecap='round'/%3E%3Ccircle cx='12' cy='12' r='1.6' fill='%2316A34A' stroke='%23052E16' stroke-width='0.8'/%3E%3C/svg%3E") 12 12, crosshair`;
+  mapCanvas.style.cursor = tool === "box" ? "cell" : (tool === "eraser" ? "none" : greenCrosshair);
   state.snapTarget = null;
   drawMap();
+}
+
+function getEraserRadiusM() {
+  const inp = document.getElementById("eraserRadiusM");
+  const v = inp ? parseFloat(inp.value) : 0.35;
+  return Number.isFinite(v) ? Math.max(0.10, Math.min(2.50, v)) : 0.35;
+}
+
+async function applyEraserStrokeToServer(circles) {
+  if (!circles || !circles.length) return;
+  const layer = getActiveLayer();
+  const res = await apiPost("/api/eraser/apply", {
+    circles,
+    view_mode: state.sliceViewMode,
+    body_lo: state.bodySliceLo,
+    body_hi: state.bodySliceHi,
+    z_floor: layer.z_floor ?? 0.0,
+  });
+  if (!res || !res.ok) {
+    showToast((res && res.error) || "擦除失败", true);
+    return;
+  }
+  state.eraserStrokeCount = res.stroke_count || 0;
+  state.eraserErasedPoints = res.erased_points || 0;
+  const erWrap = document.getElementById("eraserInlineWrap");
+  if (erWrap) erWrap.classList.toggle("show", state.tool === "eraser" || state.eraserStrokeCount > 0);
+  await loadMapSlice();
+  showToast(`已擦除噪点（当前切片累计移除 ${state.eraserErasedPoints} 点，原图未改动）`);
+}
+
+async function undoEraserStroke() {
+  const res = await apiPost("/api/eraser/undo", {});
+  if (!res || !res.ok) return showToast((res && res.error) || "撤销失败", true);
+  state.eraserStrokeCount = res.stroke_count || 0;
+  state.eraserErasedPoints = res.erased_points || 0;
+  await loadMapSlice();
+  showToast(`已撤销上一笔擦除（剩余 ${state.eraserStrokeCount} 笔）`);
+}
+
+async function resetErasedSlice() {
+  const res = await apiPost("/api/eraser/reset", {});
+  if (!res || !res.ok) return showToast((res && res.error) || "还原失败", true);
+  state.eraserStrokeCount = 0;
+  state.eraserErasedPoints = 0;
+  await loadMapSlice();
+  showToast("已还原为未擦除的原图切片");
+}
+
+async function saveErasedSlice() {
+  const res = await apiPost("/api/eraser/save", {
+    view_mode: state.sliceViewMode,
+    body_lo: state.bodySliceLo,
+    body_hi: state.bodySliceHi,
+  });
+  if (!res || !res.ok) return showToast((res && res.error) || "保存切片失败", true);
+  showToast(`已额外保存切片配置至 ${res.path}（原始 .pcd 地图未修改）`);
 }
 
 function setRunMode(mode) {
@@ -2330,6 +2481,9 @@ async function connectFloorPaths() {
       use_astar: true,
       ref_height: state.refHeight,
       allow_doorway_fallback: allowDoor,
+      view_mode: state.sliceViewMode,
+      body_lo: state.bodySliceLo,
+      body_hi: state.bodySliceHi,
     });
   } catch (err) {
     showToast("一键联通请求异常（请检查网络/服务）: " + err, true);
@@ -2389,6 +2543,9 @@ async function planToGoalXY(gx, gy) {
     z_max: gBand ? gBand.hi : layer.z_max,
     flat_lock_z: flatZ,
     use_astar: true, ref_height: state.refHeight, allow_doorway_fallback: allowDoor,
+    view_mode: state.sliceViewMode,
+    body_lo: state.bodySliceLo,
+    body_hi: state.bodySliceHi,
   });
   if (!res.ok) {
     applyNewWaypoints([], [], res.validation);
@@ -2476,13 +2633,25 @@ async function deleteWaypoint(idx) {
   state.waypoints.splice(idx, 1);
   let val = null;
   if (state.waypoints.length >= 2) {
-    const r = await apiPost("/api/validate_route", { waypoints: state.waypoints });
+    const r = await apiPost("/api/validate_route", {
+    waypoints: state.waypoints,
+    view_mode: state.sliceViewMode,
+    body_lo: state.bodySliceLo,
+    body_hi: state.bodySliceHi,
+  });
     val = r.validation;
   }
   applyNewWaypoints(state.waypoints, null, val);
 }
 
+function setInspectionDoneBanner(show) {
+  const pill = document.getElementById("inspectionDonePill");
+  if (pill) pill.classList.toggle("show", !!show);
+}
+
 function clearRoute() {
+  cancelAutoRetry(true);
+  setInspectionDoneBanner(false);
   state.floorPaths = {};
   state.floorPathOrder = [];
   state.floorPathsDirty = false;
@@ -2501,7 +2670,12 @@ function clearRoute() {
 async function reverseCurrentRoute() {
   if (state.waypoints.length < 2) return showToast("至少需要 2 个航点", true);
   state.waypoints.reverse();
-  const r = await apiPost("/api/validate_route", { waypoints: state.waypoints });
+  const r = await apiPost("/api/validate_route", {
+    waypoints: state.waypoints,
+    view_mode: state.sliceViewMode,
+    body_lo: state.bodySliceLo,
+    body_hi: state.bodySliceHi,
+  });
   applyNewWaypoints(state.waypoints, null, r.validation);
   showToast("已将当前路线整线反转");
 }
@@ -2563,6 +2737,13 @@ function updateExecutionUI() {
     }
     subrow.classList.remove("show");
     updateRealPreflightUI();
+  }
+  const resumeRow = document.getElementById("realResumeSubrow");
+  if (resumeRow) {
+    const hasFloorPts = Object.values(state.floorPaths || {}).some(arr => arr && arr.length > 0);
+    const hasRoute = (state.waypoints && state.waypoints.length >= 2) || hasFloorPts;
+    const showResume = state.runMode === "real" && !!state.online && hasRoute;
+    resumeRow.classList.toggle("show", showResume);
   }
   // 仅在真正变化时更新类名与文字，严禁在高频轮询中重建按钮子 DOM（否则会吞掉用户点击！）
   if (btn && btn.className !== nextCls) btn.className = nextCls;
@@ -2861,14 +3042,278 @@ async function onPrimaryExecute() {
         return showToast("当前为离线环境，无法直连实机 ROS 2；可切换至「仿真模式」预览或保存 YAML 部署至 GOS", true);
       }
       if (state.waypoints.length < 2) return showToast("请先选点并生成完整 Mode 3 路径", true);
+      // 若机器狗已走到路径中途（当前位姿离路径起点 >0.55m），自动转为从当前位置继续剩余路径，免去重画！
+      const liveAnchor = getRealRobotFloorAnchor();
+      if (liveAnchor && state.waypoints.length >= 2) {
+        const dStart = Math.hypot(
+          state.waypoints[0][0] - liveAnchor.point[0],
+          state.waypoints[0][1] - liveAnchor.point[1]
+        );
+        if (dStart > 0.55) {
+          state.execInFlight = false;
+          return await resumeRemainingRoute();
+        }
+      }
       showToast(`正在下发 ${state.waypoints.length} 个航点至 /initial_path ...`);
-      const res = await apiPost("/api/publish_path", { waypoints: state.waypoints });
+      const res = await apiPost("/api/publish_path", {
+        waypoints: state.waypoints,
+        view_mode: state.sliceViewMode,
+        body_lo: state.bodySliceLo,
+        body_hi: state.bodySliceHi,
+      });
       if (!res || !res.ok) return showToast((res && res.error) || "下发实机失败", true);
+      armAutoRetryMission();
       const warnStr = (res.warnings && res.warnings.length) ? ` ⚠ ${res.warnings.join("；")}` : "";
       showToast(`已下发 ${res.published_points} 个航点至 /initial_path (订阅=${res.subscribers})${warnStr}`, !!(res.warnings && res.warnings.length));
     }
   } catch (err) {
     showToast("开始执行请求失败（请检查网络连接或后端服务）: " + err, true);
+  } finally {
+    state.execInFlight = false;
+    updateExecutionUI();
+  }
+}
+
+const autoRetryState = {
+  enabled: true,
+  activeMission: false,
+  timer: null,
+  count: 0,
+  maxRetries: 20,
+  lastPublishMs: 0,
+  lastProgressPose: null,
+};
+
+function updateAutoRetryBadge(text, isWarn = false) {
+  const el = document.getElementById("autoRetryBadge");
+  if (!el) return;
+  el.textContent = text;
+  el.style.color = isWarn ? "#B45309" : (autoRetryState.enabled ? "#047857" : "#64748B");
+}
+
+function cancelAutoRetry(deactivateMission = false) {
+  if (autoRetryState.timer) {
+    clearTimeout(autoRetryState.timer);
+    autoRetryState.timer = null;
+  }
+  if (deactivateMission) {
+    autoRetryState.activeMission = false;
+    autoRetryState.count = 0;
+  }
+  updateAutoRetryBadge(autoRetryState.enabled ? "已开启" : "已关闭");
+}
+
+function armAutoRetryMission(isAutoRetry = false) {
+  if (autoRetryState.timer) {
+    clearTimeout(autoRetryState.timer);
+    autoRetryState.timer = null;
+  }
+  autoRetryState.activeMission = true;
+  setInspectionDoneBanner(false);
+  autoRetryState.lastPublishMs = Date.now();
+  if (!isAutoRetry) {
+    autoRetryState.count = 0;
+  }
+  const rp = state.live && state.live.robot_pose;
+  if (rp && Number.isFinite(rp.x) && Number.isFinite(rp.y)) {
+    autoRetryState.lastProgressPose = [rp.x, rp.y];
+  }
+  updateAutoRetryBadge(
+    autoRetryState.enabled
+      ? (isAutoRetry ? `已自动重试第${autoRetryState.count}次` : "监控中")
+      : "已关闭"
+  );
+}
+
+function onToggleAutoRetry(checked) {
+  autoRetryState.enabled = !!checked;
+  if (!autoRetryState.enabled) {
+    cancelAutoRetry(false);
+  } else {
+    updateAutoRetryBadge(autoRetryState.activeMission ? "监控中" : "已开启");
+  }
+}
+
+function maybeScheduleAutoRetry(src, bs, estop) {
+  if (state.runMode !== "real" || !state.online) return;
+  if (estop) {
+    if (autoRetryState.activeMission || autoRetryState.timer) cancelAutoRetry(true);
+    return;
+  }
+  const rs = src.route_status || "";
+  if (rs === "REACHED") {
+    setInspectionDoneBanner(true);
+    if (autoRetryState.activeMission || autoRetryState.timer) {
+      cancelAutoRetry(true);
+      updateAutoRetryBadge("巡检完成");
+    }
+    return;
+  }
+  if (rs === "TRACKING") {
+    setInspectionDoneBanner(false);
+  }
+  if (!autoRetryState.enabled || !autoRetryState.activeMission || state.execInFlight) return;
+  // 若机器人相比上次下发位置已实际推进 >=0.50m，重置连续重试计数
+  const rp = src.robot_pose;
+  if (rp && Number.isFinite(rp.x) && Number.isFinite(rp.y) && autoRetryState.lastProgressPose) {
+    if (Math.hypot(rp.x - autoRetryState.lastProgressPose[0], rp.y - autoRetryState.lastProgressPose[1]) >= 0.50) {
+      autoRetryState.count = 0;
+      autoRetryState.lastProgressPose = [rp.x, rp.y];
+    }
+  }
+  // 刚下发 3.5 秒内不响应旧的残留状态，等待规划器切入 TRACKING
+  if (Date.now() - autoRetryState.lastPublishMs < 3500) return;
+  if (autoRetryState.timer) return;
+  if (!src.odom_alive || !bs || bs.motion_state !== 17 || bs.odom_jump_fault) return;
+
+  const retryableStatus = ["STALLED", "BLOCKED", "GOAL_MISSED", "START_MISMATCH", "ODOM_LOST"].includes(rs);
+  const latchBlocked = !!(bs.estop_wait_new_path && !estop && !bs.odom_jump_fault);
+  const hoverBlocked = !!src.planner_hover_stop;
+  if (!retryableStatus && !latchBlocked && !hoverBlocked) return;
+
+  // 若已进入终点 0.60m 范围内则直接视为完成，不再无意义重试
+  const finalPt = (state.waypoints && state.waypoints.length)
+    ? state.waypoints[state.waypoints.length - 1]
+    : null;
+  if (finalPt && rp && Math.hypot(finalPt[0] - rp.x, finalPt[1] - rp.y) <= 0.60) {
+    cancelAutoRetry(true);
+    setInspectionDoneBanner(true);
+    updateAutoRetryBadge("巡检完成");
+    return;
+  }
+
+  if (autoRetryState.count >= autoRetryState.maxRetries) {
+    cancelAutoRetry(true);
+    updateAutoRetryBadge("达重试上限", true);
+    showToast(`连续自动重试 ${autoRetryState.maxRetries} 次仍受阻，请人工核查现场障碍`, true);
+    return;
+  }
+
+  autoRetryState.count += 1;
+  const reasonLabel = retryableStatus ? rs : (hoverBlocked ? "遇障停机" : "保护锁止");
+  updateAutoRetryBadge(`2s后重试(${autoRetryState.count}/${autoRetryState.maxRetries})`, true);
+  showToast(`检测到障碍/停顿 (${reasonLabel})，2 秒后自动重试 (第 ${autoRetryState.count} 次)...`, true);
+  autoRetryState.timer = setTimeout(() => {
+    autoRetryState.timer = null;
+    if (!autoRetryState.enabled || !autoRetryState.activeMission || state.estopActive) return;
+    resumeRemainingRoute({ isAutoRetry: true });
+  }, 2000);
+}
+
+async function resumeRemainingRoute(opts = {}) {
+  const isAutoRetry = !!(opts && opts.isAutoRetry);
+  if (state.execInFlight) return;
+  if (!state.online) {
+    return showToast("当前为离线环境，无法执行实机恢复重试", true);
+  }
+  const anchor = getRealRobotFloorAnchor();
+  if (!anchor) {
+    if (!isAutoRetry) showToast("未获取到有效机器狗实时位姿，无法从当前位置恢复", true);
+    return;
+  }
+  const rx = anchor.point[0], ry = anchor.point[1];
+  const fid = anchor.floor_id;
+  const curPts = (state.floorPaths && state.floorPaths[fid]) ? state.floorPaths[fid] : [];
+
+  state.execInFlight = true;
+  updateExecutionUI();
+  try {
+    let remainingPts = [];
+    if (curPts.length > 0) {
+      // 构造包含旧起点的参考折线，用于计算每个选点的累计弧长并精确剔除机器狗身后的已过航点
+      const refLine = (state.waypoints && state.waypoints.length >= 2)
+        ? state.waypoints
+        : [anchor.point, ...curPts];
+      const cumS = [0];
+      for (let i = 1; i < refLine.length; i++) {
+        cumS.push(cumS[i - 1] + Math.hypot(refLine[i][0] - refLine[i - 1][0], refLine[i][1] - refLine[i - 1][1]));
+      }
+      const projectArc = (px, py) => {
+        let bestD2 = Infinity, bestS = 0;
+        for (let i = 0; i < refLine.length - 1; i++) {
+          const ax = refLine[i][0], ay = refLine[i][1];
+          const dx = refLine[i + 1][0] - ax, dy = refLine[i + 1][1] - ay;
+          const l2 = dx * dx + dy * dy;
+          const t = l2 > 1e-8 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) : 0;
+          const qx = ax + t * dx, qy = ay + t * dy;
+          const d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy);
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestS = cumS[i] + t * Math.sqrt(l2);
+          }
+        }
+        return bestS;
+      };
+      const robotS = projectArc(rx, ry);
+      remainingPts = curPts.filter(p => projectArc(p[0], p[1]) > robotS + 0.50);
+      if (remainingPts.length === 0) {
+        const lastPt = curPts[curPts.length - 1];
+        if (Math.hypot(lastPt[0] - rx, lastPt[1] - ry) <= 0.60) {
+          cancelAutoRetry(true);
+          showToast("机器狗已在终点 0.60m 范围内，已到达");
+          return;
+        }
+        remainingPts = [lastPt];
+      }
+      state.floorPaths[fid] = remainingPts.map(p => [p[0], p[1], p[2]]);
+      if (!state.floorPathOrder.includes(fid)) state.floorPathOrder.push(fid);
+      state.floorPathsDirty = true;
+      renderFloorPathGroups();
+      drawMap();
+      showToast(isAutoRetry
+        ? `自动重试第 ${autoRetryState.count} 次：从当前位置衔接前方 ${remainingPts.length} 个路径点...`
+        : `已保留前方 ${remainingPts.length} 个未走路径点，正在从当前位置重新衔接并续走...`);
+      const connected = await connectFloorPaths();
+      if (!connected) {
+        if (isAutoRetry) autoRetryState.lastPublishMs = Date.now();
+        return;
+      }
+    } else if (state.waypoints && state.waypoints.length >= 2) {
+      // 导入 YAML 路线（无点击序列）：直接从最近航点往后截取并锚定当前位置
+      let bestIdx = 0, bestD2 = Infinity;
+      for (let i = 0; i < state.waypoints.length; i++) {
+        const d2 = (state.waypoints[i][0] - rx) ** 2 + (state.waypoints[i][1] - ry) ** 2;
+        if (d2 < bestD2) { bestD2 = d2; bestIdx = i; }
+      }
+      const tail = state.waypoints.slice(Math.min(bestIdx + 1, state.waypoints.length - 1));
+      const lastPt = state.waypoints[state.waypoints.length - 1];
+      if (Math.hypot(lastPt[0] - rx, lastPt[1] - ry) <= 0.60) {
+        cancelAutoRetry(true);
+        showToast("机器狗已在终点 0.60m 范围内，已到达");
+        return;
+      }
+      state.floorPaths[fid] = [tail[tail.length - 1]];
+      if (!state.floorPathOrder.includes(fid)) state.floorPathOrder.push(fid);
+      const connected = await connectFloorPaths();
+      if (!connected) {
+        if (isAutoRetry) autoRetryState.lastPublishMs = Date.now();
+        return;
+      }
+    } else {
+      if (!isAutoRetry) showToast("当前没有可恢复的路径点", true);
+      return;
+    }
+
+    const res = await apiPost("/api/publish_path", {
+      waypoints: state.waypoints,
+      view_mode: state.sliceViewMode,
+      body_lo: state.bodySliceLo,
+      body_hi: state.bodySliceHi,
+    });
+    if (!res || !res.ok) {
+      if (isAutoRetry) autoRetryState.lastPublishMs = Date.now();
+      return showToast((res && res.error) || "恢复下发失败", true);
+    }
+    armAutoRetryMission(isAutoRetry);
+    const warnStr = (res.warnings && res.warnings.length) ? ` ⚠ ${res.warnings.join("；")}` : "";
+    showToast(
+      (isAutoRetry ? `自动重试第 ${autoRetryState.count} 次已下发` : "已从当前位置恢复重试：下发")
+        + ` ${res.published_points} 个航点${warnStr}`,
+      !!(res.warnings && res.warnings.length)
+    );
+  } catch (err) {
+    if (isAutoRetry) autoRetryState.lastPublishMs = Date.now();
+    showToast("恢复重试失败: " + err, true);
   } finally {
     state.execInFlight = false;
     updateExecutionUI();
@@ -2893,6 +3338,7 @@ async function setEstop(active) {
   const res = await apiPost("/api/estop", { active });
   if (!res.ok) return showToast(res.error || "急停指令失败", true);
   state.estopActive = !!active;
+  if (state.estopActive) cancelAutoRetry(true);
   if (state.sim) state.sim.estop = state.estopActive;
   document.getElementById("btnClearEstop").style.display = active ? "inline-flex" : "none";
   updateTopbarTelemetry();
@@ -2956,7 +3402,7 @@ function updateTopbarTelemetry() {
     const hoverStop = !!src.planner_hover_stop;
     const outcome = ({
       PENDING: "等待规划器接收",
-      REACHED: "已到达原目标并停稳",
+      REACHED: "巡检完成",
       REOBSERVING: "正在复核前方回波，通路恢复后可能自动续走",
       STALLED: "12 秒无进展，任务已结束，请核查实物与视野后重新下发",
       START_MISMATCH: "起点与当前位置不符，请重选路线",
@@ -2981,6 +3427,7 @@ function updateTopbarTelemetry() {
         : hoverStop
           ? "⚠ 遇障保护停机 (OBSTACLE STOP)"
           : (inStair ? "楼梯攀爬 (STAIR CLIMB)" : "平层巡航 (FLAT CRUISE)");
+    maybeScheduleAutoRetry(src, bs, estop);
   }
 
   // 模式徽章
@@ -3193,7 +3640,7 @@ function isPointOnCurrentFloor(pt) {
 function drawQuadrupedTopDown(ctx, sx, sy, yaw, scalePx = 1.0, muted = false) {
   ctx.save();
   ctx.translate(sx, sy);
-  ctx.rotate(-yaw);
+  ctx.rotate(-(yaw + getViewRotRad()));
   ctx.scale(scalePx, scalePx);
   ctx.globalAlpha = muted ? 0.35 : 1.0;
 
@@ -3257,20 +3704,28 @@ function drawMap() {
   if (!w || !h) return;
   mapCtx.clearRect(0, 0, w, h);
 
-  // 1) 极淡工业微网格 (#F1F5F9)
+  // 1) 极淡工业微网格 (#F1F5F9，随平面图视角同步旋转)
   const step = state.view.scale < 18 ? 5 : state.view.scale < 36 ? 2 : 1;
-  const [wx0, wy1] = screenToWorld(0, 0);
-  const [wx1, wy0] = screenToWorld(w, h);
+  const c00 = screenToWorld(0, 0);
+  const c10 = screenToWorld(w, 0);
+  const c01 = screenToWorld(0, h);
+  const c11 = screenToWorld(w, h);
+  const wx0 = Math.min(c00[0], c10[0], c01[0], c11[0]);
+  const wx1 = Math.max(c00[0], c10[0], c01[0], c11[0]);
+  const wy0 = Math.min(c00[1], c10[1], c01[1], c11[1]);
+  const wy1 = Math.max(c00[1], c10[1], c01[1], c11[1]);
   mapCtx.strokeStyle = "#F1F5F9";
   mapCtx.lineWidth = 1;
   mapCtx.beginPath();
   for (let x = Math.floor(wx0 / step) * step; x <= wx1; x += step) {
-    const [sx] = worldToScreen(x, 0);
-    mapCtx.moveTo(sx, 0); mapCtx.lineTo(sx, h);
+    const [sx0, sy0] = worldToScreen(x, wy0);
+    const [sx1, sy1] = worldToScreen(x, wy1);
+    mapCtx.moveTo(sx0, sy0); mapCtx.lineTo(sx1, sy1);
   }
   for (let y = Math.floor(wy0 / step) * step; y <= wy1; y += step) {
-    const [, sy] = worldToScreen(0, y);
-    mapCtx.moveTo(0, sy); mapCtx.lineTo(w, sy);
+    const [sx0, sy0] = worldToScreen(wx0, y);
+    const [sx1, sy1] = worldToScreen(wx1, y);
+    mapCtx.moveTo(sx0, sy0); mapCtx.lineTo(sx1, sy1);
   }
   mapCtx.stroke();
 
@@ -3587,6 +4042,36 @@ function drawMap() {
     mapCtx.beginPath(); mapCtx.roundRect(sx + 16, sy - 10, tw, 20, 5); mapCtx.fill(); mapCtx.stroke();
     mapCtx.fillStyle = "#B91C1C";
     mapCtx.fillText(lbl, sx + 22, sy + 3.5);
+    mapCtx.restore();
+  }
+
+  // 8.7) 橡皮擦笔刷预览与实时轨迹
+  if (state.tool === "eraser") {
+    mapCtx.save();
+    if (state.erasing && state.eraserStrokeCircles.length) {
+      mapCtx.fillStyle = "rgba(239, 68, 68, 0.22)";
+      mapCtx.strokeStyle = "rgba(220, 38, 38, 0.70)";
+      mapCtx.lineWidth = 1.2;
+      state.eraserStrokeCircles.forEach(([cx, cy, r]) => {
+        const [sx, sy] = worldToScreen(cx, cy);
+        mapCtx.beginPath();
+        mapCtx.arc(sx, sy, Math.max(4, r * state.view.scale), 0, Math.PI * 2);
+        mapCtx.fill();
+      });
+    }
+    if (state.hoverScreen) {
+      const [mx, my] = state.hoverScreen;
+      const rPx = Math.max(5, getEraserRadiusM() * state.view.scale);
+      mapCtx.fillStyle = "rgba(239, 68, 68, 0.12)";
+      mapCtx.strokeStyle = "#DC2626";
+      mapCtx.lineWidth = 1.8;
+      mapCtx.setLineDash([4, 3]);
+      mapCtx.beginPath();
+      mapCtx.arc(mx, my, rPx, 0, Math.PI * 2);
+      mapCtx.fill();
+      mapCtx.stroke();
+      mapCtx.setLineDash([]);
+    }
     mapCtx.restore();
   }
 }
@@ -4503,6 +4988,12 @@ mapCanvas.addEventListener("mousedown", e => {
   }
   if (e.button !== 0) return;
 
+  if (state.tool === "eraser") {
+    state.erasing = true;
+    state.eraserStrokeCircles = [[wx, wy, getEraserRadiusM()]];
+    drawMap();
+    return;
+  }
   if (state.tool === "box") {
     if (!getActiveZone()) return showToast("单层地图无楼梯间区域可框定", true);
     state.boxDrawing = true;
@@ -4530,8 +5021,25 @@ mapCanvas.addEventListener("mousemove", e => {
   state.hoverWorld = [wx, wy];
 
   if (state.panning && state.panStart) {
-    state.view.cx = state.panStart.cx - (mx - state.panStart.mx) / state.view.scale;
-    state.view.cy = state.panStart.cy + (my - state.panStart.my) / state.view.scale;
+    const drx = -(mx - state.panStart.mx) / state.view.scale;
+    const dry = (my - state.panStart.my) / state.view.scale;
+    const th = getViewRotRad();
+    const c = Math.cos(th), s = Math.sin(th);
+    state.view.cx = state.panStart.cx + drx * c + dry * s;
+    state.view.cy = state.panStart.cy - drx * s + dry * c;
+    drawMap();
+    return;
+  }
+  if (state.erasing) {
+    const r = getEraserRadiusM();
+    const last = state.eraserStrokeCircles[state.eraserStrokeCircles.length - 1];
+    if (!last || Math.hypot(wx - last[0], wy - last[1]) >= r * 0.30) {
+      state.eraserStrokeCircles.push([wx, wy, r]);
+    }
+    drawMap();
+    return;
+  }
+  if (state.tool === "eraser") {
     drawMap();
     return;
   }
@@ -4578,6 +5086,14 @@ mapCanvas.addEventListener("mousemove", e => {
 });
 
 window.addEventListener("mouseup", async () => {
+  if (state.erasing) {
+    const circles = state.eraserStrokeCircles.slice();
+    state.erasing = false;
+    state.eraserStrokeCircles = [];
+    drawMap();
+    await applyEraserStrokeToServer(circles);
+    return;
+  }
   if (state.panning) {
     state.panning = false;
     state.panStart = null;
@@ -4793,6 +5309,20 @@ async function refreshStateQuiet() {
   state.inflationDesign = st.inflation_design || null;
   state.live = st.live || {};
   state.sim = st.sim || {};
+  if (st.eraser) {
+    state.eraserStrokeCount = st.eraser.stroke_count || 0;
+    state.eraserErasedPoints = st.eraser.erased_points || 0;
+    const sm = st.eraser.saved_slice_meta;
+    if (sm && sm.view_mode === "body") {
+      state.sliceViewMode = "body";
+      state.bodySliceLo = Number(sm.body_lo ?? state.bodySliceLo);
+      state.bodySliceHi = Number(sm.body_hi ?? state.bodySliceHi);
+      const loEl = document.getElementById("bodySliceLo");
+      const hiEl = document.getElementById("bodySliceHi");
+      if (loEl) loEl.value = state.bodySliceLo.toFixed(2);
+      if (hiEl) hiEl.value = state.bodySliceHi.toFixed(2);
+    }
+  }
   updateRouteList(st.available_routes || []);
   updateTopbarTelemetry();
   updateExecutionUI();
@@ -4862,6 +5392,12 @@ function applyStairwellUiVisibility() {
   if (btnConn) btnConn.textContent = "🔗 生成平层路径 (自动规划 2D A*)";
   const valSub = document.querySelector("#validationBanner .val-sub");
   if (valSub) valSub.textContent = "在当前平层点击选点后点“生成平层路径”即可自动规划";
+  const profileCard = document.getElementById("profileSubCard");
+  if (profileCard) profileCard.style.display = "none";
+  const bottomRow = document.getElementById("bottomRow");
+  if (bottomRow) bottomRow.style.display = "none";
+  const leftCol = document.querySelector(".left-col");
+  if (leftCol) leftCol.style.gridTemplateRows = "minmax(0, 1fr)";
 }
 
 async function init() {
@@ -4877,6 +5413,20 @@ async function init() {
   state.inflationDesign = st.inflation_design || null;
   state.live = st.live || {};
   state.sim = st.sim || {};
+  if (st.eraser) {
+    state.eraserStrokeCount = st.eraser.stroke_count || 0;
+    state.eraserErasedPoints = st.eraser.erased_points || 0;
+    const sm = st.eraser.saved_slice_meta;
+    if (sm && sm.view_mode === "body") {
+      state.sliceViewMode = "body";
+      state.bodySliceLo = Number(sm.body_lo ?? state.bodySliceLo);
+      state.bodySliceHi = Number(sm.body_hi ?? state.bodySliceHi);
+      const loEl = document.getElementById("bodySliceLo");
+      const hiEl = document.getElementById("bodySliceHi");
+      if (loEl) loEl.value = state.bodySliceLo.toFixed(2);
+      if (hiEl) hiEl.value = state.bodySliceHi.toFixed(2);
+    }
+  }
 
   const mapSel = document.getElementById("mapSelect");
   populateMapSelect(st.available_maps || [], st.pcd_name || "");

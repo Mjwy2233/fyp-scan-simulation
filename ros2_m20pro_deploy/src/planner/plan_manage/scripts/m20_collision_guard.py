@@ -133,7 +133,8 @@ class CollisionGuard:
         near = (local[:, 0]**2 + local[:, 1]**2 <= 2.**2)
         local = local[near]
         world = local + pose[:3]
-        raw = (local[:, 2] >= -.35) & (local[:, 2] <= .32)
+        # 实时避障高程：离地 0.20~0.60m（base_link 离地 0.50m -> [-0.30, +0.10]）
+        raw = (local[:, 2] >= -.30) & (local[:, 2] <= .10)
         flight, terrain, extra = None, None, None
         if synced and self.flights:
             candidates = [(f, f.position(pose, preview=True)) for f in self.flights]
@@ -171,12 +172,13 @@ class CollisionGuard:
         dt = self.reaction + age + max(v / (2*self.decel), abs(yaw_rate) / 2.0)
         # No point farther away than the body radius plus arc length
         # can enter the sweep. Cull once before iterating over poses.
-        nearby = x*x + y*y <= (math.hypot(0.49, 0.33) + v*dt)**2
+        nearby = x*x + y*y <= (math.hypot(0.43, 0.27) + v*dt)**2
         if not np.any(nearby):
             return False
         x, y = x[nearby], y[nearby]
-        # Sweep the padded rectangle, including the corners during pure rotation.
-        steps = max(1, math.ceil((v + 0.55*abs(yaw_rate)) * dt / 0.05))
+        # Sweep the body rectangle (0.86m x 0.54m, matching M20 0.82m x 0.51m + ~2cm margin).
+        # Require >= 3 points inside footprint to avoid single-point floor/dust false stops.
+        steps = max(1, math.ceil((v + 0.50*abs(yaw_rate)) * dt / 0.05))
         for i in range(steps + 1):
             t = dt * i / steps
             angle = yaw_rate * t
@@ -187,7 +189,7 @@ class CollisionGuard:
                 dx = (vx*s - vy*(1-c)) / yaw_rate
                 dy = (vy*s + vx*(1-c)) / yaw_rate
             u, w = x - dx, y - dy
-            if np.any((np.abs(c*u + s*w) <= 0.49) & (np.abs(-s*u + c*w) <= 0.33)):
+            if int(np.count_nonzero((np.abs(c*u + s*w) <= 0.43) & (np.abs(-s*u + c*w) <= 0.27))) >= 3:
                 return True
         return False
 
@@ -202,13 +204,12 @@ class CollisionGuard:
             return "cloud_timeout"
         px, py, pz, yaw = self.pose
         c, s = math.cos(yaw), math.sin(yaw)
-        # Reproject recent hits in all directions. An obstacle seen only once
-        # can move from the front to the blind side while the body turns.
-        lower = -0.10 if stair else -0.32
+        # 实时避障高程：离地 0.20~0.60m（base_link 离地 0.50m -> [-0.30, +0.10]）
+        lower = -0.30
         active = self.confirmed if stair and self.flight_state() else None
         wx, wy, wz = np.concatenate([reduced if active is not None and active is f else raw
                                    for _, raw, f, reduced, _ in self.frames]).T
-        keep = (wz - pz >= lower) & (wz - pz <= 0.28)
+        keep = (wz - pz >= lower) & (wz - pz <= 0.10)
         more = [obs for _, _, _, _, obs in self.frames if obs is not None]
         if np.any(keep) or more:
             dx, dy = wx[keep] - px, wy[keep] - py

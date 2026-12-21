@@ -16,6 +16,7 @@ twist_to_nav_cmd_bridge:
     use_sim_time: false
     cmd_vel_topic: "/cmd_vel"
     nav_cmd_topic: "/NAV_CMD"
+    steer_topic: "/STEER"
     gait_cmd_topic: "/GAIT"
     dryrun_topic: "/cmd_vel_dryrun"
     motion_info_topic: "/MOTION_INFO"
@@ -26,14 +27,13 @@ twist_to_nav_cmd_bridge:
     odom_topic: "/lio/odom"
     stairwell_zones_topic: "/m20/stairwell_zones"
 
-    # 楼梯间坐标范围自适应爬楼控制：当前平层场景暂时关闭（后续调楼梯时改为 true 即可恢复）
+    # 楼梯间坐标范围自适应限速：当前平层场景保持关闭（避免触发 0.15 m/s 爬楼降速）
     zone_adaptive_mode: false
-    flat_zone_gait: "basic"
+    flat_zone_gait: "stair"
     stair_zone_margin_xy: 0.25
     stair_zone_margin_z: 0.35
-    # Fallback for landings, descent and uncertain alignment or coverage.
-    # Only --stair-up-vx enables faster, verified straight uphill sections.
-    stair_max_vx: 0.15
+    # 单档统一速度 0.80 m/s（关闭多挡位降速）
+    stair_max_vx: 0.80
     stair_max_vy: 0.35
     stair_max_vyaw: 0.55
 
@@ -43,17 +43,23 @@ twist_to_nav_cmd_bridge:
     publish_rate_hz: 10.0  # ROS 2 /NAV_CMD (not normalized UDP axis requests)
     cloud_topic: "/m20/lidar/points_filtered"
     cloud_timeout_sec: 0.50
-    side_memory_sec: 4.0  # 沿用旧参数名，覆盖前后和侧方近距命中
-    # Commissioning assumptions, measure braking on the actual surface before raising speeds.
-    brake_decel: 0.65
-    reaction_sec: 0.25
+    side_memory_sec: 0.8  # 缩短残影记忆至 0.8s，避免旧噪点连续 4s 锁死起步
+    # 适配 0.8 m/s 管廊实车：低速接近障碍约留 ~0.12 m 余量，满速 0.8 m/s 约车头前 0.34 m 刹停
+    brake_decel: 1.50
+    reaction_sec: 0.12
     cmd_timeout_sec: 0.40
 
-    # 默认普通模式 (standard_basic 0x1001)；后续调楼梯时可改回 flat/stair
-    default_gait: "basic"
+    # 仅使用导航模式 (/NAV_CMD)，关闭常规模式 /STEER 输出
+    enable_steer_output: false
+    steer_max_vx: 1.20
+    steer_max_vy: 0.70
+    steer_max_vyaw: 1.00
+
+    # 默认楼梯模式 (agile_stair 0x3003)
+    default_gait: "stair"
     # 实车非 dryrun 下进入 RL(17) 且静止时自动通过 /GAIT 切至 target_gait，确认前保持零速
     auto_set_gait: true
-    target_gait: "basic"
+    target_gait: "stair"
     # 按官方《运动控制(ROS2)》建议：从非 0x3003 切入时先重置为基础步态 0x1001 再切 0x3003
     gait_reset_via_basic: true
     gait_retry_interval_sec: 1.0
@@ -65,24 +71,26 @@ twist_to_nav_cmd_bridge:
     # 分轴起振阈值：抑制微小横向/偏航误差被 0x3003 死区 (0.30 / 0.40) 3倍强抬引发甩头或猛蟹行
     stop_epsilon_xy: 0.06
     stop_epsilon_x: 0.06
-    stop_epsilon_y: 0.24
+    stop_epsilon_y: 0.26
     stop_epsilon_yaw: 0.26
+    # 行进中连续比例纠偏死区（不再将小转向强抬至 0.40 rad/s，消除直线画龙）
+    moving_stop_epsilon_yaw: 0.04
     # 收到 /MOTION_INFO 后要求 state==17 (RL 控制) 才允许非零输出
     require_rl_state: true
     # 运行期 /lio/odom 发散与队列积压延迟熔断（彻底杜绝数秒滞后闭环甩尾）
     odom_timeout_sec: 0.35
     odom_max_jump_m: 0.45
-    odom_max_speed_mps: 2.50
+    odom_max_speed_mps: 3.50
     odom_max_vz_mps: 1.20
-    odom_max_stamp_lag_sec: 0.40
+    odom_max_stamp_lag_sec: 0.75
     odom_max_abs_coord_m: 250.0
 
-    # 平地安全速度上限（楼梯间基础限幅为 0.15 / 0.35 / 0.55）
-    max_vx: 0.55
+    # 默认安全速度上限（vx <= 0.80 m/s）
+    max_vx: 0.80
     max_vy: 0.35
     max_vyaw: 0.55
 
     # 加速度 / 变化率限制 (m/s^2, rad/s^2)
     max_acc_x: 1.0
     max_acc_y: 0.8
-    max_acc_yaw: 1.0
+    max_acc_yaw: 1.20

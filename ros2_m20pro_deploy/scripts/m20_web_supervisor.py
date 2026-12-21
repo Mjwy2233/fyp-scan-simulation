@@ -400,7 +400,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <select id="navMapSel" style="min-width:200px;"></select>
         <label>步态：</label>
         <select id="navGaitSel">
-          <option value="basic" selected>普通模式（standard_basic 0x1001，推荐）</option>
+          <option value="stair" selected>楼梯模式（agile_stair 0x3003，默认）</option>
+          <option value="basic">普通模式（standard_basic 0x1001）</option>
           <option value="flat">敏捷平地（agile_flat 0x3002）</option>
         </select>
         <label>下发模式：</label>
@@ -723,13 +724,13 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/hub/mode2/start":
             pcd = str(body.get("pcd") or "").strip()
-            gait = str(body.get("gait") or "basic").strip()
+            gait = str(body.get("gait") or "stair").strip()
             live = bool(body.get("live", True))
             if not pcd:
                 self._send_json({"ok": False, "error": "请选择地图文件"})
                 return
             if gait not in ("basic", "flat", "stair"):
-                gait = "basic"
+                gait = "stair"
 
             def job():
                 logs = []

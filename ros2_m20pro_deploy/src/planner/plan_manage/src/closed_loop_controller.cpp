@@ -34,6 +34,11 @@ public:
     heading_error_threshold_ = declare_parameter<double>("heading_error_threshold", 0.8);
     kp_pos_ = declare_parameter<double>("kp_pos", 0.8);
     kp_yaw_ = declare_parameter<double>("kp_yaw", 1.5);
+    kd_yaw_ = declare_parameter<double>("kd_yaw", 0.0);
+    turn_boost_gain_ = declare_parameter<double>("turn_boost_gain", 1.0);
+    cross_track_recovery_ = declare_parameter<double>("cross_track_recovery", 0.90);
+    max_cross_track_yaw_ = declare_parameter<double>("max_cross_track_yaw", 0.45);
+    turn_slowdown_factor_ = declare_parameter<double>("turn_slowdown_factor", 0.45);
     max_vx_ = declare_parameter<double>("max_vx", 0.75);
     max_vx_reverse_ = declare_parameter<double>("max_vx_reverse", max_vx_);
     max_vy_ = declare_parameter<double>("max_vy", 0.35);
@@ -57,8 +62,9 @@ public:
                                    std::bind(&ClosedLoopController::cmdCallback, this));
     last_update_time_ = now();
     RCLCPP_INFO(get_logger(),
-                "Closed-loop controller ready (allow_reverse=%s, heading_thresh=%.2frad, max_lag=%.2fm, max_vx=%.2f/%.2f)",
-                allow_reverse_ ? "true" : "false", heading_error_threshold_, max_tracking_lag_, max_vx_, max_vx_reverse_);
+                "Closed-loop controller ready (allow_reverse=%s, heading_thresh=%.2frad, max_lag=%.2fm, max_vx=%.2f/%.2f, kp_yaw=%.2f, kd_yaw=%.2f, turn_boost=%.2f)",
+                allow_reverse_ ? "true" : "false", heading_error_threshold_, max_tracking_lag_, max_vx_, max_vx_reverse_,
+                kp_yaw_, kd_yaw_, turn_boost_gain_);
   }
 
 private:
@@ -79,10 +85,19 @@ private:
 
   double estimateDesiredYaw(double t_cur, const Eigen::Vector3d &pos_des) const
   {
-    const double t_look = std::min(traj_duration_, t_cur + time_forward_);
-    Eigen::Vector3d direction = traj_[0].evaluateDeBoorT(t_look) - pos_des;
+    if (time_forward_ > 1e-4)
+    {
+      const double t_look = std::min(traj_duration_, t_cur + time_forward_);
+      Eigen::Vector3d direction = traj_[0].evaluateDeBoorT(t_look) - pos_des;
+      if (direction.head<2>().squaredNorm() >= 1e-4)
+        return std::atan2(direction.y(), direction.x());
+    }
+    Eigen::Vector3d direction = traj_[1].evaluateDeBoorT(t_cur);
     if (direction.head<2>().squaredNorm() < 1e-4)
-      direction = traj_[1].evaluateDeBoorT(t_cur);
+    {
+      const double t_probe = std::min(traj_duration_, t_cur + 0.15);
+      direction = traj_[0].evaluateDeBoorT(t_probe) - pos_des;
+    }
     return direction.head<2>().squaredNorm() < 1e-4
         ? odom_yaw_ : std::atan2(direction.y(), direction.x());
   }
@@ -152,6 +167,7 @@ private:
     }
     traj_id_ = msg->traj_id;
     lag_paused_ = false;
+    lag_pause_time_ = 0.0;
     exec_time_ = 0.0;
     post_end_time_ = 0.0;
     last_update_time_ = now();
@@ -163,7 +179,20 @@ private:
   void odomCallback(const nav_msgs::msg::Odometry::ConstSharedPtr msg)
   {
     odom_pos_ << msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z;
-    odom_yaw_ = tf2::getYaw(msg->pose.pose.orientation);
+    const double new_yaw = tf2::getYaw(msg->pose.pose.orientation);
+    const double stamp = rclcpp::Time(msg->header.stamp).seconds();
+    double raw_wz = msg->twist.twist.angular.z;
+    if (!std::isfinite(raw_wz)) raw_wz = 0.0;
+    if (have_odom_ && stamp > last_odom_stamp_ + 1e-3 && stamp - last_odom_stamp_ < 0.25)
+    {
+      const double fd_wz = normalizeAngle(new_yaw - odom_yaw_) / (stamp - last_odom_stamp_);
+      if (std::abs(raw_wz) < 1e-4 && std::abs(fd_wz) > 1e-3)
+        raw_wz = fd_wz;
+    }
+    raw_wz = std::clamp(raw_wz, -3.0, 3.0);
+    odom_yaw_rate_ = have_odom_ ? (0.65 * odom_yaw_rate_ + 0.35 * raw_wz) : raw_wz;
+    last_odom_stamp_ = stamp;
+    odom_yaw_ = new_yaw;
     have_odom_ = true;
   }
 
@@ -183,11 +212,13 @@ private:
     Eigen::Vector3d pos_des = traj_[0].evaluateDeBoorT(t_eval);
     const Eigen::Vector2d pre_pos_error(pos_des.x() - odom_pos_.x(), pos_des.y() - odom_pos_.y());
 
-    // 轨迹已执行完毕：到位停稳或超时后彻底释放旧轨迹，防止后续手动牵狗再切导航模式时突然冲回旧终点
+    // 轨迹已执行完毕：到位停稳、已越过终点或超时后彻底释放旧轨迹，防止回头 180° 追旧终点
     if (exec_time_ >= traj_duration_)
     {
       if (!bridge_hold_) post_end_time_ += dt;
-      if (pre_pos_error.norm() < finish_dist_ || post_end_time_ >= finish_timeout_sec_)
+      const Eigen::Vector2d end_tan = traj_[1].evaluateDeBoorT(std::max(0.0, traj_duration_ - 0.15)).head<2>();
+      const bool passed_end = end_tan.norm() > 0.05 && pre_pos_error.dot(end_tan) < -0.05;
+      if (pre_pos_error.norm() < finish_dist_ || passed_end || post_end_time_ >= finish_timeout_sec_)
       {
         receive_traj_ = false;
         reverse_driving_ = false;
@@ -214,10 +245,15 @@ private:
       // carrying a lateral offset all the way to the bottom wall.
       const Eigen::Vector3d tangent = traj_[1].evaluateDeBoorT(t_eval);
       const double slope = tangent.z() / std::max(0.08, tangent.head<2>().norm());
-      const double recovery = 0.90 + std::clamp((slope - 0.10) / 0.25, 0., 1.);
-      desired_yaw += std::clamp(std::atan2(cross, recovery), -0.45, 0.45);
+      const double recovery = cross_track_recovery_ + std::clamp((slope - 0.10) / 0.25, 0., 1.);
+      desired_yaw += std::clamp(std::atan2(cross, recovery), -max_cross_track_yaw_, max_cross_track_yaw_);
       if (traj_duration_ - t_eval < 0.25 && pre_pos_error.norm() > finish_dist_)
-        desired_yaw = std::atan2(pre_pos_error.y(), pre_pos_error.x());
+      {
+        // Only point toward pos_des if it is still AHEAD of the robot; never snap 180 deg backward!
+        const Eigen::Vector2d tan2 = traj_[1].evaluateDeBoorT(std::max(0.0, t_eval - 0.10)).head<2>();
+        if (tan2.norm() < 0.05 || pre_pos_error.dot(tan2) > 0.0)
+          desired_yaw = std::atan2(pre_pos_error.y(), pre_pos_error.x());
+      }
     }
     const double yaw_err_fwd = normalizeAngle(desired_yaw - odom_yaw_);
     double yaw_error = yaw_err_fwd;
@@ -241,7 +277,7 @@ private:
     // of lateral error before it crosses the M20 yaw command dead zone.
     // Blend back to normal gain at rest rather than inducing a spin.
     const double turn_weight = boost_heading_ ?
-        std::clamp(traj_[1].evaluateDeBoorT(t_eval).head<2>().norm() / 0.24, 0., 1.) : 0.;
+        turn_boost_gain_ * std::clamp(traj_[1].evaluateDeBoorT(t_eval).head<2>().norm() / 0.24, 0., 1.) : 0.;
     // Correct uphill drift before the rear corner runs out of turning
     // space at the exit. Keep the ordinary gain on landings and descent.
     const auto ref_vel = traj_[1].evaluateDeBoorT(t_eval);
@@ -250,7 +286,7 @@ private:
         ? std::clamp(run_speed/.16, 0., 1.) : 0.;
     const double fast_up = fast_ascent_ ? std::clamp((run_speed-.30)/.25, 0., 1.) : 0.;
     const double gain = (1. + turn_weight + uphill*(.85 + .65*fast_up)) * kp_yaw_;
-    const double yaw_command = std::clamp(gain * yaw_error, -max_vyaw_, max_vyaw_);
+    const double yaw_command = std::clamp(gain * yaw_error - kd_yaw_ * odom_yaw_rate_, -max_vyaw_, max_vyaw_);
     // Keep the exit threshold above the bridge yaw cutoff (stop_epsilon_yaw / kp_yaw).
     const double align_threshold = (m20_tracking_ && aligning_)
         ? std::min(0.24, heading_error_threshold_) : heading_error_threshold_;
@@ -263,15 +299,25 @@ private:
       return;
     }
 
-    // 跟踪滞后配速：仅在沿轨迹切向真正落后超过 max_tracking_lag_（或总体偏离极大）时才暂停推进
-    // exec_time_，避免十几厘米横向偏离落入底盘死区后永久冻结时间轴导致 12s 无进展卡死
+    // 跟踪滞后配速：仅在沿轨迹切向真正落后超过 max_tracking_lag_（且未超时）时才暂停推进
+    // exec_time_，避免拐角停转后轻微侧偏落入底盘死区导致永久冻结时间轴引发 STALLED
     const double threshold = max_tracking_lag_ * (m20_tracking_ && lag_paused_ ? 0.70 : 1.0);
     const Eigen::Vector2d ref_vel_xy = ref_vel.head<2>();
     const double along_lag = ref_vel_xy.norm() > 0.05
         ? pre_pos_error.dot(ref_vel_xy.normalized())
-        : pre_pos_error.norm();
-    lag_paused_ = max_tracking_lag_ > 0.0 && exec_time_ < traj_duration_ &&
-        (along_lag > threshold || pre_pos_error.norm() > std::max(0.45, 2.0 * threshold));
+        : 0.0;
+    bool want_lag_pause = max_tracking_lag_ > 0.0 && exec_time_ < traj_duration_ &&
+        (along_lag > threshold || pre_pos_error.norm() > std::max(0.55, 2.2 * threshold));
+    if (want_lag_pause)
+    {
+      lag_pause_time_ += dt;
+      if (lag_pause_time_ >= 1.5) want_lag_pause = false;
+    }
+    else
+    {
+      lag_pause_time_ = 0.0;
+    }
+    lag_paused_ = want_lag_pause;
     // Keep sending the proposed twist so the bridge can re-evaluate it on
     // fresh returns. Freeze both trajectory clocks while the bridge holds zero.
     if (lag_paused_ || bridge_hold_)
@@ -307,7 +353,7 @@ private:
           command.linear.x > .55 && std::abs(command.linear.y) < .10 && std::abs(yaw_command) < .22)
         command.linear.x = std::min(max_vx_, vel_world.norm());
       else
-        command.linear.x *= 1.0 - 0.45 * turn_fraction * turn_fraction;
+        command.linear.x *= 1.0 - turn_slowdown_factor_ * turn_fraction * turn_fraction;
     }
     command.angular.z = yaw_command;
     if (exec_time_ >= traj_duration_ && pos_error.norm() < finish_dist_)
@@ -338,10 +384,14 @@ private:
   std::int64_t traj_id_{0};
   Eigen::Vector3d odom_pos_{Eigen::Vector3d::Zero()};
   double odom_yaw_{0.0};
+  double odom_yaw_rate_{0.0};
+  double last_odom_stamp_{-1.0};
+  double lag_pause_time_{0.0};
   double exec_time_{0.0};
   double post_end_time_{0.0};
   rclcpp::Time last_update_time_{0, 0, RCL_ROS_TIME};
-  double time_forward_, heading_error_threshold_, kp_pos_, kp_yaw_;
+  double time_forward_, heading_error_threshold_, kp_pos_, kp_yaw_, kd_yaw_;
+  double turn_boost_gain_, cross_track_recovery_, max_cross_track_yaw_, turn_slowdown_factor_;
   double max_vx_, max_vx_reverse_, max_vy_, max_vyaw_, finish_dist_;
   double finish_timeout_sec_, max_tracking_lag_;
   double reverse_enter_angle_, reverse_exit_angle_;

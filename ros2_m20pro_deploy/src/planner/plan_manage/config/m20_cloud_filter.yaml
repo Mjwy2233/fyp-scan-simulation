@@ -22,11 +22,12 @@ base_link_cloud_filter:
     # （仅影响规划与避障过滤点云；Super-LIO 仍直收原始 /LIDAR/POINTS 逐点去畸变时间戳）
     restamp_to_now: true
 
-    min_range: 0.22
+    min_range: 0.15
     max_range: 30.0
-    # 相对 base_link 高度裁剪（保留上下楼梯视野，剔除高空天花板与无关远层噪声）
-    z_min: -1.6
-    z_max: 1.6
+    # 相对 base_link 高度裁剪（base_link 离地 0.50m -> [-0.30, +0.10] 对应离地 0.20~0.60m 实时避障高度；
+    # 仅用于规划与避障，Super-LIO 重定位仍直收原始全高程 /LIDAR/POINTS 不受影响）
+    z_min: -0.30
+    z_max: 0.10
     # 与 GridMap 0.05m 分辨率 1:1 匹配的体素去重 + 远距射线球面截断（>5.0m 仍触发自由空间清除射线），
     # 将双 96 线雷达 ~50k 点/帧压缩至 ~4k~6k 点/帧，消除单线程 scan_planner_node 射线追踪排队延迟
     voxel_leaf_size: 0.05

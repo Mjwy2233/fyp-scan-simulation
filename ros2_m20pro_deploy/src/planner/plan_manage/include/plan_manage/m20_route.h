@@ -50,6 +50,9 @@ class M20Route
   double settled_since_{-1};
   double last_update_{-1};
   double last_progress_{0}, progress_time_{0};
+  bool flat_mode_{false};
+  double occupied_skip_s_{0};
+  double goal_tolerance_{0.12};
 
   size_t segment(double s) const
   {
@@ -57,6 +60,18 @@ class M20Route
   }
 
 public:
+  void setFlatMode(bool flat) { flat_mode_ = flat; }
+  bool flatMode() const { return flat_mode_; }
+  void setGoalTolerance(double tol) { goal_tolerance_ = std::max(0.12, tol); }
+  double goalTolerance() const { return goal_tolerance_; }
+  double progress() const { return progress_; }
+  double totalLength() const { return arc_.empty() ? 0. : arc_.back(); }
+  void noteOccupiedSkip(double target_s)
+  {
+    if (!arc_.empty())
+      occupied_skip_s_ = std::max(occupied_skip_s_, std::clamp(target_s, 0., arc_.back()));
+  }
+
   void reset(const std::vector<Point>& pts, double now)
   {
     points_ = pts;
@@ -64,6 +79,7 @@ public:
     for (size_t i = 1; i < pts.size(); ++i)
       arc_[i] = arc_[i-1] + (pts[i] - pts[i-1]).norm();
     progress_ = last_progress_ = 0.;
+    occupied_skip_s_ = 0.;
     settled_since_ = last_update_ = -1.;
     progress_time_ = now;
   }
@@ -83,16 +99,34 @@ public:
   // Call only on new odometry. Timers cannot make a stale pose "settle".
   bool observe(const Point& pos, double speed, double yaw_rate, double now)
   {
-    const double limit = std::min(arc_.back(), progress_ + 0.85);
-    double best = (at(progress_) - pos).squaredNorm();
+    const double limit = std::min(arc_.back(), std::max(progress_ + 0.85, occupied_skip_s_));
+    auto distSq = [&](const Point& a, const Point& b) {
+      return flat_mode_ ? (a - b).head<2>().squaredNorm() : (a - b).squaredNorm();
+    };
+    double best = distSq(at(progress_), pos);
     for (size_t i = segment(progress_); i + 1 < points_.size() && arc_[i] < limit; ++i)
     {
       const Point d = points_[i+1] - points_[i];
-      const double s = std::clamp(arc_[i] + (pos - points_[i]).dot(d) / std::max(1e-9, d.norm()),
+      double s_proj = arc_[i];
+      if (flat_mode_)
+      {
+        const double seg_xy = d.head<2>().norm();
+        const double seg_arc = std::max(1e-9, arc_[i+1] - arc_[i]);
+        const double ratio = seg_xy > 1e-9
+            ? std::clamp((pos - points_[i]).head<2>().dot(d.head<2>()) / (seg_xy * seg_xy), 0., 1.)
+            : 0.;
+        s_proj = arc_[i] + ratio * seg_arc;
+      }
+      else
+      {
+        s_proj = arc_[i] + (pos - points_[i]).dot(d) / std::max(1e-9, d.norm());
+      }
+      const double s = std::clamp(s_proj,
                                   std::max(progress_, arc_[i]), std::min(limit, arc_[i+1]));
-      const double dist = (at(s) - pos).squaredNorm();
+      const double dist = distSq(at(s), pos);
       if (dist < best) { progress_ = s; best = dist; }
     }
+    if (progress_ >= occupied_skip_s_ - 0.05) occupied_skip_s_ = 0.;
     if (progress_ - last_progress_ >= 0.10)
     {
       last_progress_ = progress_;
@@ -101,14 +135,18 @@ public:
     const Point err = points_.back() - pos;
     if (now - last_update_ > 0.30 || now < last_update_) settled_since_ = -1.;
     last_update_ = now;
-    if (remaining() > 0.24 || err.head<2>().norm() > 0.12 || std::abs(err.z()) > 0.18 ||
-        !(speed < 0.06 && std::abs(yaw_rate) < 0.12))
+    const bool relaxed = goal_tolerance_ > 0.20;
+    const double rem_tol = relaxed ? (goal_tolerance_ + 0.35) : 0.24;
+    const double settle_sec = relaxed ? 0.10 : 0.40;
+    const bool speed_ok = relaxed ? true : (speed < 0.06 && std::abs(yaw_rate) < 0.12);
+    if (remaining() > rem_tol || err.head<2>().norm() > goal_tolerance_ ||
+        (!flat_mode_ && std::abs(err.z()) > 0.18) || !speed_ok)
     {
       settled_since_ = -1.;
       return false;
     }
     if (settled_since_ < 0.) settled_since_ = now;
-    return now - settled_since_ >= 0.40;
+    return now - settled_since_ >= settle_sec;
   }
 
   // Shorten the lookahead at landings and bends where a straight chord
@@ -120,12 +158,22 @@ public:
     while (end - progress_ > 0.75)
     {
       const Point d = at(end) - a;
-      bool clear = d.norm() > 0.35;
+      bool clear = (flat_mode_ ? d.head<2>().norm() : d.norm()) > 0.35;
       for (size_t i = segment(progress_) + 1; clear && i < arc_.size() && arc_[i] < end; ++i)
       {
         const Point offset = points_[i] - a;
-        const Point err = offset - d * std::clamp(offset.dot(d) / d.squaredNorm(), 0., 1.);
-        clear = err.head<2>().norm() <= 0.30 && std::abs(err.z()) <= 0.12;
+        if (flat_mode_)
+        {
+          const Eigen::Vector2d d2 = d.head<2>();
+          const Eigen::Vector2d o2 = offset.head<2>();
+          const Eigen::Vector2d err2 = o2 - d2 * std::clamp(o2.dot(d2) / std::max(1e-9, d2.squaredNorm()), 0., 1.);
+          clear = err2.norm() <= 0.35;
+        }
+        else
+        {
+          const Point err = offset - d * std::clamp(offset.dot(d) / d.squaredNorm(), 0., 1.);
+          clear = err.head<2>().norm() <= 0.30 && std::abs(err.z()) <= 0.12;
+        }
       }
       if (clear) break;
       end -= 0.15;
@@ -141,13 +189,23 @@ public:
     const double s1 = std::min(arc_.back(), progress_ + length + window);
     const Point origin = at(s0);
     const Point d = at(s1) - origin;
-    if (d.norm() < 0.6 || std::abs(d.z()) > 0.05) return false;
+    if ((flat_mode_ ? d.head<2>().norm() : d.norm()) < 0.6 || (!flat_mode_ && std::abs(d.z()) > 0.05))
+      return false;
     double deviation = 0.;
     for (size_t i = segment(s0) + 1; i < arc_.size() && arc_[i] < s1; ++i)
     {
       const Point offset = points_[i] - origin;
-      if (std::abs(offset.z()) > 0.05) return false;
-      deviation = std::max(deviation, (offset - d * offset.dot(d) / d.squaredNorm()).norm());
+      if (!flat_mode_ && std::abs(offset.z()) > 0.05) return false;
+      if (flat_mode_)
+      {
+        const Eigen::Vector2d d2 = d.head<2>();
+        const Eigen::Vector2d o2 = offset.head<2>();
+        deviation = std::max(deviation, (o2 - d2 * o2.dot(d2) / std::max(1e-9, d2.squaredNorm())).norm());
+      }
+      else
+      {
+        deviation = std::max(deviation, (offset - d * offset.dot(d) / d.squaredNorm()).norm());
+      }
     }
     return deviation > 0.075;
   }
@@ -157,6 +215,7 @@ public:
   // opposite grades or a nearly vertical discontinuity with one candidate.
   bool gradedLeg(double length) const
   {
+    if (flat_mode_) return false;
     // Include one half-body at either end so a splice exactly on a
     // landing edge cannot drop the grade profile for a single cycle.
     const double begin = std::max(0., progress_ - .5);
@@ -181,6 +240,7 @@ public:
   // Return 3-D arc length and the conversion from horizontal to arc speed.
   double straightAscent(double& scale) const
   {
+    if (flat_mode_) return 0.;
     const size_t first = segment(progress_);
     const Point d = points_[first+1] - points_[first];
     const double run = d.head<2>().norm();
@@ -228,6 +288,46 @@ public:
         peak = std::max(peak, 2.*std::abs(u.x()*v.y() - u.y()*v.x())/denom);
     }
     return peak;
+  }
+
+  // Find the first significant corner (> angle_rad) along the upcoming route
+  // within (min_dist, max_dist] so the robot can brake cleanly at the apex,
+  // turn in place, and then depart straight down the next leg without early turning.
+  double nextCornerDist(double max_dist, double angle_rad = 0.61, double min_dist = 0.28) const
+  {
+    if (arc_.size() < 3 || max_dist <= min_dist) return -1.0;
+    const double s_start = progress_ + min_dist;
+    const double s_end = std::min(arc_.back() - 0.15, progress_ + max_dist);
+    if (s_start >= s_end) return -1.0;
+    const double cos_thresh = std::cos(angle_rad);
+    double peak_s = -1.0;
+    double worst_cos = cos_thresh;
+    bool in_corner = false;
+    for (double s = s_start; s <= s_end; s += 0.10)
+    {
+      const double s_prev = std::max(0.0, s - 0.35);
+      const double s_next = std::min(arc_.back(), s + 0.35);
+      const Eigen::Vector2d v_in = (at(s) - at(s_prev)).head<2>();
+      const Eigen::Vector2d v_out = (at(s_next) - at(s)).head<2>();
+      const double n1 = v_in.norm(), n2 = v_out.norm();
+      if (n1 < 0.08 || n2 < 0.08) continue;
+      const double cos_a = v_in.dot(v_out) / (n1 * n2);
+      if (cos_a < cos_thresh)
+      {
+        in_corner = true;
+        if (cos_a < worst_cos)
+        {
+          worst_cos = cos_a;
+          peak_s = s;
+        }
+      }
+      else if (in_corner)
+      {
+        // Finished scanning the first corner cluster; return its apex.
+        break;
+      }
+    }
+    return peak_s > 0.0 ? (peak_s - progress_) : -1.0;
   }
 
   Point ahead(double dist) const { return at(progress_ + dist); }

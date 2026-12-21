@@ -9,7 +9,8 @@ SERVICE_FILE="/etc/systemd/system/m20-web-hub.service"
 DEFAULT_PASS="'"
 PASS="${M20_SSH_PASS:-${DEFAULT_PASS}}"
 
-cat <<EOF | printf '%s\n' "${PASS}" | sudo -S tee "${SERVICE_FILE}" >/dev/null
+TMP_UNIT="/tmp/m20-web-hub.service"
+cat > "${TMP_UNIT}" <<EOF
 [Unit]
 Description=Lynx M20 Pro Web Control Hub (:8090)
 After=network-online.target docker.service
@@ -29,8 +30,10 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
+printf '%s\n' "${PASS}" | sudo -S mv "${TMP_UNIT}" "${SERVICE_FILE}"
+printf '%s\n' "${PASS}" | sudo -S chmod 644 "${SERVICE_FILE}"
 printf '%s\n' "${PASS}" | sudo -S systemctl daemon-reload
-pkill -f 'm20_web_supervisor\.py' || true
+pkill -f '[m]20_web_supervisor\.py' || true
 sleep 1
 printf '%s\n' "${PASS}" | sudo -S systemctl enable --now m20-web-hub.service
 systemctl is-active m20-web-hub.service

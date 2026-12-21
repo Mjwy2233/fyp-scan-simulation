@@ -43,7 +43,7 @@ from m20_collision_guard import CollisionGuard, cloud_xyz  # noqa: E402
 from stairwell_planner import find_active_stairwell_zone, normalize_stairwell_zone, zone_bounds  # noqa: E402
 
 try:
-    from drdds.msg import Gait, MotionInfo, MotionState, NavCmd, StdMsgInt32
+    from drdds.msg import Gait, MotionInfo, MotionState, NavCmd, StdMsgInt32, Steer
     DRDDS_AVAILABLE = True
 except ImportError:
     Gait = None
@@ -51,6 +51,7 @@ except ImportError:
     MotionState = None
     NavCmd = None
     StdMsgInt32 = None
+    Steer = None
     DRDDS_AVAILABLE = False
 
 
@@ -460,6 +461,7 @@ class TwistToNavCmdBridge(Node):
         self.stop_epsilon_x = float(self.declare_parameter("stop_epsilon_x", self.stop_epsilon_xy).value)
         self.stop_epsilon_y = float(self.declare_parameter("stop_epsilon_y", 0.24).value)
         self.stop_epsilon_yaw = float(self.declare_parameter("stop_epsilon_yaw", 0.22).value)
+        self.moving_stop_epsilon_yaw = float(self.declare_parameter("moving_stop_epsilon_yaw", 0.04).value)
         self.require_rl_state = bool(self.declare_parameter("require_rl_state", True).value)
         self.require_live_odom = bool(self.declare_parameter("require_live_odom", not self.dryrun).value)
         self.odom_timeout_sec = float(self.declare_parameter("odom_timeout_sec", 0.60).value)
@@ -580,11 +582,21 @@ class TwistToNavCmdBridge(Node):
         self.status_pub = self.create_publisher(String, self.bridge_status_topic, 10)
 
         self.nav_cmd_pub = None
+        self.steer_pub = None
         self.gait_cmd_pub = None
+        self.steer_topic = str(self.declare_parameter("steer_topic", "/STEER").value)
+        self.enable_steer_output = bool(self.declare_parameter("enable_steer_output", True).value)
+        self.steer_max_vx = max(0.30, float(self.declare_parameter("steer_max_vx", 1.20).value))
+        self.steer_max_vy = max(0.25, float(self.declare_parameter("steer_max_vy", 0.70).value))
+        self.steer_max_vyaw = max(0.35, float(self.declare_parameter("steer_max_vyaw", 1.00).value))
+        self._steer_stop_ticks = 0
+        self.steer_seq = 0
         if DRDDS_AVAILABLE:
             reliable_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
             if not self.dryrun:
                 self.nav_cmd_pub = self.create_publisher(NavCmd, self.nav_cmd_topic, reliable_qos)
+                if self.enable_steer_output and Steer is not None:
+                    self.steer_pub = self.create_publisher(Steer, self.steer_topic, reliable_qos)
                 if self.auto_set_gait and Gait is not None:
                     self.gait_cmd_pub = self.create_publisher(Gait, self.gait_cmd_topic, reliable_qos)
             self.motion_info_sub = self.create_subscription(
@@ -1011,8 +1023,8 @@ class TwistToNavCmdBridge(Node):
             self.current_out = (0.0, 0.0, 0.0)
             return self.current_out
         if self.auto_set_gait and not self.dryrun:
-            # 若在进入楼梯间瞬间尚处于非目标步态，先停稳归零再安全发 /GAIT
-            if self.active_gait is not None and self.active_gait != self.gait_sm.target_gait:
+            # 若需要严格确认目标步态且当前步态不同，先停稳归零再安全发 /GAIT
+            if self.require_gait_confirmed and self.active_gait is not None and self.active_gait != self.gait_sm.target_gait:
                 if not self._is_robot_stationary():
                     self.current_out = (0.0, 0.0, 0.0)
                     return self.current_out
@@ -1059,7 +1071,12 @@ class TwistToNavCmdBridge(Node):
         self.active_limits = (eff_max_vx, eff_max_vy, eff_max_vyaw)
         tgt_x = apply_deadzone(raw_x, dz_x, self.stop_epsilon_x, eff_max_vx, self.deadzone_mode)
         tgt_y = apply_deadzone(raw_y, dz_y, self.stop_epsilon_y, eff_max_vy, self.deadzone_mode)
-        tgt_yaw = apply_deadzone(raw_yaw, dz_yaw, self.stop_epsilon_yaw, eff_max_vyaw, self.deadzone_mode)
+        # 行进中（vx>=0.15）底盘已迈步，不需要把微小转向指令强抬到 0.40 rad/s（否则直线必画龙）；
+        # 改为连续比例输出（仅保留 0.04 rad/s 零漂死区），原地转向时仍沿用步态 lift 破静摩擦。
+        if abs(tgt_x) >= 0.15:
+            tgt_yaw = apply_deadzone(raw_yaw, 0.0, self.moving_stop_epsilon_yaw, eff_max_vyaw, "zero")
+        else:
+            tgt_yaw = apply_deadzone(raw_yaw, dz_yaw, self.stop_epsilon_yaw, eff_max_vyaw, self.deadzone_mode)
 
         # 5. 变化率限制（目标为 0 时直接归零保证迅速制动）
         out_x = 0.0 if tgt_x == 0.0 else apply_rate_limit(self.current_out[0], tgt_x, self.max_acc_x, dt)
@@ -1144,7 +1161,7 @@ class TwistToNavCmdBridge(Node):
         hold.data = bool(self.guard_reason or self.awaiting_spline or self.estop_wait_new_path or self.editor_estop_active
                          or self.hard_estop_active or self.soft_estop_active
                          or (not self.dryrun and (self.motion_state != STATE_RL_CONTROL
-                             or (self.auto_set_gait and self.active_gait != self.gait_sm.target_gait))))
+                             or (self.auto_set_gait and self.require_gait_confirmed and self.active_gait != self.gait_sm.target_gait))))
         self.guard_pub.publish(hold)
         if self.stair_up_vx > 0.:
             self.climb_pub.publish(Bool(data=bool(not hold.data and self.in_stairwell
@@ -1189,6 +1206,28 @@ class TwistToNavCmdBridge(Node):
             msg.data.yaw_vel = float(vyaw)
             self.nav_cmd_pub.publish(msg)
 
+        # 常规模式直驱：仅在有非零导航指令（或刚停车的 0.5s 制动帧）时发 /STEER，
+        # 空闲时不发，彻底避免抢占常规模式下的实体遥控手柄控制权。
+        if self.steer_pub is not None:
+            if nonzero:
+                self._steer_stop_ticks = 5
+            if nonzero or self._steer_stop_ticks > 0:
+                if not nonzero:
+                    self._steer_stop_ticks -= 1
+                self.steer_seq += 1
+                now_msg = self.get_clock().now().to_msg()
+                smsg = Steer()
+                smsg.header.frame_id = self.steer_seq
+                smsg.header.timestamp.sec = int(now_msg.sec)
+                smsg.header.timestamp.nsec = int(now_msg.nanosec)
+                smsg.data.x = float(max(-1.0, min(1.0, vx / self.steer_max_vx))) if nonzero else 0.0
+                smsg.data.y = float(max(-1.0, min(1.0, vy / self.steer_max_vy))) if nonzero else 0.0
+                smsg.data.z = 0.0
+                smsg.data.roll = 0.0
+                smsg.data.pitch = 0.0
+                smsg.data.yaw = float(max(-1.0, min(1.0, vyaw / self.steer_max_vyaw))) if nonzero else 0.0
+                self.steer_pub.publish(smsg)
+
 
 def main(args=None):
     rclpy.init(args=args)
@@ -1204,6 +1243,8 @@ def main(args=None):
             if rclpy.ok() and not node.dryrun and node.nav_cmd_pub is not None:
                 zero = NavCmd()
                 node.nav_cmd_pub.publish(zero)
+            if rclpy.ok() and not node.dryrun and node.steer_pub is not None:
+                node.steer_pub.publish(Steer())
             node.destroy_node()
         rclpy.try_shutdown()
 

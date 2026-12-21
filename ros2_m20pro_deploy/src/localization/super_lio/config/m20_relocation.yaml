@@ -16,7 +16,7 @@
     lio.map.if_filter: true
     lio.map.save_map_dir: "/ws/data/maps"
     lio.map.map_name: "building_1f_2f.pcd"
-    lio.map.ds_size: 0.25
+    lio.map.ds_size: 0.20
     lio.map.save_interval: 500
 
     # 山猫 M20 Pro 默认传感器话题（GOS 直连 /LIDAR/POINTS + /IMU）
@@ -28,13 +28,13 @@
     # 8 = ROBOSENSE（按字段名解析，兼容 XYZIRT 与纯 XYZI）
     lio.sensor.lidar_type: 8
     lio.sensor.m20_self_filter: true
-    lio.sensor.blind: 0.25
+    lio.sensor.blind: 0.15
     # [调优批注 2026-12-13] 收紧至 30.0 m（与 m20_cloud_filter.yaml 一致），避免室外远景杂点拉高 RK3588 Observe 耗时
     lio.sensor.maxrange: 30.0
-    # [调优批注 2026-12-17] 重定位与规划器/Web 编辑器共享 RK3588 大核，适度提高抽稀至 filter_rate=3 / voxel=0.20m 保证单帧 << 100ms 零积压
+    # [调优批注 2026-12-21] 平衡精度与延迟：filter_rate=3 / voxel=0.18 / vox=0.25 保持单核 ~55% 且里程计延迟 <0.12s
     lio.sensor.filter_rate: 3
     lio.sensor.enable_downsample: true
-    lio.sensor.voxel_fliter_size: 0.20
+    lio.sensor.voxel_fliter_size: 0.18
     lio.sensor.gravity_norm: 9.81
     lio.sensor.imu_type: 1
     lio.sensor.imu_na: 0.1
@@ -50,11 +50,10 @@
     lio.extrinsic.odom_robo: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
     lio.hash_map.hash_capacity: 20000000
-    # [调优批注 2026-12-17] 重定位模式设为 0.30 m（子体素 0.15 m）：较 0.20 m 扩大 50% 近邻捕获半径并显著加速 RK3588 查表，防止起步震动脱锁
-    lio.hash_map.vox_resolution: 0.30
+    # [调优批注 2026-12-21] 0.25 m 平衡精度与实时性（比 0.30 更准、比 0.22 延迟更低，避免触发 odom_stamp）
+    lio.hash_map.vox_resolution: 0.25
 
     lio.kf.kf_type: 0
-    # [批注 2026-12-06] 保持 4 次（ESKF.cpp 在 iter > 2 时冻结 KNN 重匹配，并在 < 0.001 时提前收敛退出）。
     lio.kf.kf_max_iterations: 4
     lio.kf.kf_align_gravity: true
     lio.kf.kf_quit_eps: 0.001

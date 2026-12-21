@@ -49,20 +49,30 @@ if (-not $useDirect) {
 
 # 确保 GOS 上的总控网页服务 (:8090) 正在运行（优先使用仓库内脚本，兼容旧路径）
 Write-Host "[2/3] 检查并确保机载控制中心 (:8090) 运行中..." -ForegroundColor Yellow
-$ensureCmd = @'
+$ensureSh = @'
+set -e
 HUB_PY="/var/opt/robot/data/fyp_nav_ws/SCAN-Planner-Ros2/scripts/m20_web_supervisor.py"
 [ -f "$HUB_PY" ] || HUB_PY="/var/opt/robot/data/fyp_nav_ws/m20_web_supervisor.py"
 mkdir -p /var/opt/robot/data/fyp_nav_ws/data/logs
-if ! pgrep -f m20_web_supervisor.py >/dev/null 2>&1; then
+if ! curl -sf http://127.0.0.1:8090/api/hub/status >/dev/null 2>&1; then
   nohup python3 "$HUB_PY" </dev/null >/var/opt/robot/data/fyp_nav_ws/data/logs/hub_8090.log 2>&1 &
-  sleep 1
+  for i in 1 2 3 4 5; do
+    sleep 1
+    if curl -sf http://127.0.0.1:8090/api/hub/status >/dev/null 2>&1; then
+      break
+    fi
+  done
 fi
-echo HUB_OK
-'@ -replace "`r`n", "; "
-
-$res = & ssh @sshBase "$User@$GosHost" $ensureCmd
+if curl -sf http://127.0.0.1:8090/api/hub/status >/dev/null 2>&1; then
+  echo HUB_OK
+else
+  echo "HUB_FAIL: $(tail -n 10 /var/opt/robot/data/fyp_nav_ws/data/logs/hub_8090.log 2>/dev/null)"
+fi
+'@
+$b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($ensureSh -replace "`r`n", "`n")))
+$res = & ssh @sshBase "$User@$GosHost" "echo $b64 | base64 -d | bash"
 if ($res -notmatch "HUB_OK") {
-  Write-Host "[ERROR] 连接 GOS 失败：$res" -ForegroundColor Red
+  Write-Host "[ERROR] 连接 GOS 或启动 :8090 失败：$res" -ForegroundColor Red
   Read-Host "按回车退出"
   exit 1
 }

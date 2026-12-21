@@ -692,7 +692,7 @@ cmd_nav() {
   shift
   local pcd=""
   local route=""
-  local gait="basic"
+  local gait="stair"
   local body_height="${DEFAULT_BODY_HEIGHT}"
   local editor_port="8088"
   local no_editor=false
@@ -751,7 +751,7 @@ cmd_nav() {
     bridge_flag="--live-chassis"
     echo "========================================================================"
     echo " [LIVE CHASSIS MODE] Will publish /GAIT (${gait}, auto=${auto_gait}) and /NAV_CMD!"
-    echo " Flat vx <= 0.55 m/s | stair fallback 0.15 m/s | vy <= 0.35 m/s | vyaw <= 0.55 rad/s"
+    echo " Default vx <= 0.80 m/s | vy <= 0.35 m/s | vyaw <= 0.55 rad/s"
     echo " Verify BEFORE robot moves:"
     echo "   1. NOS (10.21.31.106) original planner.service is STOPPED."
     echo "   2. Robot is in Navigation Mode + RL(17) and stationary for gait switch."
@@ -924,7 +924,7 @@ cmd_hub() {
   mkdir -p "${DATA_HOST_DIR}/logs"
   case "${action}" in
     start)
-      pkill -f 'm20_web_supervisor\.py' 2>/dev/null || true
+      pkill -f '[m]20_web_supervisor\.py' 2>/dev/null || true
       sleep 1
       nohup python3 "${hub_py}" </dev/null >"${log_file}" 2>&1 &
       sleep 1
@@ -936,11 +936,11 @@ cmd_hub() {
       fi
       ;;
     stop)
-      pkill -f 'm20_web_supervisor\.py' 2>/dev/null || true
+      pkill -f '[m]20_web_supervisor\.py' 2>/dev/null || true
       echo "[OK] Stopped M20 Web Control Hub (:8090)."
       ;;
     status)
-      if pgrep -fa 'm20_web_supervisor\.py' >/dev/null 2>&1; then
+      if pgrep -fa '[m]20_web_supervisor\.py' >/dev/null 2>&1; then
         echo "[OK] M20 Web Control Hub (:8090) is running."
         curl -s http://127.0.0.1:8090/api/hub/status | head -c 300; echo ""
       else

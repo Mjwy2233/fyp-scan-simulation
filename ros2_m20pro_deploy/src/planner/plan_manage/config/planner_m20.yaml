@@ -12,6 +12,9 @@ scan_planner_node:
     # 全程统一 Mode 3（参考路径引导 + 实时点云 3D 局部避障）
     fsm.navi_mode: 3
     fsm.ordered_route: true  # 沿三维折线推进并用里程计确认停稳
+    fsm.flat_follow_odom_z: true  # 平层场景局部目标/校验Z自动跟随实时odom.z，防长走廊Z漂移误判无路
+    fsm.stop_at_corners: false    # 保持连续过弯（轻微提前转弯，不强制到点刹停）
+    fsm.goal_tolerance: 0.60      # 到达航点/终点判定放宽至 0.60 m 内即算到达
     fsm.stop_before_replan: true
     fsm.collision_replan_sec: 2.0  # 预计两秒内碰撞即从实测位置重新规划
     fsm.emergency_time: 1.0        # 更近时先制动，停稳后再重算
@@ -23,12 +26,11 @@ scan_planner_node:
     fsm.fail_safe: true
     # 收紧连续重规划失败计数（原版 1000 过于宽松）
     fsm.max_replan_fail_count: 50
-    # 缩短周期性重规划触发距离 (1.0m -> 0.45m)，在 0.55 m/s 下每 ~0.8s 刷新局部轨迹，提高避障响应速度
-    fsm.thresh_replan: 0.45
-    # 前瞻 2.4m（检查整条局部 B 样条）：比 2.0m 更早识别障碍开始平滑绕行，且仍足够紧凑防窄楼梯跨隔墙
-    fsm.planning_horizon: 2.4
-    # Nominal 3-D path speed for a monotone grade. Chassis x limit is independent.
-    fsm.grade_speed: 0.22
+    # 缩短周期性重规划触发距离 (0.35m) 与前瞻 (1.8m)：拐弯紧致不提前大绕弯，同时保持 >2s 避障余量
+    fsm.thresh_replan: 0.35
+    fsm.planning_horizon: 1.8
+    # Nominal 3-D path speed (单档恒定 0.80 m/s)
+    fsm.grade_speed: 0.80
 
     # base_link 约定：/m20/lidar/points_filtered（来自 /LIDAR/POINTS）已在 base_link，
     # 严禁开启 need_extrinsic（否则会叠加写死的 Go2 外参）！
@@ -36,16 +38,15 @@ scan_planner_node:
     grid_map.sensor_type: lidar
     grid_map.cloud_is_world: false
     grid_map.merged_lidar: true
-    grid_map.hit_memory_sec: 4.0  # 最后一次命中后四秒内，空闲射线不能清掉占据
-    # 饱和占据在保护期后再用 4 s 衰减到阈值，单帧命中较快。0.0 关闭时间衰减。
-    grid_map.fading_time_sec: 4.0
+    grid_map.hit_memory_sec: 1.5  # 缩短残影保持时间，动态障碍离开后快速清除
+    grid_map.fading_time_sec: 2.0
     # 机身附近只接受实际空闲观测，避免按时间抹掉侧盲区的柱子。
-    grid_map.fading_keep_radius: 1.40
+    grid_map.fading_keep_radius: 1.00
     grid_map.need_extrinsic: false
 
-    # 山猫 M20 Pro 碰撞包络（车身 0.82 m x 0.506 m；上机前结合实测窄楼梯净宽复核）
-    grid_map.double_cylinder_radius: 0.30
-    grid_map.double_cylinder_offset: 0.22
+    # 山猫 M20 Pro 碰撞包络（实车半宽 0.255 m，设为 0.26 m 紧贴车身避免窄通道过度膨胀）
+    grid_map.double_cylinder_radius: 0.26
+    grid_map.double_cylinder_offset: 0.21
 
     # M20 站立时机身 base_link 原点离地高度 (m)：stair_new2 实测 1F 地面 z=-0.492 m，与楼梯参考高 0.50 m 对齐
     grid_map.body_height: 0.50
@@ -72,10 +73,10 @@ scan_planner_node:
     grid_map.p_max: 0.90
     grid_map.p_occ: 0.74
 
-    # 真机运动学约束（平地 <=0.55 m/s，与底盘桥接严格对齐，防止规划器甩开实车，进入楼梯间前向指令由桥接进一步限制至 0.15 m/s）
-    manager.max_vel: 0.55
-    manager.max_acc: 0.40
+    # 真机运动学约束（单档恒定巡航速度 0.80 m/s，与底盘桥接对齐）
+    manager.max_vel: 0.80
+    manager.max_acc: 0.70
     manager.feasibility_tolerance: 0.25
-    manager.planning_horizon: 2.4
-    optimization.max_vel: 0.55
-    optimization.max_acc: 0.40
+    manager.planning_horizon: 1.8
+    optimization.max_vel: 0.80
+    optimization.max_acc: 0.70
