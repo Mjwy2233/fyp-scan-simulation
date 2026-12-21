@@ -118,18 +118,21 @@ def stop_gos_custom_stack():
         return False, f"跳过/无法连 GOS ({exc})"
 
 
-def run_goal_cli(args, timeout=10):
+def run_goal_cli(args, timeout=12):
     if not GOAL_CLI.is_file():
         return False, {"ok": False, "error": f"缺少 {GOAL_CLI}"}
     try:
+        # 必须通过 sudo 执行：NOS 原厂 global_planner / planner 以 root 运行，
+        # FastDDS SHM (/dev/shm/fast_datasharing_*) 需要 root 权限才能收发服务回包。
         proc = subprocess.run(
-            [str(GOAL_CLI)] + [str(a) for a in args],
+            ["sudo", "-S", str(GOAL_CLI)] + [str(a) for a in args],
+            input=f"{SUDO_PASS}\n",
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             timeout=timeout,
         )
-        out = (proc.stdout or "").strip()
+        out = re.sub(r"\[sudo\] password for [^:]+:\s*", "", proc.stdout or "").strip()
         for line in reversed(out.splitlines()):
             line = line.strip()
             if line.startswith("{") and line.endswith("}"):
@@ -635,7 +638,7 @@ class V0Controller:
         desc = f"模式 2: 启用原厂导航 ({map_name or get_active_map_name() or 'active'})"
         return self.start_job(desc, job)
 
-    def start_mission(self, waypoints, planner_mode=1, start_index=0, reach_tol=0.60):
+    def start_mission(self, waypoints, planner_mode=1, start_index=0):
         if not waypoints:
             return False, "请先在地图上点击至少一个航点"
         svcs = self.get_services(force=True)
@@ -661,14 +664,12 @@ class V0Controller:
 
         start_index = max(0, min(int(start_index), len(clean_wps) - 1))
         mode_val = 0 if int(planner_mode) == 0 else 1
-        tol = max(0.25, min(1.50, float(reach_tol)))
 
         self.mission_stop_evt.clear()
         with self.lock:
             self.mission_waypoints = clean_wps
             self.mission_idx = start_index
             self.mission_mode = mode_val
-            self.mission_reach_tol = tol
             self.mission_state = "RUNNING"
             self.mission_msg = f"正在下发航点 WP-{start_index + 1}/{len(clean_wps)}..."
 
@@ -684,42 +685,68 @@ class V0Controller:
                         f"({wp['x']:.2f}, {wp['y']:.2f}) [{'避障' if mode_val == 1 else '直线'}]"
                     )
 
-                ok, res = run_goal_cli(["goal", wp["x"], wp["y"], wp["yaw"], mode_val], timeout=8)
+                ok, res = run_goal_cli(["goal", wp["x"], wp["y"], wp["yaw"], mode_val], timeout=12)
                 if not ok:
                     with self.lock:
                         self.mission_state = "FAILED"
                         self.mission_msg = f"下发 WP-{idx + 1} 失败：{res}"
                     return
 
-                # 等待到达当前航点
-                is_last = (idx == len(clean_wps) - 1)
-                wp_tol = min(tol, 0.50) if is_last else tol
+                # 100% 遵循原厂 localPlanner 到点判定：
+                # 下发目标后原厂状态从 999 -> 1000(收到目标) -> 1001(正常输出速度)；
+                # 当原厂自身判定 goal_reached=true 时，会主动将 /PLANNER_STATUS 置回 999。
                 sent_ts = time.time()
+                seen_active = False
+                idle_streak = 0
                 while not self.mission_stop_evt.is_set():
-                    time.sleep(0.25)
+                    time.sleep(0.20)
                     snap = self.telemetry.snapshot()
                     od_now = snap["odom"]
+                    p_st = snap.get("planner_status")
+                    g_st = snap.get("global_status")
+                    dist_str = ""
                     if od_now["valid"]:
                         dist = math.hypot(od_now["x"] - wp["x"], od_now["y"] - wp["y"])
+                        dist_str = f" · 距目标 {dist:.2f} m"
+
+                    if p_st in (1000, 1001):
+                        seen_active = True
+                        idle_streak = 0
                         with self.lock:
                             self.mission_msg = (
-                                f"导航中：WP-{idx + 1}/{len(clean_wps)} "
-                                f"({wp['x']:.2f}, {wp['y']:.2f}) · 剩余 {dist:.2f} m"
+                                f"原厂导航中：WP-{idx + 1}/{len(clean_wps)} "
+                                f"({wp['x']:.2f}, {wp['y']:.2f}){dist_str} [status={p_st}]"
                             )
-                        if dist <= wp_tol:
-                            break
-                    # 如果全局规划明确报失败且已过 3 秒，仅提示但允许用户继续或取消
-                    if time.time() - sent_ts > 3.0 and snap.get("global_status") in (-1, 4):
+                    elif p_st == 1101:
+                        seen_active = True
+                        idle_streak = 0
                         with self.lock:
                             self.mission_msg = (
-                                f"原厂全局规划提示异常 (status={snap.get('global_status')})，"
-                                f"请检查 WP-{idx + 1} 是否在障碍物内"
+                                f"原厂提示遇障/停顿 (status=1101)：WP-{idx + 1}/{len(clean_wps)}{dist_str}"
+                            )
+                    elif p_st == 1102:
+                        with self.lock:
+                            self.mission_msg = (
+                                f"原厂提示目标点在障碍物中 (status=1102)：WP-{idx + 1}/{len(clean_wps)}"
+                            )
+                    elif p_st == 999:
+                        elapsed = time.time() - sent_ts
+                        # 已进入过运行态，或目标本身已在原厂到位阈值内导致瞬间完成(>=1.5s)
+                        if seen_active or (elapsed >= 1.5 and od_now["valid"] and math.hypot(od_now["x"] - wp["x"], od_now["y"] - wp["y"]) <= 0.35):
+                            idle_streak += 1
+                            if idle_streak >= 2:
+                                break
+                    else:
+                        with self.lock:
+                            self.mission_msg = (
+                                f"等待原厂规划响应：WP-{idx + 1}/{len(clean_wps)}{dist_str} "
+                                f"[G={g_st}, L={p_st}]"
                             )
 
             if not self.mission_stop_evt.is_set():
                 with self.lock:
                     self.mission_state = "REACHED"
-                    self.mission_msg = f"巡检完成（共 {len(clean_wps)} 个航点）"
+                    self.mission_msg = f"巡检完成（共 {len(clean_wps)} 个航点，原厂到点判定）"
 
         t = threading.Thread(target=runner, daemon=True)
         self.mission_thread = t
@@ -1112,10 +1139,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 <option value="1">自主避障导航 (/planner_mode=1, 推荐)</option>
                 <option value="0">直线导航 (/planner_mode=0)</option>
               </select>
-            </div>
-            <div class="row" style="margin-bottom:8px;">
-              <label>到点判定 (m)</label>
-              <input type="number" id="reachTolInput" value="0.60" min="0.25" max="1.50" step="0.05" style="width:82px;" />
             </div>
             <div class="row" style="margin-bottom:6px;">
               <button class="btn btn-green" style="flex:1;" id="btnStartNav" onclick="startNav(0)">▶ 开始执行航点</button>
@@ -1659,13 +1682,11 @@ async function startNav(startIdx) {
     return;
   }
   const mode = Number(document.getElementById("plannerModeSel").value);
-  const tol = Number(document.getElementById("reachTolInput").value) || 0.60;
   document.getElementById("donePill").style.display = "none";
   const res = await postJson("/api/v0/nav/start", {
     waypoints,
     planner_mode: mode,
     start_index: startIdx || 0,
-    reach_tol: tol,
   });
   if (res.ok) showNotice(`已下发 ${waypoints.length} 个原厂航点（从 WP-${(startIdx || 0) + 1} 开始执行）`, "ok");
   else showNotice(res.error || "下发失败", "err");
@@ -1961,7 +1982,6 @@ class Handler(BaseHTTPRequestHandler):
                 body.get("waypoints") or [],
                 planner_mode=body.get("planner_mode", 1),
                 start_index=body.get("start_index", 0),
-                reach_tol=body.get("reach_tol", 0.60),
             )
             self._send_json({"ok": ok, "msg": msg, "error": "" if ok else msg})
             return

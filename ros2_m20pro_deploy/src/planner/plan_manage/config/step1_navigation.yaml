@@ -88,12 +88,13 @@ step1_navigation:
       max_vy: 0.35
       max_vyaw: 0.55
       time_forward: 0.20
-      kp_yaw: 1.45
+      kp_pos: 1.15
+      kp_yaw: 1.75
       kd_yaw: 0.25
       turn_boost_gain: 0.0
       turn_slowdown_factor: 0.0
-      cross_track_recovery: 1.30
-      max_cross_track_yaw: 0.25
+      cross_track_recovery: 0.65
+      max_cross_track_yaw: 0.40
       finish_dist: 0.45
       heading_error_threshold: 0.48
       max_tracking_lag: 0.35

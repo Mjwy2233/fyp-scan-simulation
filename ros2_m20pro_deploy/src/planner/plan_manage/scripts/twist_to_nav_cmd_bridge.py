@@ -1070,12 +1070,13 @@ class TwistToNavCmdBridge(Node):
                 eff_max_vx = limit
         self.active_limits = (eff_max_vx, eff_max_vy, eff_max_vyaw)
         tgt_x = apply_deadzone(raw_x, dz_x, self.stop_epsilon_x, eff_max_vx, self.deadzone_mode)
-        tgt_y = apply_deadzone(raw_y, dz_y, self.stop_epsilon_y, eff_max_vy, self.deadzone_mode)
-        # 行进中（vx>=0.15）底盘已迈步，不需要把微小转向指令强抬到 0.40 rad/s（否则直线必画龙）；
-        # 改为连续比例输出（仅保留 0.04 rad/s 零漂死区），原地转向时仍沿用步态 lift 破静摩擦。
+        # 行进中（vx>=0.15）底盘已迈步，横向与偏航均改为连续比例微调（消除 0.30 m/s 死区盲带导致的走偏，
+        # 同时避免微小误差被步态 lift 强抬引发画龙/猛蟹行）；原地起步/转向时仍沿用步态 lift 破静摩擦。
         if abs(tgt_x) >= 0.15:
+            tgt_y = apply_deadzone(raw_y, 0.0, 0.05, eff_max_vy, "zero")
             tgt_yaw = apply_deadzone(raw_yaw, 0.0, self.moving_stop_epsilon_yaw, eff_max_vyaw, "zero")
         else:
+            tgt_y = apply_deadzone(raw_y, dz_y, self.stop_epsilon_y, eff_max_vy, self.deadzone_mode)
             tgt_yaw = apply_deadzone(raw_yaw, dz_yaw, self.stop_epsilon_yaw, eff_max_vyaw, self.deadzone_mode)
 
         # 5. 变化率限制（目标为 0 时直接归零保证迅速制动）

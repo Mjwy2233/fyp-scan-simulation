@@ -97,12 +97,19 @@ int main(int argc, char** argv) {
 
     // Note: DrDDSClientChannel constructor already invokes Init() internally;
     // calling Init() again fails with "Topic already exists".
+    // DeepRobotics factory stack requires BOTH /GOAL_GLOBAL (astar_node) and
+    // /GOAL_PLANNER (localPlanner) to receive the target PoseStamped.
     DrDDSClientChannel<drdds::srv::PoseStampedToInt32_RequestPubSubType,
                        drdds::srv::PoseStampedToInt32_ResponsePubSubType>
-        goal_client("/GOAL_GLOBAL", "", 0);
-    bool matched = goal_client.mWriteListener_.wait_for_match(3000);
-    if (!matched) {
-      std::cout << "{\"ok\":false,\"error\":\"/GOAL_GLOBAL server not matched within 3s\"}\n"
+        global_client("/GOAL_GLOBAL", "", 0);
+    DrDDSClientChannel<drdds::srv::PoseStampedToInt32_RequestPubSubType,
+                       drdds::srv::PoseStampedToInt32_ResponsePubSubType>
+        planner_client("/GOAL_PLANNER", "", 0);
+
+    bool g_matched = global_client.mWriteListener_.wait_for_match(3000);
+    bool p_matched = planner_client.mWriteListener_.wait_for_match(3000);
+    if (!g_matched && !p_matched) {
+      std::cout << "{\"ok\":false,\"error\":\"/GOAL_GLOBAL and /GOAL_PLANNER not matched within 3s\"}\n"
                 << std::flush;
       return 1;
     }
@@ -118,10 +125,16 @@ int main(int argc, char** argv) {
     req.pose().pose().orientation().z(std::sin(yaw * 0.5));
     req.pose().pose().orientation().w(std::cos(yaw * 0.5));
 
-    drdds::srv::PoseStampedToInt32_Response res;
-    bool call_ok = goal_client.Call(req, res, 4000);
+    drdds::srv::PoseStampedToInt32_Response g_res;
+    drdds::srv::PoseStampedToInt32_Response p_res;
+    bool g_ok = g_matched && global_client.Call(req, g_res, 4000);
+    bool p_ok = p_matched && planner_client.Call(req, p_res, 4000);
+    bool call_ok = (mode_val == 0) ? p_ok : (g_ok && p_ok);
     std::cout << "{\"ok\":" << (call_ok ? "true" : "false")
-              << ",\"result\":" << (res.result() ? "true" : "false")
+              << ",\"global_ok\":" << (g_ok ? "true" : "false")
+              << ",\"global_result\":" << (g_res.result() ? "true" : "false")
+              << ",\"planner_ok\":" << (p_ok ? "true" : "false")
+              << ",\"planner_result\":" << (p_res.result() ? "true" : "false")
               << ",\"x\":" << x << ",\"y\":" << y << ",\"yaw\":" << yaw
               << ",\"mode\":" << mode_val << "}\n"
               << std::flush;

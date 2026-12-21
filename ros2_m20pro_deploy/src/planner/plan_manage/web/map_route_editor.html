@@ -3082,6 +3082,7 @@ const autoRetryState = {
   maxRetries: 20,
   lastPublishMs: 0,
   lastProgressPose: null,
+  guardBlockedSinceMs: 0,
 };
 
 function updateAutoRetryBadge(text, isWarn = false) {
@@ -3100,6 +3101,7 @@ function cancelAutoRetry(deactivateMission = false) {
     autoRetryState.activeMission = false;
     autoRetryState.count = 0;
   }
+  autoRetryState.guardBlockedSinceMs = 0;
   updateAutoRetryBadge(autoRetryState.enabled ? "已开启" : "已关闭");
 }
 
@@ -3111,6 +3113,7 @@ function armAutoRetryMission(isAutoRetry = false) {
   autoRetryState.activeMission = true;
   setInspectionDoneBanner(false);
   autoRetryState.lastPublishMs = Date.now();
+  autoRetryState.guardBlockedSinceMs = 0;
   if (!isAutoRetry) {
     autoRetryState.count = 0;
   }
@@ -3161,15 +3164,37 @@ function maybeScheduleAutoRetry(src, bs, estop) {
       autoRetryState.lastProgressPose = [rp.x, rp.y];
     }
   }
-  // 刚下发 3.5 秒内不响应旧的残留状态，等待规划器切入 TRACKING
-  if (Date.now() - autoRetryState.lastPublishMs < 3500) return;
+  // 刚下发 4.5 秒内不响应旧的残留状态，等待规划器切入 TRACKING 并起步
+  const nowMs = Date.now();
+  if (nowMs - autoRetryState.lastPublishMs < 4500) {
+    autoRetryState.guardBlockedSinceMs = 0;
+    return;
+  }
   if (autoRetryState.timer) return;
-  if (!src.odom_alive || !bs || bs.motion_state !== 17 || bs.odom_jump_fault) return;
+  if (!src.odom_alive || !bs || bs.motion_state !== 17 || bs.odom_jump_fault) {
+    autoRetryState.guardBlockedSinceMs = 0;
+    return;
+  }
+
+  const guardReason = String(bs.guard_reason || "").trim();
+  const isRecoverableGuard = !!(
+    guardReason &&
+    (guardReason === "obstacle" || guardReason.startsWith("odom_stamp_lag"))
+  );
+  if (isRecoverableGuard) {
+    if (!autoRetryState.guardBlockedSinceMs) {
+      autoRetryState.guardBlockedSinceMs = nowMs;
+    }
+  } else {
+    autoRetryState.guardBlockedSinceMs = 0;
+  }
+  // 碰撞保护持续锁止 >= 1.8 秒（确认已刹停而非瞬时闪烁）时，直接走“从当前位置继续”
+  const guardBlocked = isRecoverableGuard && (nowMs - autoRetryState.guardBlockedSinceMs >= 1800);
 
   const retryableStatus = ["STALLED", "BLOCKED", "GOAL_MISSED", "START_MISMATCH", "ODOM_LOST"].includes(rs);
   const latchBlocked = !!(bs.estop_wait_new_path && !estop && !bs.odom_jump_fault);
   const hoverBlocked = !!src.planner_hover_stop;
-  if (!retryableStatus && !latchBlocked && !hoverBlocked) return;
+  if (!retryableStatus && !latchBlocked && !hoverBlocked && !guardBlocked) return;
 
   // 若已进入终点 0.60m 范围内则直接视为完成，不再无意义重试
   const finalPt = (state.waypoints && state.waypoints.length)
@@ -3190,14 +3215,18 @@ function maybeScheduleAutoRetry(src, bs, estop) {
   }
 
   autoRetryState.count += 1;
-  const reasonLabel = retryableStatus ? rs : (hoverBlocked ? "遇障停机" : "保护锁止");
-  updateAutoRetryBadge(`2s后重试(${autoRetryState.count}/${autoRetryState.maxRetries})`, true);
-  showToast(`检测到障碍/停顿 (${reasonLabel})，2 秒后自动重试 (第 ${autoRetryState.count} 次)...`, true);
+  autoRetryState.guardBlockedSinceMs = 0;
+  const reasonLabel = guardBlocked
+    ? `检测即将碰撞停车(${guardReason})`
+    : (retryableStatus ? rs : (hoverBlocked ? "遇障停机" : "保护锁止"));
+  const delayMs = guardBlocked ? 600 : 1800;
+  updateAutoRetryBadge(`自动续走(${autoRetryState.count}/${autoRetryState.maxRetries})`, true);
+  showToast(`${reasonLabel}，即将自动从当前位置继续 (第 ${autoRetryState.count} 次)...`, true);
   autoRetryState.timer = setTimeout(() => {
     autoRetryState.timer = null;
     if (!autoRetryState.enabled || !autoRetryState.activeMission || state.estopActive) return;
     resumeRemainingRoute({ isAutoRetry: true });
-  }, 2000);
+  }, delayMs);
 }
 
 async function resumeRemainingRoute(opts = {}) {
@@ -3255,6 +3284,7 @@ async function resumeRemainingRoute(opts = {}) {
         }
         remainingPts = [lastPt];
       }
+      const prevFloorPts = curPts.map(p => [p[0], p[1], p[2]]);
       state.floorPaths[fid] = remainingPts.map(p => [p[0], p[1], p[2]]);
       if (!state.floorPathOrder.includes(fid)) state.floorPathOrder.push(fid);
       state.floorPathsDirty = true;
@@ -3265,6 +3295,10 @@ async function resumeRemainingRoute(opts = {}) {
         : `已保留前方 ${remainingPts.length} 个未走路径点，正在从当前位置重新衔接并续走...`);
       const connected = await connectFloorPaths();
       if (!connected) {
+        // 规划偶发失败时回滚未走路径点，防止下次重试丢失剩余航点
+        state.floorPaths[fid] = prevFloorPts;
+        renderFloorPathGroups();
+        drawMap();
         if (isAutoRetry) autoRetryState.lastPublishMs = Date.now();
         return;
       }
