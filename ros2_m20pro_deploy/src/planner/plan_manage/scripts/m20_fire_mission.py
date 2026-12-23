@@ -39,17 +39,20 @@ class FireMissionManager:
         publish_mission_state_fn=None,
         publish_fire_pose_fn=None,
         publish_head_tail_flip_fn=None,
+        publish_initialpose_fn=None,
+        publish_yaw_align_fn=None,
         get_dock_pose_fn=None,
         on_returned_to_dock_fn=None,
         is_manual_override_fn=None,
         udp_port=9100,
         standoff_m=1.8,
         coarse_standoff_m=3.0,
-        coarse_lock_sec=2.5,
-        refocus_hold_sec=2.5,
+        coarse_lock_sec=2.0,
+        refocus_hold_sec=2.0,
         lock_settle_sec=0.5,
         lock_max_wait_sec=4.5,
         hard_stop_cam_m=1.85,
+        cam_edge_margin_px=40.0,
         orin_arrived_url="http://10.21.31.50:8095/api/fire/gos_arrived",
         log_fn=None,
     ):
@@ -61,6 +64,8 @@ class FireMissionManager:
         self._publish_mission_state = publish_mission_state_fn
         self._publish_fire_pose = publish_fire_pose_fn
         self._publish_head_tail_flip = publish_head_tail_flip_fn
+        self._publish_initialpose = publish_initialpose_fn
+        self._publish_yaw_align = publish_yaw_align_fn
         self._get_dock_pose = get_dock_pose_fn or (lambda: {"x": 8.505, "y": -4.176, "z": 0.199, "yaw": 1.2531})
         self._on_returned_to_dock = on_returned_to_dock_fn
         self._is_manual_override = is_manual_override_fn or (lambda: False)
@@ -74,13 +79,19 @@ class FireMissionManager:
         self.lock_settle_sec = float(os.environ.get("M20_FIRE_LOCK_SETTLE_SEC", str(lock_settle_sec)))
         self.lock_max_wait_sec = float(os.environ.get("M20_FIRE_LOCK_MAX_WAIT_SEC", str(lock_max_wait_sec)))
         self.hard_stop_cam_m = float(os.environ.get("M20_FIRE_HARD_STOP_M", str(hard_stop_cam_m)))
+        self.cam_edge_margin_px = float(os.environ.get("M20_FIRE_CAM_EDGE_PX", str(cam_edge_margin_px)))
         self.orin_arrived_url = os.environ.get("M20_ORIN_ARRIVED_URL", orin_arrived_url)
         self.head_tail_flip_channel = os.environ.get("M20_HEAD_TAIL_CHANNEL", "reverse_return")
         self.head_tail_flip_code = int(os.environ.get("M20_HEAD_TAIL_CODE", "0"), 0)
         self.head_tail_wait_sec = float(os.environ.get("M20_HEAD_TAIL_WAIT_SEC", "1.5"))
 
         self._lock = threading.Lock()
-        self.state = "IDLE"  # IDLE | COARSE_LOCKING | APPROACHING_FIRE | REFOCUSING | ARRIVED_FIRE | EXTINGUISHED_WAIT_RETURN | RETURNING | RETURNED
+        self.state = "IDLE"  # IDLE | PATROL_CLOSING | TURNING_TO_FIRE | COARSE_LOCKING | APPROACHING_FIRE | REFOCUSING | ARRIVED_FIRE | EXTINGUISHED_WAIT_RETURN | RETURNING | RETURNED
+        self._closing_is_cam_stream = True
+        self._closing_last_cam_ts = 0.0
+        self._closing_edge_streak = 0
+        self.edge_turn_world = None   # {"x": float, "y": float, "z": float, "yaw": float} 沿原路径行至相机边缘的转向点
+        self._turn_cancel_evt = threading.Event()
         self.approach_phase = "final"  # "coarse" (粗定位后抵近 2.5m) | "final" (精定位后抵近 1.2m)
         self.lock_stage = "none"       # "none" | "coarse" | "fine"
         self._lock_start_ts = 0.0
@@ -91,6 +102,8 @@ class FireMissionManager:
         self.message = "待机监控中"
         self.fire_world = None        # {"x": float, "y": float, "z": float}
         self.standoff_world = None    # {"x": float, "y": float, "z": float, "yaw": float}
+        # 抵达灭火点时记录的干净锚定位姿（用于侧身灭火后若仍发生漂移/丢定位时自动重定位恢复）
+        self.fire_anchor_pose = None  # {"x": float, "y": float, "z": float, "yaw": float, "aim_yaw": float, "ts": float}
         self.confidence = 0.0
         self.max_temp_c = None
         self.source = ""
@@ -178,7 +191,8 @@ class FireMissionManager:
             self._manual_paused_return = False
             if rearm_fire:
                 self.fire_detection_armed = True
-            if self.state in ("COARSE_LOCKING", "APPROACHING_FIRE", "REFOCUSING", "ARRIVED_FIRE", "EXTINGUISHED_WAIT_RETURN"):
+                self.fire_anchor_pose = None
+            if self.state in ("PATROL_CLOSING", "TURNING_TO_FIRE", "COARSE_LOCKING", "APPROACHING_FIRE", "REFOCUSING", "ARRIVED_FIRE", "EXTINGUISHED_WAIT_RETURN"):
                 # 灭火任务期间不覆盖原始已走航点历史，但确保非倒行
                 return
             if self.state in ("RETURNING", "RETURNED"):
@@ -252,7 +266,7 @@ class FireMissionManager:
         return best_s
 
     def _update_patrol_progress_locked(self, rp):
-        if not rp or not self.patrol_waypoints or self.state != "IDLE":
+        if not rp or not self.patrol_waypoints or self.state not in ("IDLE", "PATROL_CLOSING"):
             return
         rx, ry = float(rp["x"]), float(rp["y"])
         self._patrol_progress_s = self._project_arc_monotone(
@@ -372,6 +386,354 @@ class FireMissionManager:
 
         return fire_world, standoff_world, standoff_m
 
+    @staticmethod
+    def _wrap_angle(a):
+        return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+    def _project_fire_to_stereo_px(self, fx_b, fy_b):
+        """利用双目红外标定内参 (640x512, fx≈836, B=0.1167m, x_cam=0.18m) 计算火源在左右相机中的水平像素位置。
+        返回 (u_left, u_right, at_edge, near_hard_edge, edge_side)。
+        """
+        cam_x = 0.18
+        half_b = 0.05833
+        w = 640.0
+        fx_l, cx_l = 836.11, 313.35
+        fx_r, cx_r = 840.36, 321.59
+        margin = float(self.cam_edge_margin_px)
+        hard_margin = min(20.0, margin * 0.50)
+
+        z_c = float(fx_b) - cam_x
+        if z_c <= 0.25:
+            side = "left" if fy_b >= 0.0 else "right"
+            u_ext = -100.0 if fy_b >= 0.0 else w + 100.0
+            return u_ext, u_ext, True, True, side
+
+        u_l = cx_l - fx_l * (float(fy_b) - half_b) / z_c
+        u_r = cx_r - fx_r * (float(fy_b) + half_b) / z_c
+        at_edge = (u_l <= margin) or (u_l >= w - margin) or (u_r <= margin) or (u_r >= w - margin)
+        near_hard = (u_l <= hard_margin) or (u_l >= w - hard_margin) or (u_r <= hard_margin) or (u_r >= w - hard_margin)
+        if min(u_l, u_r) <= margin:
+            side = "left"
+        elif max(u_l, u_r) >= w - margin:
+            side = "right"
+        else:
+            side = "center"
+        return u_l, u_r, at_edge, near_hard, side
+
+    def _world_to_base_xy(self, fire_w, rp):
+        dx = float(fire_w["x"]) - float(rp["x"])
+        dy = float(fire_w["y"]) - float(rp["y"])
+        yaw = float(rp.get("yaw", 0.0))
+        c, s = math.cos(yaw), math.sin(yaw)
+        fx_b = c * dx + s * dy
+        fy_b = -s * dx + c * dy
+        return fx_b, fy_b, math.hypot(dx, dy)
+
+    def _compute_patrol_edge_and_standoff(self, fire_w, rp, standoff_m):
+        """沿原定巡检路径从当前位置向前推演：找到火源首次到达左/右任一相机边缘（或最近点/直距 1.8m）的路径点 P_edge，
+        再沿「P_edge → 火源」方向（绝非发现瞬间狗到火源的远距斜线！）计算 1.8m 灭火点 standoff_world！
+        若通道较窄、P_edge 本身距火源已 <= standoff_m + 0.15m，则直接将灭火点定在安全通道中线 P_edge，绝不扎进货架/墙内。
+        """
+        rz = float(rp.get("z", 0.0)) if rp else 0.0
+        fx, fy = float(fire_w["x"]), float(fire_w["y"])
+        dense = list(self.patrol_dense) if self.patrol_dense else []
+        if rp is None or len(dense) < 2:
+            # 无巡检路径兜底：退回当前位姿到火源连线
+            rx = float(rp["x"]) if rp else 0.0
+            ry = float(rp["y"]) if rp else 0.0
+            dx, dy = fx - rx, fy - ry
+            d = math.hypot(dx, dy)
+            if d <= standoff_m + 0.15:
+                sw = {"x": round(rx, 3), "y": round(ry, 3), "z": round(rz, 3), "yaw": round(math.atan2(dy, dx) if d > 0.1 else 0.0, 4)}
+            else:
+                sw = {
+                    "x": round(fx - standoff_m * dx / d, 3),
+                    "y": round(fy - standoff_m * dy / d, 3),
+                    "z": round(rz, 3),
+                    "yaw": round(math.atan2(dy, dx), 4),
+                }
+            return None, sw
+
+        rx, ry = float(rp["x"]), float(rp["y"])
+        cum = self.patrol_cum_s if len(self.patrol_cum_s) == len(dense) else self._build_arc(dense)
+        s_cur = self._project_arc_monotone(rx, ry, dense, cum, self._patrol_progress_s, max_step=6.0)
+
+        # 按 0.25m 步长沿剩余巡检路径向前采样（覆盖当前位姿到路径终点）
+        samples = []
+        s_val = s_cur
+        s_end = cum[-1]
+        seg_i = 0
+        while seg_i + 1 < len(cum) and cum[seg_i + 1] < s_val:
+            seg_i += 1
+        while s_val <= s_end + 1e-6:
+            while seg_i + 1 < len(cum) - 1 and cum[seg_i + 1] < s_val:
+                seg_i += 1
+            seg_len = max(1e-6, cum[seg_i + 1] - cum[seg_i])
+            t = max(0.0, min(1.0, (s_val - cum[seg_i]) / seg_len))
+            px = dense[seg_i][0] + t * (dense[seg_i + 1][0] - dense[seg_i][0])
+            py = dense[seg_i][1] + t * (dense[seg_i + 1][1] - dense[seg_i][1])
+            yaw_p = math.atan2(dense[seg_i + 1][1] - dense[seg_i][1], dense[seg_i + 1][0] - dense[seg_i][0])
+            samples.append((px, py, yaw_p, s_val))
+            if s_val >= s_end:
+                break
+            s_val = min(s_end, s_val + 0.25)
+
+        if not samples:
+            return None, {
+                "x": round(rx, 3), "y": round(ry, 3), "z": round(rz, 3),
+                "yaw": round(math.atan2(fy - ry, fx - rx), 4),
+            }
+
+        # 先找前方路径上距火源最近的点作为保底（防路线拐弯导致火源始终在侧后方）
+        best_closest = min(samples, key=lambda q: math.hypot(fx - q[0], fy - q[1]))
+        edge_pt = None
+        for px, py, yaw_p, _sv in samples:
+            dx = fx - px
+            dy = fy - py
+            d_pf = math.hypot(dx, dy)
+            c, s = math.cos(yaw_p), math.sin(yaw_p)
+            fx_b = c * dx + s * dy
+            fy_b = -s * dx + c * dy
+            _ul, _ur, at_edge, _hard, _side = self._project_fire_to_stereo_px(fx_b, fy_b)
+            # 1) 直距已进入 1.8m 灭火圈（正前方火源）
+            if d_pf <= standoff_m + 0.10:
+                edge_pt = (px, py, yaw_p)
+                break
+            # 2) 火源在前方合理视野内且已到达左/右任一相机边缘
+            if fx_b > 0.25 and d_pf <= 10.0 and at_edge:
+                edge_pt = (px, py, yaw_p)
+                break
+            # 3) 已走到与火源平行的最近点（不再越过火源）
+            if fx_b <= 0.60 and d_pf <= 8.0:
+                edge_pt = (px, py, yaw_p)
+                break
+
+        if edge_pt is None:
+            edge_pt = (best_closest[0], best_closest[1], best_closest[2])
+
+        ex, ey, eyaw = edge_pt
+        dx_e = fx - ex
+        dy_e = fy - ey
+        dist_e = math.hypot(dx_e, dy_e)
+        aim_yaw = math.atan2(dy_e, dx_e) if dist_e > 0.1 else eyaw
+
+        edge_world = {
+            "x": round(ex, 3),
+            "y": round(ey, 3),
+            "z": round(rz, 3),
+            "yaw": round(aim_yaw, 4),
+        }
+        if dist_e <= standoff_m + 0.15:
+            # 通道较窄或正前到位：灭火点直接设在安全通道中线 P_edge，绝不挤进货架/墙壁！
+            standoff_world = dict(edge_world)
+        else:
+            standoff_world = {
+                "x": round(fx - standoff_m * (dx_e / dist_e), 3),
+                "y": round(fy - standoff_m * (dy_e / dist_e), 3),
+                "z": round(rz, 3),
+                "yaw": round(aim_yaw, 4),
+            }
+        return edge_world, standoff_world
+
+    def _start_turn_to_fire(self, fire_w, rp, is_cam_stream, reason="camera_edge"):
+        """到达相机边缘（或近距/最近点）后：立刻在安全通道中线刹停，先原地转向正对火源，再锁稳并直抵 1.8m 灭火点！"""
+        self._turn_cancel_evt.clear()
+        if self._stop_nav is not None:
+            try:
+                self._stop_nav()
+            except Exception:
+                pass
+        with self._lock:
+            self._update_patrol_progress_locked(rp)
+            self.return_waypoints = []
+            self._freeze_return_waypoints_locked(rp)
+            self.fire_world = dict(fire_w)
+            self.state = "TURNING_TO_FIRE"
+            self.active_fire_path = []
+            self._closing_edge_streak = 0
+            vis_n = self.highest_visited_idx + 1
+            if rp is not None:
+                dx = float(fire_w["x"]) - float(rp["x"])
+                dy = float(fire_w["y"]) - float(rp["y"])
+                aim_yaw = math.atan2(dy, dx) if math.hypot(dx, dy) > 0.15 else float(rp.get("yaw", 0.0))
+                dist_m = math.hypot(dx, dy)
+            else:
+                aim_yaw = 0.0
+                dist_m = 0.0
+            self.message = (
+                f"🔄 火源已到相机边缘({reason}，距{dist_m:.1f}m)！已在通道中线停稳，正原地转向正对火源再直抵 {self.standoff_m:.1f}m 灭火点"
+                + (f"（已记录返航 WP{vis_n}→WP1）" if vis_n > 0 else "")
+            )
+        if self._publish_fire_pose and fire_w:
+            try:
+                self._publish_fire_pose(fire_w, self.standoff_world or fire_w)
+            except Exception:
+                pass
+        self._broadcast_state()
+        self._log(
+            f"Edge trigger ({reason}): braked on patrol centerline, turning in-place toward fire "
+            f"({fire_w['x']:.2f}, {fire_w['y']:.2f}), aim_yaw={math.degrees(aim_yaw):.1f}deg, is_cam={is_cam_stream}"
+        )
+        threading.Thread(
+            target=self._turn_to_fire_worker,
+            args=(aim_yaw, dict(fire_w), bool(is_cam_stream)),
+            name="fire_turn_align",
+            daemon=True,
+        ).start()
+
+    def _turn_to_fire_worker(self, target_yaw, fire_w, is_cam_stream):
+        # 1. 原地闭环转向正对火源（把侧架火源转回双目正中央）
+        self._set_reverse_return(False)
+        self._set_fire_hold(False)
+        time.sleep(0.12)
+        tol_rad = math.radians(7.5)
+        settled = 0
+        t0 = time.monotonic()
+        aborted = False
+        if self._publish_yaw_align is not None:
+            try:
+                while not self._stop_evt.is_set() and not self._turn_cancel_evt.is_set():
+                    with self._lock:
+                        if self.state != "TURNING_TO_FIRE":
+                            aborted = True
+                            break
+                    if self._is_manual_override():
+                        aborted = True
+                        break
+                    live = self._get_live_state() or {}
+                    if live.get("estop_active") or live.get("editor_estop"):
+                        aborted = True
+                        break
+                    rp = live.get("robot_pose")
+                    if not rp or not live.get("odom_alive"):
+                        break
+                    if time.monotonic() - t0 > 8.5:
+                        self._log("Turn-to-fire yaw align timeout (8.5s); proceeding.")
+                        break
+                    err = self._wrap_angle(float(target_yaw) - float(rp.get("yaw", target_yaw)))
+                    if abs(err) <= tol_rad:
+                        settled += 1
+                        self._publish_yaw_align(0.0)
+                        if settled >= 2:
+                            self._log(f"Turned to face fire! err={math.degrees(err):+.1f}deg")
+                            break
+                    else:
+                        settled = 0
+                        vyaw = max(-0.48, min(0.48, 1.30 * err))
+                        if abs(vyaw) < 0.16:
+                            vyaw = math.copysign(0.16, err)
+                        self._publish_yaw_align(vyaw)
+                    time.sleep(0.10)
+            finally:
+                for _ in range(3):
+                    try:
+                        self._publish_yaw_align(0.0)
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
+
+        if aborted or self._stop_evt.is_set() or self._turn_cancel_evt.is_set():
+            return
+
+        live_after = self._get_live_state() or {}
+        rp_after = live_after.get("robot_pose")
+        if is_cam_stream:
+            # 2a. 实机双目流：转正后立刻驻停 2.0s 采静止双目正视中位数，再直抵 1.8m（若已 <=2.1m 则原地到位绝不扎货架！）
+            self._set_fire_hold(True)
+            if self._stop_nav is not None:
+                try:
+                    self._stop_nav()
+                except Exception:
+                    pass
+            with self._lock:
+                if self.state != "TURNING_TO_FIRE":
+                    return
+                self.state = "COARSE_LOCKING"
+                self.approach_phase = "final"
+                self._lock_start_ts = time.time()
+                self._refocus_samples = []
+                self._hard_stop_streak = 0
+                self.message = (
+                    f"🛑 已转向正对火源！正静止锁定 {self.coarse_lock_sec:.1f}s 确认精确坐标，随后直抵 {self.standoff_m:.1f}m 灭火点..."
+                )
+            self._broadcast_state()
+            self._log("Turn-to-fire done -> entering stationary COARSE_LOCKING with fire centered in stereo cameras.")
+            return
+
+        # 2b. 模拟火源：已原地转正面向火源，优先沿用按原路径边缘点 P_edge -> 火源分配的合理 1.8m 灭火点
+        st_m = self.standoff_m
+        with self._lock:
+            preset_sw = dict(self.standoff_world) if self.standoff_world else None
+            preset_ew = dict(self.edge_turn_world) if self.edge_turn_world else None
+        if rp_after is not None:
+            dx = float(fire_w["x"]) - float(rp_after["x"])
+            dy = float(fire_w["y"]) - float(rp_after["y"])
+            dist = math.hypot(dx, dy)
+            if dist <= st_m + 0.30:
+                with self._lock:
+                    self.standoff_world = {
+                        "x": round(float(rp_after["x"]), 3),
+                        "y": round(float(rp_after["y"]), 3),
+                        "z": round(float(rp_after.get("z", 0.0)), 3),
+                        "yaw": round(target_yaw, 4),
+                    }
+                    self.approach_phase = "final"
+                    self.lock_stage = "fine"
+                self._enter_arrived_fire(rp_after)
+                return
+            if preset_sw is not None:
+                sw = preset_sw
+            else:
+                ux, uy = dx / max(1e-6, dist), dy / max(1e-6, dist)
+                sw = {
+                    "x": round(float(fire_w["x"]) - st_m * ux, 3),
+                    "y": round(float(fire_w["y"]) - st_m * uy, 3),
+                    "z": round(float(rp_after.get("z", 0.0)), 3),
+                    "yaw": round(math.atan2(dy, dx), 4),
+                }
+        else:
+            sw = preset_sw or dict(fire_w)
+            sw["yaw"] = round(target_yaw, 4)
+
+        # 若当前离边缘转向点 P_edge 较远（如静止时点图模拟远方侧架火源），先经 P_edge 再抵近 S_fire，避免斜穿货架！
+        plan_targets = []
+        if (
+            preset_ew is not None
+            and rp_after is not None
+            and math.hypot(preset_ew["x"] - float(rp_after["x"]), preset_ew["y"] - float(rp_after["y"])) > 0.85
+            and math.hypot(preset_ew["x"] - sw["x"], preset_ew["y"] - sw["y"]) > 0.45
+        ):
+            plan_targets.append([preset_ew["x"], preset_ew["y"]])
+        plan_targets.append([sw["x"], sw["y"]])
+
+        with self._lock:
+            if self.state != "TURNING_TO_FIRE":
+                return
+            self.fire_world = dict(fire_w)
+            self.standoff_world = sw
+            self.approach_phase = "final"
+            self.lock_stage = "fine"
+            self.state = "APPROACHING_FIRE"
+            self.message = f"🔥 已转向火源，正直接避障抵近 {st_m:.1f}m 灭火点 ({sw['x']:.2f}, {sw['y']:.2f})"
+        if self._publish_fire_pose:
+            try:
+                self._publish_fire_pose(fire_w, sw)
+            except Exception:
+                pass
+        self._set_reverse_return(False)
+        self._set_fire_hold(False)
+        time.sleep(0.05)
+        ok, info = self._plan_and_publish(plan_targets, reason="fire_approach_after_edge")
+        with self._lock:
+            self._last_publish_ts = time.time()
+            if ok:
+                self.active_fire_path = info.get("waypoints") or []
+            else:
+                self.message = f"🔥 转向后抵近规划失败：{info.get('error', 'unknown')}（已驻停保护）"
+        if not ok:
+            self._set_fire_hold(True)
+        self._broadcast_state()
+
     def on_fire_alert(self, payload, from_udp=False):
         """触发火源接管：中止剩余巡检航点，直奔火源前 1.2m 灭火点。"""
         if not isinstance(payload, dict):
@@ -452,8 +814,83 @@ class FireMissionManager:
             else:
                 self._hard_stop_streak = 0
 
-        # 1. 若当前正处于【急停粗定位 (COARSE_LOCKING)】或【2.5m 静止精定位 (REFOCUSING)】：
-        #    仅在刹停稳住 (>= lock_settle_sec=0.5s) 后采集静止有效样本，供中位数锁定，绝不记忆运动中坐标！
+        # 1. 若当前正处于【沿原路线接近至相机边缘 (PATROL_CLOSING)】或【原地转向火源中 (TURNING_TO_FIRE)】：
+        turn_now_args = None
+        is_web_sim = (src_name == "web_sim")
+        with self._lock:
+            if self.state == "TURNING_TO_FIRE" and not force_replan and not is_web_sim:
+                self.confidence = float(payload.get("confidence", self.confidence))
+                if payload.get("max_temp_c") is not None:
+                    self.max_temp_c = float(payload["max_temp_c"])
+                return {"ok": True, "state": self.state, "turning_in_place": True}
+
+            if self.state == "PATROL_CLOSING" and not force_replan and not is_web_sim:
+                self._update_patrol_progress_locked(rp)
+                self.confidence = float(payload.get("confidence", self.confidence))
+                if payload.get("max_temp_c") is not None:
+                    self.max_temp_c = float(payload["max_temp_c"])
+                self._closing_last_cam_ts = now
+                # 温和融合火源世界坐标供地图显示与边缘丢帧兜底（单帧跳变 >2.5m 时防飞）
+                if self.fire_world is None:
+                    self.fire_world = dict(fire_w)
+                else:
+                    jump_w = math.hypot(fire_w["x"] - self.fire_world["x"], fire_w["y"] - self.fire_world["y"])
+                    if jump_w <= 2.5:
+                        self.fire_world = {
+                            "x": round(0.35 * fire_w["x"] + 0.65 * self.fire_world["x"], 3),
+                            "y": round(0.35 * fire_w["y"] + 0.65 * self.fire_world["y"], 3),
+                            "z": round(0.35 * fire_w["z"] + 0.65 * self.fire_world["z"], 3),
+                        }
+                # 优先用实时相机 fire_base 投影判断左右相机边缘，无 fire_base 时用世界坐标投影
+                if isinstance(payload.get("fire_base"), dict):
+                    fb_c = payload["fire_base"]
+                    fx_b, fy_b = float(fb_c.get("x", 0.0)), float(fb_c.get("y", 0.0))
+                    dist_c = math.hypot(fx_b, fy_b)
+                elif rp is not None:
+                    fx_b, fy_b, dist_c = self._world_to_base_xy(self.fire_world, rp)
+                else:
+                    fx_b, fy_b, dist_c = 99.0, 0.0, 99.0
+
+                # 实时按「沿原路径到相机边缘点 P_edge -> 火源」刷新地图上的 1.8m 灭火点预览（绝不用远距斜线）
+                ew_c, sw_c = self._compute_patrol_edge_and_standoff(self.fire_world, rp, self.standoff_m)
+                if ew_c is not None:
+                    self.edge_turn_world = ew_c
+                self.standoff_world = sw_c
+
+                u_l, u_r, at_edge, near_hard, edge_side = self._project_fire_to_stereo_px(fx_b, fy_b)
+                close_straight = (0.25 <= dist_c <= max(self.standoff_m + 0.45, 2.25))
+                abeam_now = (fx_b <= 0.80)
+                if at_edge:
+                    self._closing_edge_streak += 1
+                else:
+                    self._closing_edge_streak = 0
+
+                if near_hard or self._closing_edge_streak >= 2 or close_straight or abeam_now:
+                    trig_reason = (
+                        f"{'左' if edge_side == 'left' else '右'}相机边缘 uL={u_l:.0f}/uR={u_r:.0f}"
+                        if (near_hard or self._closing_edge_streak >= 2)
+                        else (f"正前近距 {dist_c:.1f}m" if close_straight else f"平行最近点 fx={fx_b:.1f}m")
+                    )
+                    turn_now_args = (dict(self.fire_world), rp, is_cam_stream, trig_reason)
+                else:
+                    self.message = (
+                        f"🔥 发现火源 ({self.fire_world['x']:.2f}, {self.fire_world['y']:.2f}，距{dist_c:.1f}m)，"
+                        f"正沿原定路径安全前进至边缘转向点，随后直抵 {self.standoff_m:.1f}m 灭火点 ({sw_c['x']:.2f}, {sw_c['y']:.2f})（uL={u_l:.0f}, uR={u_r:.0f}）"
+                    )
+                    return {
+                        "ok": True,
+                        "state": self.state,
+                        "patrol_closing": True,
+                        "u_left": round(u_l, 1),
+                        "u_right": round(u_r, 1),
+                    }
+
+        if turn_now_args is not None:
+            self._start_turn_to_fire(*turn_now_args)
+            return {"ok": True, "state": self.state, "edge_turn_triggered": True, "fire_mission": self.snapshot()}
+
+        # 1b. 若当前正处于【急停粗定位 (COARSE_LOCKING)】或【静止精定位 (REFOCUSING)】：
+        #     仅在刹停稳住 (>= lock_settle_sec=0.5s) 后采集静止有效样本，供中位数锁定，绝不记忆运动中坐标！
         with self._lock:
             if self.state in ("COARSE_LOCKING", "REFOCUSING"):
                 start_ts = self._lock_start_ts if self.state == "COARSE_LOCKING" else self._refocus_start_ts
@@ -474,7 +911,7 @@ class FireMissionManager:
             # 2. 已在灭火/等待返航/返航阶段时：
             #    若正处于 ARRIVED_FIRE 但停稳后连续多帧静止实测火源仍很远 (>2.0m)，自动解除“到达灭火点”标识并继续走过去细看！
             unlock_far_arrived = False
-            if self.state == "ARRIVED_FIRE" and not force_replan:
+            if self.state == "ARRIVED_FIRE" and not force_replan and not is_web_sim:
                 self.confidence = float(payload.get("confidence", self.confidence))
                 if payload.get("max_temp_c") is not None:
                     self.max_temp_c = float(payload["max_temp_c"])
@@ -493,7 +930,7 @@ class FireMissionManager:
                         self._arrived_far_samples = []
                 if not unlock_far_arrived:
                     return {"ok": True, "state": self.state, "locked_stationary_kept": True}
-            elif self.state in ("EXTINGUISHED_WAIT_RETURN", "RETURNING") and not force_replan:
+            elif self.state in ("EXTINGUISHED_WAIT_RETURN", "RETURNING") and not force_replan and not is_web_sim:
                 self.confidence = float(payload.get("confidence", self.confidence))
                 if payload.get("max_temp_c") is not None:
                     self.max_temp_c = float(payload["max_temp_c"])
@@ -522,16 +959,22 @@ class FireMissionManager:
         with self._lock:
 
             # 3. 抵近运动途中 (APPROACHING_FIRE)：严禁用运动中剧烈跳变的识别坐标改写已记忆的静止火源/目标点！
-            if self.state == "APPROACHING_FIRE" and not force_replan:
+            if self.state == "APPROACHING_FIRE" and not force_replan and not is_web_sim:
                 self.confidence = float(payload.get("confidence", self.confidence))
                 if payload.get("max_temp_c") is not None:
                     self.max_temp_c = float(payload["max_temp_c"])
                 return {"ok": True, "state": self.state, "motion_coords_ignored": True}
 
-            # 4. 首次接管 (IDLE / RETURNED)：
-            #    立即更新巡检进度并锁定 WP4 -> WP1 返航历史。
-            #    若为实机红外相机流：不记忆运动中坐标！先急停静止 >=2.0s 做粗定位锁定！
-            if self.state in ("IDLE", "RETURNED"):
+            # 4. 首次接管 (IDLE / RETURNED) 或 网页重新点图模拟新火源 (src_name == "web_sim")：
+            #    新策略：先沿原定巡检路径推演相机边缘转向点 P_edge，再按「P_edge → 火源」分配 1.8m 灭火点！
+            #    若当前正在沿原定巡检路径行进，且火源尚未到达左/右任一相机边缘，先切入 PATROL_CLOSING 沿原路径安全前进，
+            #    到达边缘点 P_edge 后再原地转向火源并直抵 1.8m 灭火点（绝不从发现瞬间远距斜切冲货架/撞墙）！
+            enter_patrol_closing = False
+            enter_edge_turn = False
+            edge_turn_reason = ""
+            retrigger_sim = (src_name == "web_sim" and self.state not in ("IDLE", "RETURNED"))
+            if self.state in ("IDLE", "RETURNED") or retrigger_sim:
+                self._turn_cancel_evt.set()
                 self._update_patrol_progress_locked(rp)
                 self.return_waypoints = []
                 self._freeze_return_waypoints_locked(rp)
@@ -543,6 +986,9 @@ class FireMissionManager:
                 self._arrived_far_samples = []
                 self._far_unlock_count = 0
                 self._approach_retry_count = 0
+                self._closing_edge_streak = 0
+                self._closing_is_cam_stream = bool(is_cam_stream)
+                self._closing_last_cam_ts = now
                 self.coarse_fire_world = None
                 self.fine_fire_world = None
                 self.lock_stage = "none"
@@ -553,23 +999,61 @@ class FireMissionManager:
                 self.source = src_name
                 self.detected_ts = now
 
-                if is_cam_stream and not force_replan:
-                    # 实机模式：严禁直接用运动中坐标规划，立即急停进入静止粗定位 (COARSE_LOCKING)
-                    self.state = "COARSE_LOCKING"
-                    self.approach_phase = "coarse"
-                    self._lock_start_ts = now
-                    self.fire_world = None
-                    self.standoff_world = None
-                    self.active_fire_path = []
-                    vis_n = self.highest_visited_idx + 1
-                    self.message = (
-                        f"🛑 首次收到火源报警！已急停静止 {self.coarse_lock_sec:.1f}s 进行粗定位"
-                        f"（不记忆运动中坐标，停稳取中位数确认）"
-                        + (f"（已记录返航 WP{vis_n}→WP1）" if vis_n > 0 else "")
-                    )
-                    enter_coarse_lock = True
+                # 计算火源在左右双目相机中的当前水平像素位置 + 沿原路径的边缘转向点 P_edge 与合理 1.8m 灭火点
+                if isinstance(payload.get("fire_base"), dict):
+                    fb_0 = payload["fire_base"]
+                    fx0, fy0 = float(fb_0.get("x", 0.0)), float(fb_0.get("y", 0.0))
+                    dist0 = math.hypot(fx0, fy0)
+                elif rp is not None:
+                    fx0, fy0, dist0 = self._world_to_base_xy(fire_w, rp)
                 else:
-                    # 网页人工点击「模拟火源」或显式 force_replan：直接锁定该点并抵近 1.2m
+                    fx0, fy0, dist0 = 0.0, 0.0, 0.0
+                edge_w0, standoff_edge_w0 = self._compute_patrol_edge_and_standoff(fire_w, rp, standoff_m)
+                self.edge_turn_world = edge_w0
+                standoff_w = standoff_edge_w0  # 统一用「P_edge -> 火源」的合理灭火点替换发现瞬间的远距斜线点！
+
+                u_l0, u_r0, at_edge0, _hard0, side0 = self._project_fire_to_stereo_px(fx0, fy0)
+                is_active_patrol = (
+                    len(self.patrol_dense) >= 2
+                    and str(live.get("route_status") or "") == "TRACKING"
+                    and rp is not None
+                )
+                edge_far_ahead = (
+                    edge_w0 is not None
+                    and rp is not None
+                    and math.hypot(edge_w0["x"] - float(rp["x"]), edge_w0["y"] - float(rp["y"])) > 0.65
+                )
+                already_turn_ready = (
+                    (at_edge0 and not edge_far_ahead)
+                    or (0.25 <= dist0 <= max(standoff_m + 0.45, 2.25))
+                    or (fx0 <= 0.80 and dist0 <= 8.0)
+                )
+
+                if is_active_patrol and not already_turn_ready and not force_replan:
+                    enter_patrol_closing = True
+                    enter_coarse_lock = False
+                    self.state = "PATROL_CLOSING"
+                    self.fire_world = dict(fire_w)
+                    self.standoff_world = dict(standoff_w)
+                    self.active_fire_path = []
+                    self.message = (
+                        f"🔥 发现火源 ({fire_w['x']:.2f}, {fire_w['y']:.2f}，距{dist0:.1f}m)！"
+                        f"正沿原定安全路径前进至边缘转向点"
+                        + (f" ({edge_w0['x']:.2f}, {edge_w0['y']:.2f})" if edge_w0 else "")
+                        + f"，再转向直抵 {standoff_m:.1f}m 灭火点 ({standoff_w['x']:.2f}, {standoff_w['y']:.2f})"
+                    )
+                elif not force_replan:
+                    enter_edge_turn = True
+                    enter_coarse_lock = False
+                    edge_turn_reason = (
+                        f"{'左' if side0 == 'left' else '右'}相机边缘 uL={u_l0:.0f}/uR={u_r0:.0f}"
+                        if at_edge0
+                        else (f"正前近距 {dist0:.1f}m" if dist0 <= max(standoff_m + 0.45, 2.25) else "原地转向直抵")
+                    )
+                    self.fire_world = dict(fire_w)
+                    self.standoff_world = dict(standoff_w)
+                else:
+                    # 显式 force_replan：依然采用按原路径 P_edge 分配的合理 1.8m 灭火点
                     enter_coarse_lock = False
                     self.approach_phase = "final"
                     self.lock_stage = "fine"
@@ -583,12 +1067,31 @@ class FireMissionManager:
                         + (f"（已记录返航 WP{vis_n}→WP1）" if vis_n > 0 else "")
                     )
             else:
+                enter_patrol_closing = False
+                enter_edge_turn = False
                 enter_coarse_lock = False
                 self.approach_phase = "final"
                 self.fire_world = fire_w
                 self.standoff_world = standoff_w
                 self.standoff_m = standoff_m
                 self.state = "APPROACHING_FIRE"
+
+        if enter_patrol_closing:
+            if self._publish_fire_pose:
+                try:
+                    self._publish_fire_pose(fire_w, standoff_w)
+                except Exception:
+                    pass
+            self._broadcast_state()
+            self._log(
+                f"Fire detected during patrol -> PATROL_CLOSING (staying on safe patrol path until camera edge): "
+                f"fire={fire_w}, uL={u_l0:.0f}, uR={u_r0:.0f}, dist={dist0:.2f}m"
+            )
+            return {"ok": True, "state": self.state, "patrol_closing": True, "fire_mission": self.snapshot()}
+
+        if enter_edge_turn:
+            self._start_turn_to_fire(fire_w, rp, is_cam_stream, reason=edge_turn_reason)
+            return {"ok": True, "state": self.state, "edge_turn_triggered": True, "fire_mission": self.snapshot()}
 
         if enter_coarse_lock:
             self._set_reverse_return(False)
@@ -654,6 +1157,27 @@ class FireMissionManager:
             self.state = "ARRIVED_FIRE"
             self.arrived_ts = time.time()
             self.active_fire_path = []
+            # 记录进入灭火点时的干净锚定位姿（未侧身、未喷雾前），作为后续漂移自检与自动重定位基准！
+            if rp is not None and all(math.isfinite(float(rp.get(k, 0.0))) for k in ("x", "y", "z", "yaw")):
+                ax, ay, az, ayaw = float(rp["x"]), float(rp["y"]), float(rp["z"]), float(rp["yaw"])
+                aim_yaw = ayaw
+                if self.fire_world is not None:
+                    dx_f = float(self.fire_world["x"]) - ax
+                    dy_f = float(self.fire_world["y"]) - ay
+                    if math.hypot(dx_f, dy_f) > 0.25:
+                        aim_yaw = math.atan2(dy_f, dx_f)
+                self.fire_anchor_pose = {
+                    "x": round(ax, 3),
+                    "y": round(ay, 3),
+                    "z": round(az, 3),
+                    "yaw": round(ayaw, 4),
+                    "aim_yaw": round(aim_yaw, 4),
+                    "ts": round(self.arrived_ts, 3),
+                }
+                self._log(
+                    f"Recorded clean fire standoff anchor pose: ({ax:.2f}, {ay:.2f}, {az:.2f}, "
+                    f"yaw={math.degrees(ayaw):.1f}deg, aim_yaw={math.degrees(aim_yaw):.1f}deg)"
+                )
             vis_n = len(self.return_waypoints)
             self.message = (
                 f"🎯 已抵达火源前 {self.standoff_m:.1f}m 灭火位置！已交由灭火进程固定姿态喷射，"
@@ -702,27 +1226,127 @@ class FireMissionManager:
             self.orin_notified = False
             self.orin_notify_msg = f"Orin 回调未连通 ({last_err[:60]})，已同步 ROS 2 话题"
 
+    def _ensure_pose_recovered_from_anchor(self, reason="return", max_wait_sec=3.5):
+        """灭火结束/解除火警/返航前检查是否因隧道侧身灭火发生定位漂移；若偏差 >0.65m 或丢定位，自动用灭火前锚定位姿重定位！"""
+        with self._lock:
+            anchor = dict(self.fire_anchor_pose) if self.fire_anchor_pose else None
+        if not anchor or self._publish_initialpose is None:
+            return {"checked": False, "recovered": False, "reason": "no_anchor_or_pub"}
+
+        live = self._get_live_state() or {}
+        rp = live.get("robot_pose")
+        odom_alive = bool(live.get("odom_alive") and rp is not None)
+        drift_xy = math.hypot(float(rp["x"]) - anchor["x"], float(rp["y"]) - anchor["y"]) if odom_alive else 999.0
+        drift_z = abs(float(rp["z"]) - anchor["z"]) if odom_alive else 999.0
+        vel_mag = math.hypot(float(rp.get("vx", 0.0)), float(rp.get("vy", 0.0))) if odom_alive else 999.0
+
+        if odom_alive and drift_xy <= 0.65 and drift_z <= 0.35 and vel_mag <= 1.0:
+            return {
+                "checked": True,
+                "needed": False,
+                "drift_xy": round(drift_xy, 3),
+                "drift_z": round(drift_z, 3),
+                "vel_mag": round(vel_mag, 3),
+            }
+
+        # 优先使用当前实时航向（隧道中侧墙通常能锁住 yaw，漂移的是沿隧道轴向 XY）；若完全丢定位则先用朝向火源的 aim_yaw，超时再试 arrival yaw
+        if odom_alive and math.isfinite(float(rp.get("yaw", float("nan")))):
+            first_yaw = float(rp["yaw"])
+        else:
+            first_yaw = float(anchor.get("aim_yaw", anchor["yaw"]))
+        fallback_yaw = float(anchor["yaw"])
+
+        self._log(
+            f"POST-FIRE DRIFT DETECTED ({reason}): odom_alive={odom_alive}, drift_xy={drift_xy:.2f}m, "
+            f"drift_z={drift_z:.2f}m -> auto-relocalizing to anchor ({anchor['x']:.2f}, {anchor['y']:.2f}, "
+            f"{anchor['z']:.2f}, yaw={math.degrees(first_yaw):.1f}deg)!"
+        )
+        with self._lock:
+            self.message = (
+                f"🧭 检测到侧身灭火后定位偏差 ({'丢定位' if not odom_alive else f'{drift_xy:.2f}m'})，"
+                f"正用灭火位锚点 ({anchor['x']:.2f}, {anchor['y']:.2f}) 自动重定位恢复..."
+            )
+        self._broadcast_state()
+
+        try:
+            self._publish_initialpose(anchor["x"], anchor["y"], anchor["z"], yaw=first_yaw)
+        except Exception as exc:
+            self._log(f"Auto-reloc publish_initialpose failed: {exc}")
+            return {"checked": True, "needed": True, "recovered": False, "error": str(exc)}
+
+        if max_wait_sec <= 0.0:
+            return {"checked": True, "needed": True, "triggered": True}
+
+        t0 = time.monotonic()
+        retried_fallback = False
+        recovered = False
+        final_drift = drift_xy
+        time.sleep(0.6)
+        while time.monotonic() - t0 < float(max_wait_sec):
+            lv2 = self._get_live_state() or {}
+            rp2 = lv2.get("robot_pose")
+            if lv2.get("odom_alive") and rp2 is not None:
+                d2 = math.hypot(float(rp2["x"]) - anchor["x"], float(rp2["y"]) - anchor["y"])
+                dz2 = abs(float(rp2["z"]) - anchor["z"])
+                final_drift = d2
+                if d2 <= 0.85 and dz2 <= 0.40:
+                    recovered = True
+                    break
+            if (not retried_fallback) and (time.monotonic() - t0) >= 1.9 and abs(fallback_yaw - first_yaw) > 0.25:
+                retried_fallback = True
+                try:
+                    self._log(
+                        f"Auto-reloc retry with arrival yaw={math.degrees(fallback_yaw):.1f}deg..."
+                    )
+                    self._publish_initialpose(anchor["x"], anchor["y"], anchor["z"], yaw=fallback_yaw)
+                except Exception:
+                    pass
+            time.sleep(0.25)
+
+        self._log(
+            f"Auto-reloc finished ({reason}): recovered={recovered}, final_drift={final_drift:.2f}m, "
+            f"elapsed={time.monotonic() - t0:.2f}s"
+        )
+        return {
+            "checked": True,
+            "needed": True,
+            "recovered": recovered,
+            "before_drift_xy": round(drift_xy, 3),
+            "after_drift_xy": round(final_drift, 3),
+        }
+
     def on_extinguish_done(self, note=""):
-        """收到灭火结束信号：标记可返航，仍等待人工点击返航按钮（不自动跑）。"""
+        """收到灭火结束信号：若定位漂移则后台自动锚点重定位，仍等待人工点击返航按钮（不自动跑）。"""
         with self._lock:
             self.extinguished_ts = time.time()
             if self.state in ("APPROACHING_FIRE", "ARRIVED_FIRE", "EXTINGUISHED_WAIT_RETURN"):
                 self.state = "EXTINGUISHED_WAIT_RETURN"
                 self.message = (
                     "✅ 灭火进程已结束！当前保持静止等待人工确认，"
-                    "请点击「🔄 屁股变头并按原路返航」执行换向并返回起点。"
+                    "请点击「🔄 屁股变头返航充电(解除火警)」执行换向并返回充电桩。"
                 )
             elif self.state == "IDLE":
                 self.message = f"收到灭火结束信号 ({note or 'ok'})"
         self._broadcast_state()
         self._log(f"Extinguish done received ({note}); waiting for manual return click.")
+        threading.Thread(
+            target=self._ensure_pose_recovered_from_anchor,
+            kwargs={"reason": "extinguish_done", "max_wait_sec": 3.5},
+            daemon=True,
+        ).start()
         return {"ok": True, "fire_mission": self.snapshot()}
 
     def trigger_return(self, skip_flip=False):
         """人工点击屁股变头返航按键：
-        无论灭火是否顺利，立即解除火警警告、屏蔽新火警直至下次点击「开始执行」，
+        无论灭火是否顺利，若侧身灭火导致定位漂移则先用锚点自动重定位恢复；
+        立即解除火警警告、屏蔽新火警直至下次点击「开始执行」，
         开启屁股变头倒行模式，沿着过来的航点 (WP4->...->WP1) 一路强制返回充电桩并自动进桩充电！
         """
+        self._turn_cancel_evt.set()
+        # 先释放 fire_hold（Super-LIO 已内置 ZUPT 零速锁，释放瞬间自动清零速度），等待 0.2s 后检查真实位姿是否漂移
+        self._set_fire_hold(False)
+        time.sleep(0.20)
+        reloc_info = self._ensure_pose_recovered_from_anchor(reason="fire_return", max_wait_sec=3.8)
         live = self._get_live_state() or {}
         rp = live.get("robot_pose")
         dock = self._get_dock_pose() or {"x": 8.505, "y": -4.176, "z": 0.199, "yaw": 1.2531}
@@ -821,8 +1445,8 @@ class FireMissionManager:
                 self.state = "IDLE"
                 self.message = f"火警已解除，但返航充电桩路径规划失败：{info.get('error', 'unknown')}"
         self._broadcast_state()
-        self._log(f"Forced return to dock triggered: targets={targets}, ok={ok}")
-        return {"ok": ok, "error": "" if ok else info.get("error", ""), "flip_note": flip_note, "fire_mission": self.snapshot()}
+        self._log(f"Forced return to dock triggered: targets={targets}, ok={ok}, reloc={reloc_info}")
+        return {"ok": ok, "error": "" if ok else info.get("error", ""), "flip_note": flip_note, "reloc": reloc_info, "fire_mission": self.snapshot()}
 
     def pause_for_manual(self):
         """遥控器切常规模式时暂停屁股变头返航，保留剩余航点待切回导航模式后自动继续。"""
@@ -877,8 +1501,13 @@ class FireMissionManager:
         return out
 
     def clear_alarm(self):
+        # 必须先中止转向并释放 fire_hold（Super-LIO 释放瞬间会清零速度并交给 IMU ZUPT 锁住），
+        # 再短暂观察真实位姿是否漂移/发散，避免在 fire_hold 钳位状态下误判无需重定位！
+        self._turn_cancel_evt.set()
         self._set_fire_hold(False)
         self._set_reverse_return(False)
+        time.sleep(0.25)
+        reloc_info = self._ensure_pose_recovered_from_anchor(reason="clear_alarm", max_wait_sec=3.2)
         with self._lock:
             self.state = "IDLE"
             self.fire_detection_armed = False
@@ -891,17 +1520,19 @@ class FireMissionManager:
             self.message = "火警已解除并屏蔽新火警（下次点击「开始执行」后恢复火警监控）"
             self.fire_world = None
             self.standoff_world = None
+            self.edge_turn_world = None
             self.active_fire_path = []
             self.orin_notified = False
             self.orin_notify_msg = ""
             self._udp_streak = 0
             self._hard_stop_streak = 0
+            self._closing_edge_streak = 0
             self._arrived_far_samples = []
             self._far_unlock_count = 0
             self._approach_retry_count = 0
         self._broadcast_state()
-        self._log("Fire alarm cleared.")
-        return {"ok": True, "fire_mission": self.snapshot()}
+        self._log(f"Fire alarm cleared (reloc={reloc_info}).")
+        return {"ok": True, "reloc": reloc_info, "fire_mission": self.snapshot()}
 
     def update_config(self, cfg):
         with self._lock:
@@ -981,6 +1612,7 @@ class FireMissionManager:
                 now = time.time()
 
                 arrived_fire_now = False
+                edge_turn_tick_args = None
                 finish_coarse_lock_now = False
                 enter_refocus_now = False
                 finish_refocus_now = False
@@ -992,6 +1624,44 @@ class FireMissionManager:
                 with self._lock:
                     if self.state == "IDLE":
                         self._update_patrol_progress_locked(rp)
+                    elif self.state == "PATROL_CLOSING" and self.fire_world is not None and rp is not None:
+                        self._update_patrol_progress_locked(rp)
+                        fx_b, fy_b, dist_p = self._world_to_base_xy(self.fire_world, rp)
+                        u_l, u_r, at_edge, near_hard, edge_side = self._project_fire_to_stereo_px(fx_b, fy_b)
+                        cam_dropout = (now - self._closing_last_cam_ts) >= 0.70
+                        route_ended = rs in ("REACHED", "STALLED", "BLOCKED")
+                        reached_edge_pt = (
+                            self.edge_turn_world is not None
+                            and math.hypot(float(rp["x"]) - self.edge_turn_world["x"], float(rp["y"]) - self.edge_turn_world["y"]) <= 0.45
+                        )
+                        should_turn_tick = (
+                            reached_edge_pt
+                            or (at_edge and (cam_dropout or not self._closing_is_cam_stream))
+                            or near_hard
+                            or dist_p <= max(self.standoff_m + 0.45, 2.25)
+                            or (fx_b <= 0.80 and dist_p <= 8.0)
+                            or route_ended
+                            or (self._closing_is_cam_stream and (now - self._closing_last_cam_ts) >= 2.2)
+                        )
+                        if should_turn_tick:
+                            r_txt = (
+                                f"到达边缘转向点 ({self.edge_turn_world['x']:.2f},{self.edge_turn_world['y']:.2f})"
+                                if reached_edge_pt
+                                else (
+                                    f"{'左' if edge_side == 'left' else '右'}相机边缘(投影 uL={u_l:.0f}/uR={u_r:.0f})"
+                                    if (at_edge or near_hard)
+                                    else (
+                                        f"正前近距 {dist_p:.1f}m"
+                                        if dist_p <= max(self.standoff_m + 0.45, 2.25)
+                                        else (
+                                            f"平行最近点 fx={fx_b:.1f}m"
+                                            if fx_b <= 0.80
+                                            else (f"原路线结束({rs})" if route_ended else "双目脱出视野")
+                                        )
+                                    )
+                                )
+                            )
+                            edge_turn_tick_args = (dict(self.fire_world), rp, self._closing_is_cam_stream, r_txt)
                     elif self.state == "COARSE_LOCKING":
                         el = now - self._lock_start_ts
                         n_s = len(self._refocus_samples)
@@ -1066,7 +1736,9 @@ class FireMissionManager:
                                 retry_return_wps = [list(p) for p in self.return_waypoints]
                                 self._return_retry_count += 1
 
-                if finish_coarse_lock_now:
+                if edge_turn_tick_args is not None:
+                    self._start_turn_to_fire(*edge_turn_tick_args)
+                elif finish_coarse_lock_now:
                     self._finish_coarse_lock_and_approach(rp)
                 elif retry_approach_now and retry_target is not None:
                     self._set_reverse_return(False)
@@ -1153,7 +1825,7 @@ class FireMissionManager:
             self._enter_arrived_fire(rp)
             return
 
-        need_fine_stop = dist > (coarse_m + 0.50)
+        need_fine_stop = dist > max(coarse_m + 1.50, 4.50)
         target_standoff = coarse_m if need_fine_stop else st_m
         ux, uy = dx / max(1e-6, dist), dy / max(1e-6, dist)
         sw = {
@@ -1299,7 +1971,10 @@ class FireMissionManager:
 
     def snapshot(self):
         with self._lock:
-            alarm_flashing = self.state in ("COARSE_LOCKING", "APPROACHING_FIRE", "REFOCUSING", "ARRIVED_FIRE", "EXTINGUISHED_WAIT_RETURN")
+            alarm_flashing = self.state in (
+                "PATROL_CLOSING", "TURNING_TO_FIRE", "COARSE_LOCKING",
+                "APPROACHING_FIRE", "REFOCUSING", "ARRIVED_FIRE", "EXTINGUISHED_WAIT_RETURN"
+            )
             return {
                 "state": self.state,
                 "approach_phase": self.approach_phase,
@@ -1313,6 +1988,8 @@ class FireMissionManager:
                 "message": self.message,
                 "fire_world": dict(self.fire_world) if self.fire_world else None,
                 "standoff_world": dict(self.standoff_world) if self.standoff_world else None,
+                "edge_turn_world": dict(self.edge_turn_world) if self.edge_turn_world else None,
+                "fire_anchor_pose": dict(self.fire_anchor_pose) if self.fire_anchor_pose else None,
                 "standoff_m": self.standoff_m,
                 "confidence": round(self.confidence, 3),
                 "max_temp_c": self.max_temp_c,

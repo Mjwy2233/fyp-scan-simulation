@@ -1075,9 +1075,9 @@
     </div>
 
     <div class="tb-right">
-      <select id="smokeFilterSel" onchange="setSmokeFilterMode(this.value)" title="激光雷达火源烟雾滤除：标准模式滤除一般烟雾；浓烟穿烟模式增强滤除强烟雾（即时生效无需重启）" style="height:30px;padding:0 8px;border-radius:8px;border:1px solid #CBD5E1;background:#F8FAFC;color:#0F172A;font-size:11.5px;font-weight:700;cursor:pointer;">
-        <option value="standard" selected>🌫 滤烟: 标准</option>
-        <option value="heavy">🔥 滤烟: 浓烟强力</option>
+      <select id="smokeFilterSel" onchange="setSmokeFilterMode(this.value)" title="激光雷达火源烟雾滤除：默认浓烟强力穿烟模式，可即时切换无需重启" style="height:30px;padding:0 8px;border-radius:8px;border:1px solid #CBD5E1;background:#F8FAFC;color:#0F172A;font-size:11.5px;font-weight:700;cursor:pointer;">
+        <option value="heavy" selected>🔥 滤烟: 浓烟强力</option>
+        <option value="standard">🌫 滤烟: 标准</option>
         <option value="off">⚪ 滤烟: 关闭</option>
       </select>
       <button id="btnClearEstop" class="btn-clear-estop" onclick="setEstop(false)">解除急停</button>
@@ -1150,8 +1150,8 @@
             <button class="tool-btn" onclick="rotateMapView(2)" title="平面图逆时针旋转 2°（仅旋转显示视角，不改变地图坐标）">
               ↺ 逆时针2°
             </button>
-            <button class="tool-btn" id="btnViewRotReset" onclick="rotateMapView(0, true)" title="点击重置旋转角为 0°" style="min-width:38px;justify-content:center;font-family:var(--mono);font-size:11px;padding:4px 6px;">
-              0°
+            <button class="tool-btn" id="btnViewRotReset" onclick="rotateMapView(0, true)" title="点击重置旋转角为 93° 并适配视角" style="min-width:38px;justify-content:center;font-family:var(--mono);font-size:11px;padding:4px 6px;">
+              93°
             </button>
             <button class="tool-btn" onclick="rotateMapView(-2)" title="平面图顺时针旋转 2°（仅旋转显示视角，不改变地图坐标）">
               ↻ 顺时针2°
@@ -1622,8 +1622,8 @@ const state = {
   poseStartWorld: null,
   poseDragWorld: null,
   lastPreflight: null,
-  // 2D 视图变换与交互
-  view: { cx: 0, cy: 0, scale: 46, rotDeg: 0 },
+  // 2D 视图变换与交互（默认视角 93° 并自动适配）
+  view: { cx: 0, cy: 0, scale: 46, rotDeg: 93 },
   panning: false,
   panStart: null,
   erasing: false,
@@ -1751,12 +1751,13 @@ function getActiveRobotPose() {
 // ==============================================================================
 // 3. 2D 坐标变换与视角适配
 // ==============================================================================
+const DEFAULT_VIEW_ROT_DEG = 93;
 function getViewRotRad() {
-  return ((state.view.rotDeg || 0) * Math.PI) / 180.0;
+  return ((state.view.rotDeg ?? DEFAULT_VIEW_ROT_DEG) * Math.PI) / 180.0;
 }
 function rotateMapView(deltaDeg, reset = false) {
   if (reset) {
-    state.view.rotDeg = 0;
+    state.view.rotDeg = DEFAULT_VIEW_ROT_DEG;
   } else {
     let next = Math.round(((state.view.rotDeg || 0) + deltaDeg) * 10) / 10;
     while (next > 180) next -= 360;
@@ -1765,7 +1766,11 @@ function rotateMapView(deltaDeg, reset = false) {
   }
   const lbl = document.getElementById("btnViewRotReset");
   if (lbl) lbl.textContent = `${state.view.rotDeg}°`;
-  drawMap();
+  if (reset) {
+    resetView();
+  } else {
+    drawMap();
+  }
 }
 function worldToScreen(wx, wy) {
   const w = mapCanvas.clientWidth, h = mapCanvas.clientHeight;
@@ -2768,7 +2773,10 @@ async function loadRouteYaml() {
   if (!filename) return showToast("路线目录为空", true);
   const res = await apiPost("/api/load_route", { filename });
   if (!res.ok) return showToast(res.error || "载入失败", true);
+  state.floorPaths = {};
+  state.floorPathOrder = [];
   state.floorPathsDirty = false;
+  renderFloorPathGroups();
   applyNewWaypoints(res.waypoints, null, res.validation);
   showToast(`已载入路线 ${filename} (${state.waypoints.length} 点)`);
 }
@@ -3116,9 +3124,14 @@ async function onPrimaryExecute() {
         return showToast("当前为离线环境，无法直连实机 ROS 2；可切换至「仿真模式」预览或保存 YAML 部署至 GOS", true);
       }
       if (state.waypoints.length < 2) return showToast("请先选点并生成完整 Mode 3 路径", true);
-      // 若机器狗已走到路径中途（当前位姿离路径起点 >0.55m），自动转为从当前位置继续剩余路径，免去重画！
+      // 若机器狗已走到路径中途（且当前不在充电桩上，当前位姿离路径起点 >0.55m），自动转为从当前位置继续剩余路径，免去重画！
+      const cmNow = state.chargeMission || {};
+      const isOnDockNow = !!(
+        cmNow.state === "CHARGING" || cmNow.state === "DOCKING" ||
+        (cmNow.aos && (cmNow.aos.on_dock || cmNow.aos.is_charging))
+      );
       const liveAnchor = getRealRobotFloorAnchor();
-      if (liveAnchor && state.waypoints.length >= 2) {
+      if (!isOnDockNow && liveAnchor && state.waypoints.length >= 2) {
         const dStart = Math.hypot(
           state.waypoints[0][0] - liveAnchor.point[0],
           state.waypoints[0][1] - liveAnchor.point[1]
@@ -3404,21 +3417,51 @@ async function resumeRemainingRoute(opts = {}) {
         return;
       }
     } else if (state.waypoints && state.waypoints.length >= 2) {
-      // 导入 YAML 路线（无点击序列）：直接从最近航点往后截取并锚定当前位置
+      // 导入 YAML 路线（无点击序列）：从最近航点往后保留全部关键拐点与分段点（绝不可只留终点导致抄近路！）
       let bestIdx = 0, bestD2 = Infinity;
       for (let i = 0; i < state.waypoints.length; i++) {
         const d2 = (state.waypoints[i][0] - rx) ** 2 + (state.waypoints[i][1] - ry) ** 2;
         if (d2 < bestD2) { bestD2 = d2; bestIdx = i; }
       }
-      const tail = state.waypoints.slice(Math.min(bestIdx + 1, state.waypoints.length - 1));
+      // 跳过机器狗 0.60m 内的前导点，保留后续整段路线
+      let startIdx = Math.min(bestIdx + 1, state.waypoints.length - 1);
+      while (startIdx < state.waypoints.length - 1 &&
+             Math.hypot(state.waypoints[startIdx][0] - rx, state.waypoints[startIdx][1] - ry) < 0.60) {
+        startIdx++;
+      }
+      const tail = state.waypoints.slice(startIdx);
       const lastPt = state.waypoints[state.waypoints.length - 1];
-      if (Math.hypot(lastPt[0] - rx, lastPt[1] - ry) <= 0.60) {
+      if (tail.length <= 1 && Math.hypot(lastPt[0] - rx, lastPt[1] - ry) <= 0.60) {
         cancelAutoRetry(true);
         showToast("机器狗已在终点 0.60m 范围内，已到达");
         return;
       }
-      state.floorPaths[fid] = [tail[tail.length - 1]];
+      // 提取关键拐点（航向变化 >= 18°）或每 3.0m 采样一点，必保首点与终点
+      const sampled = [];
+      for (let i = 0; i < tail.length; i++) {
+        const p = tail[i];
+        const isFirst = (i === 0);
+        const isLast = (i === tail.length - 1);
+        let isCorner = false;
+        if (!isFirst && !isLast) {
+          const prev = tail[i - 1], next = tail[i + 1];
+          const ax = p[0] - prev[0], ay = p[1] - prev[1];
+          const bx = next[0] - p[0], by = next[1] - p[1];
+          const na = Math.hypot(ax, ay), nb = Math.hypot(bx, by);
+          if (na > 0.05 && nb > 0.05) {
+            const cosA = Math.max(-1, Math.min(1, (ax * bx + ay * by) / (na * nb)));
+            if (Math.acos(cosA) >= (18 * Math.PI / 180)) isCorner = true;
+          }
+        }
+        const farEnough = sampled.length === 0 ||
+          Math.hypot(p[0] - sampled[sampled.length - 1][0], p[1] - sampled[sampled.length - 1][1]) >= 3.0;
+        if (isFirst || isLast || isCorner || farEnough) {
+          sampled.push([p[0], p[1], p[2]]);
+        }
+      }
+      state.floorPaths[fid] = sampled.length ? sampled : [[lastPt[0], lastPt[1], lastPt[2]]];
       if (!state.floorPathOrder.includes(fid)) state.floorPathOrder.push(fid);
+      renderFloorPathGroups();
       const connected = await connectFloorPaths();
       if (!connected) {
         if (isAutoRetry) autoRetryState.lastPublishMs = Date.now();
@@ -5480,10 +5523,10 @@ async function handleCanvasClick(wx, wy) {
     apiPost("/api/fire/alert", {
       frame: "world",
       fire_world: { x: px, y: py, z: pz },
-      standoff_m: 1.2,
+      standoff_m: 1.8,
       confidence: 0.99,
       source: "web_sim",
-      force_replan: true,
+      force_replan: false,
     }).then(res => {
       if (res && res.fire_mission) {
         state.fireMission = res.fire_mission;
@@ -5819,6 +5862,10 @@ async function init() {
   await loadMapSlice();
   resizeCanvases();
   resetView();
+  requestAnimationFrame(() => {
+    resizeCanvases();
+    resetView();
+  });
   if (!HIDE_STAIRWELL_UI) silentAutoPlanAllReadyZones();
 
   // 高频轻量闭环轮询 (~12.5 Hz 仿真流 / 在线 ROS 2 实时遥测)

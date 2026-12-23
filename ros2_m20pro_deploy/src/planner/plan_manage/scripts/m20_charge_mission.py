@@ -187,8 +187,24 @@ class ChargeMissionManager:
                     self.dock_pose["yaw"] = round(math.radians(float(cfg["yaw_deg"])), 4)
             if "auto_charge_after_patrol" in cfg:
                 self.auto_charge_after_patrol = bool(cfg["auto_charge_after_patrol"])
-            # 同步将初始重定位方向对齐为最新的充电桩朝向
-            self.init_pose["yaw"] = self.dock_pose["yaw"]
+            # 同步将初始重定位位姿与方向对齐为最新的充电桩位姿（切新图记录新充电桩时不再残留旧图坐标）
+            if isinstance(cfg.get("init_pose"), dict):
+                ip_c = cfg["init_pose"]
+                self.init_pose = {
+                    "x": round(float(ip_c.get("x", self.dock_pose["x"])), 3),
+                    "y": round(float(ip_c.get("y", self.dock_pose["y"])), 3),
+                    "z": round(float(ip_c.get("z", max(0.05, self.dock_pose["z"]))), 3),
+                    "yaw": round(float(ip_c.get("yaw", self.dock_pose["yaw"])), 4),
+                }
+            elif isinstance(cfg.get("dock_pose"), dict) or any(k in cfg for k in ("x", "y", "z")):
+                self.init_pose = {
+                    "x": self.dock_pose["x"],
+                    "y": self.dock_pose["y"],
+                    "z": self.dock_pose["z"],
+                    "yaw": self.dock_pose["yaw"],
+                }
+            else:
+                self.init_pose["yaw"] = self.dock_pose["yaw"]
         self._save_config()
         return {"ok": True, "charge_mission": self.snapshot()}
 

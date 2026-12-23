@@ -2,6 +2,7 @@
 #include "ros/ROSWrapper.h"
 #include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <limits>
 
@@ -322,6 +323,39 @@ void ROSWrapper::setupIO(){
       std::bind(&ROSWrapper::imuHandler, this, std::placeholders::_1),
       sub_opt);
 
+  auto smoke_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
+  sub_smoke_mode_ = this->create_subscription<std_msgs::msg::String>(
+      "/m20/smoke_filter_mode",
+      smoke_qos,
+      [this](const std_msgs::msg::String::SharedPtr m) {
+        if (!m) return;
+        std::string s = m->data;
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+          return static_cast<char>(std::tolower(c));
+        });
+        int lvl = 2;
+        if (s == "off" || s == "none" || s == "false" || s == "0") lvl = 0;
+        else if (s == "standard" || s == "normal") lvl = 1;
+        else lvl = 2;
+        smoke_filter_level_.store(lvl, std::memory_order_relaxed);
+        LOG(INFO) << GREEN << " ---> [SuperLIO-SmokeFilter] mode='" << s
+                  << "' (level=" << lvl << ")" << RESET;
+      });
+
+  sub_fire_hold_ = this->create_subscription<std_msgs::msg::Bool>(
+      "/m20/fire_hold",
+      smoke_qos,
+      [this](const std_msgs::msg::Bool::SharedPtr m) {
+        if (!m) return;
+        const bool active = m->data;
+        const bool prev = fire_hold_active_.exchange(active, std::memory_order_relaxed);
+        if (active != prev) {
+          LOG(INFO) << YELLOW << " ---> [SuperLIO-FireHold] /m20/fire_hold -> "
+                    << (active ? "TRUE (in-place anchor active)" : "FALSE (full 6-DOF resumed)")
+                    << RESET;
+        }
+      });
+
   if (g_lidar_type == LID_TYPE::LIVOX) {
 #ifdef HAVE_LIVOX_ROS_DRIVER2
     sub_lidar_ =
@@ -574,12 +608,22 @@ void ROSWrapper::stdMsgHandler(const sensor_msgs::msg::PointCloud2::SharedPtr ms
 
     const double header_sec = stampToSec(msg->header.stamp);
     struct RawPt { float x, y, z, intensity; double ts; };
+    const int smoke_lvl = (g_m20_self_filter && fi != nullptr)
+                              ? smoke_filter_level_.load(std::memory_order_relaxed)
+                              : 0;
     std::vector<RawPt> temp_pts;
+    std::vector<RawPt> fallback_pts;
     temp_pts.reserve(total_pts / stride + 1);
+    if (smoke_lvl > 0) fallback_pts.reserve(512);
 
     double min_ts = std::numeric_limits<double>::infinity();
     double max_ts = -std::numeric_limits<double>::infinity();
     bool has_valid_per_point_ts = (fts_abs != nullptr || fts_rel != nullptr || fts_ns != nullptr);
+    std::size_t lio_smoke_dropped = 0;
+    std::size_t floor_seen = 0;
+    // 仅在重定位/导航模式下（非建图保存模式）对平滑天花板裁剪并适度稀疏化地面点，
+    // 显著提高机身高度切片内（货架/立柱/墙角凹凸）特征在 IESKF 中的权重，抑制长直隧道纵向漂移！
+    const bool reloc_feature_balance = (g_m20_self_filter && !g_save_map);
 
     for (std::size_t i = 0; i < total_pts; i += stride) {
       const std::uint8_t* base = msg->data.data() + i * msg->point_step;
@@ -592,10 +636,42 @@ void ROSWrapper::stdMsgHandler(const sensor_msgs::msg::PointCloud2::SharedPtr ms
       if (g_m20_self_filter && std::abs(x) <= 0.66 && std::abs(y) <= 0.50 &&
           z >= -0.38 && z <= 0.55) continue;
 
+      if (reloc_feature_balance) {
+        // 裁掉离地 >2.0m 的光滑顶棚/上升烟层 (z > 1.50m)
+        if (z > 1.50) continue;
+        // 地面点 (z < -0.30m) 1/5 稀疏保留：足够稳锁高程与俯仰横滚，不淹没货架/立柱纵向几何特征
+        if (z < -0.30) {
+          ++floor_seen;
+          if ((floor_seen % 5) != 0) continue;
+        }
+      }
+
       float intensity = 1.0f;
       if (fi) {
         const double iv = readCloudNumericField(base, *fi);
         if (std::isfinite(iv)) intensity = static_cast<float>(iv);
+      }
+
+      // 定位点云烟雾滤除：在浓烟中剔除低反射率飘动烟雾团（防止 IESKF 把烟团当墙导致穿烟后漂移/发散），
+      // 同时完整保留脚下地面 (z <= -0.32m) 与穿透烟雾的实体墙/柱/天花板高强度点。
+      bool dropped_as_smoke = false;
+      if (smoke_lvl > 0) {
+        const double r2 = x * x + y * y + z * z;
+        const bool is_floor = (z <= -0.32);
+        if (is_floor) {
+          const float floor_min_i = (smoke_lvl >= 2) ? 6.0f : 5.0f;
+          if (intensity < floor_min_i) dropped_as_smoke = true;
+        } else if (smoke_lvl >= 2) {
+          // 浓烟强力模式：近距 <1.5m 需 >=24，中距 <7.0m 需 >=16
+          if ((r2 < 2.25 && intensity < 24.0f) || (r2 < 49.0 && intensity < 16.0f)) {
+            dropped_as_smoke = true;
+          }
+        } else {
+          // 标准模式：近距 <1.2m 需 >=16，中距 <6.0m 需 >=10
+          if ((r2 < 1.44 && intensity < 16.0f) || (r2 < 36.0 && intensity < 10.0f)) {
+            dropped_as_smoke = true;
+          }
+        }
       }
 
       double pt_ts = header_sec;
@@ -622,12 +698,40 @@ void ROSWrapper::stdMsgHandler(const sensor_msgs::msg::PointCloud2::SharedPtr ms
         }
       }
 
+      if (dropped_as_smoke) {
+        ++lio_smoke_dropped;
+        if (intensity >= 8.0f && fallback_pts.size() < 600) {
+          fallback_pts.push_back(RawPt{
+              static_cast<float>(x), static_cast<float>(y), static_cast<float>(z), intensity, pt_ts});
+        }
+        continue;
+      }
+
       if (has_valid_per_point_ts) {
         if (pt_ts < min_ts) min_ts = pt_ts;
         if (pt_ts > max_ts) max_ts = pt_ts;
       }
       temp_pts.push_back(RawPt{
           static_cast<float>(x), static_cast<float>(y), static_cast<float>(z), intensity, pt_ts});
+    }
+
+    // 极端白盲兜底：若滤烟后有效点数 < 250，补入中等强度候补点防止 IESKF 饿死
+    if (smoke_lvl > 0 && temp_pts.size() < 250 && !fallback_pts.empty()) {
+      for (const auto& p : fallback_pts) {
+        if (has_valid_per_point_ts) {
+          if (p.ts < min_ts) min_ts = p.ts;
+          if (p.ts > max_ts) max_ts = p.ts;
+        }
+        temp_pts.push_back(p);
+      }
+    }
+
+    static std::size_t rs_frame_cnt = 0;
+    ++rs_frame_cnt;
+    if (smoke_lvl > 0 && (rs_frame_cnt == 1 || (rs_frame_cnt % 100 == 0 && lio_smoke_dropped > 50))) {
+      LOG(INFO) << GREEN << " ---> [SuperLIO-SmokeFilter] frame #" << rs_frame_cnt
+                << " (lvl=" << smoke_lvl << "): kept=" << temp_pts.size()
+                << ", smoke_dropped=" << lio_smoke_dropped << RESET;
     }
 
     if (temp_pts.empty()) return;

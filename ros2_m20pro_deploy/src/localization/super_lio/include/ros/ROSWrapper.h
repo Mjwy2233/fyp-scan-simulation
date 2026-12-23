@@ -2,6 +2,7 @@
 #ifndef ROSWRAPPER_HPP_
 #define ROSWRAPPER_HPP_
 
+#include <atomic>
 #include <map>
 #include <tuple>
 #include <deque>
@@ -17,6 +18,8 @@
 #include <geometry_msgs/msg/transform_stamped.hpp>
 
 #include <sensor_msgs/msg/imu.hpp>
+#include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -88,6 +91,10 @@ public:
     return cb_sensor_;
   }
 
+  bool is_fire_hold() const {
+    return fire_hold_active_.load(std::memory_order_relaxed);
+  }
+
 private:
   void imuHandler(const sensor_msgs::msg::Imu::SharedPtr msg);
 #ifdef HAVE_LIVOX_ROS_DRIVER2
@@ -105,6 +112,10 @@ private:
   rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr sub_lidar_;
 #endif
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_lidar_std_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr sub_smoke_mode_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_fire_hold_;
+  std::atomic<int> smoke_filter_level_{2};  // 0=off, 1=standard, 2=heavy (default)
+  std::atomic<bool> fire_hold_active_{false};
 
   std::deque<IMUData>   imu_buffer_;
   std::deque<LidarData> lidar_buffer_;

@@ -156,6 +156,9 @@ void SuperLIOReLoc::process() {
     init_obs_data_->clear();
     init_mean_gyro_ = V3::Zero();
     init_mean_acce_ = V3::Zero();
+    fire_hold_latched_ = false;
+    zupt_still_frames_ = 0;
+    zupt_latched_ = false;
     state_fn_ = &SuperLIOReLoc::stateWaitKFInit;
     return;
   }
@@ -377,6 +380,120 @@ void SuperLIOReLoc::UpdateMap() {
 
 
 void SuperLIOReLoc::Output() {
+  // 1) IMU 静止零速更新 (ZUPT)：在长直隧道等纵向退化场景下，只要机器人物理静止，
+  //    绝不允许未受约束的加计零偏把速度积飞（例如静止时 vy 飙到 2.5m/s 漂走 25m）！
+  const bool fire_hold = data_wrapper_ && data_wrapper_->is_fire_hold();
+  auto sys_s = kf_->GetSysState();
+  bool imu_stationary = false;
+  if (measures_.imu.size() >= 4) {
+    V3 acc_mean = V3::Zero();
+    float max_gyro = 0.0f;
+    for (const auto& m : measures_.imu) {
+      acc_mean += m.acc;
+      const float wn = (m.gyr - sys_s.bg).norm();
+      if (wn > max_gyro) max_gyro = wn;
+    }
+    acc_mean /= static_cast<float>(measures_.imu.size());
+    float acc_var_sum = 0.0f;
+    for (const auto& m : measures_.imu) {
+      acc_var_sum += (m.acc - acc_mean).squaredNorm();
+    }
+    const float acc_std = std::sqrt(acc_var_sum / static_cast<float>(measures_.imu.size()));
+    imu_stationary = (max_gyro < 0.055f && acc_std < 0.14f);
+  }
+  if (imu_stationary) {
+    if (zupt_still_frames_ < 1000) ++zupt_still_frames_;
+  } else {
+    if (zupt_latched_) {
+      zupt_latched_ = false;
+    }
+    zupt_still_frames_ = 0;
+  }
+
+  // 2) 狭长隧道侧身灭火防退化锚定：/m20/fire_hold=true（原地驻停/侧身对准喷射期间）
+  //    锚定 XYZ 位置、清零/强阻尼线速度并冻结加计零偏 ba，同时保持 R（航向/姿态）自由追踪；
+  //    退出 fire_hold 瞬间同步清零速度并无缝交接给 ZUPT，绝不出现“解除火警瞬间飞走”！
+  if (fire_hold && !fire_hold_latched_) {
+    if (sys_s.p.allFinite() && sys_s.v.allFinite() && sys_s.v.norm() < 3.5f) {
+      fire_hold_anchor_p_ = sys_s.p;
+      fire_hold_anchor_ba_ = sys_s.ba;
+      fire_hold_latched_ = true;
+      LOG(INFO) << YELLOW << " ---> [SuperLIO-FireHold] Anchored standoff p=("
+                << sys_s.p.transpose() << "), freezing ba during stationary/sideways extinguishing."
+                << RESET;
+    }
+  } else if (!fire_hold && fire_hold_latched_) {
+    fire_hold_latched_ = false;
+    // 解除瞬间强清速度并同步给 ZUPT 锚点，防止未受约束隧道轴向立刻起飞
+    if (sys_s.p.allFinite()) {
+      sys_s.v = V3::Zero();
+      sys_s.ba = fire_hold_anchor_ba_;
+      kf_->SetX(sys_s);
+      zupt_anchor_p_ = sys_s.p;
+      zupt_anchor_ba_ = sys_s.ba;
+      zupt_latched_ = imu_stationary;
+      zupt_still_frames_ = imu_stationary ? 3 : 0;
+    }
+    LOG(INFO) << GREEN << " ---> [SuperLIO-FireHold] Anchor released (v zeroed); resuming normal 6-DOF SLAM."
+              << RESET;
+  }
+
+  if (fire_hold && fire_hold_latched_) {
+    auto s = kf_->GetSysState();
+    if (!s.p.allFinite() || !s.v.allFinite()) {
+      s.p = fire_hold_anchor_p_;
+      s.v = V3::Zero();
+    } else {
+      const float dx = s.p.x() - fire_hold_anchor_p_.x();
+      const float dy = s.p.y() - fire_hold_anchor_p_.y();
+      const float r_xy = std::hypot(dx, dy);
+      constexpr float kMaxHoldXY = 0.20f;
+      if (r_xy > kMaxHoldXY) {
+        const float sc = kMaxHoldXY / r_xy;
+        s.p.x() = fire_hold_anchor_p_.x() + dx * sc;
+        s.p.y() = fire_hold_anchor_p_.y() + dy * sc;
+      }
+      const float dz = s.p.z() - fire_hold_anchor_p_.z();
+      constexpr float kMaxHoldZ = 0.08f;
+      if (std::abs(dz) > kMaxHoldZ) {
+        s.p.z() = fire_hold_anchor_p_.z() + (dz > 0.0f ? kMaxHoldZ : -kMaxHoldZ);
+      }
+      s.v *= 0.10f;
+      const float vn = s.v.norm();
+      if (vn > 0.15f) {
+        s.v *= (0.15f / vn);
+      }
+    }
+    s.ba = fire_hold_anchor_ba_;
+    kf_->SetX(s);
+  } else if (zupt_still_frames_ >= 3) {
+    auto s = kf_->GetSysState();
+    if (!zupt_latched_) {
+      if (s.p.allFinite() && s.ba.allFinite()) {
+        zupt_anchor_p_ = s.p;
+        zupt_anchor_ba_ = s.ba;
+        zupt_latched_ = true;
+      }
+    }
+    if (zupt_latched_) {
+      s.p = zupt_anchor_p_;
+      s.v = V3::Zero();
+      s.ba = zupt_anchor_ba_;
+      kf_->SetX(s);
+    }
+  } else {
+    // 正常行走防退化超速护栏（M20 实机限速 0.80 m/s，阻断退化走廊加计零偏积分失控）
+    auto s = kf_->GetSysState();
+    if (s.v.allFinite()) {
+      const float vn = s.v.norm();
+      constexpr float kMaxPhysVel = 2.2f;
+      if (vn > kMaxPhysVel) {
+        s.v *= (kMaxPhysVel / vn);
+        kf_->SetX(s);
+      }
+    }
+  }
+
   auto state = kf_->GetNavState();
   const bool diverged =
       !state.p.allFinite() ||
@@ -390,6 +507,9 @@ void SuperLIOReLoc::Output() {
                << " m/s); halting /lio/odom publication & resetting to wait for /initialpose."
                << RESET;
     kf_->init_ = false;
+    fire_hold_latched_ = false;
+    zupt_still_frames_ = 0;
+    zupt_latched_ = false;
     state_history_.clear();
     data_wrapper_->clear();
     init_imu_count_ = 0;

@@ -2926,7 +2926,7 @@ class EditorAppState:
         self._active_patrol_targets = []
         self._active_patrol_dense = []
         self._manual_paused_patrol = False
-        self.smoke_filter_mode = "standard"
+        self.smoke_filter_mode = "heavy"
         from m20_fire_mission import FireMissionManager
         self.fire_mission = FireMissionManager(
             get_live_state_fn=self._get_live_for_fire,
@@ -2946,6 +2946,14 @@ class EditorAppState:
             ),
             publish_head_tail_flip_fn=(
                 self.ros_bridge.publish_head_tail_flip if self.ros_bridge is not None else None
+            ),
+            publish_initialpose_fn=(
+                (lambda x, y, z, yaw=0.0: self.ros_bridge.publish_initialpose(x, y, z, yaw=yaw, frame_id=self.frame_id))
+                if self.ros_bridge is not None
+                else None
+            ),
+            publish_yaw_align_fn=(
+                self.ros_bridge.publish_dock_align_yaw if self.ros_bridge is not None else None
             ),
             get_dock_pose_fn=lambda: dict(self.charge_mission.dock_pose),
             on_returned_to_dock_fn=lambda: self.charge_mission.start_auto_charge(
@@ -4868,18 +4876,20 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                             if not post_targets:
                                 post_targets = [raw_patrol[-1]]
                         else:
-                            # 无显式点击序列（如 YAML 路线）：剔除充电桩周边 1.5m 内的前导桩顶段，直奔第一个离桩航点
-                            tail_wps = [
-                                [p[0], p[1]] for p in wps
-                                if math.hypot(p[0] - dp_u["x"], p[1] - dp_u["y"]) > 1.50
-                                and math.hypot(p[0] - float(rp_u["x"]), p[1] - float(rp_u["y"])) > 0.50
-                            ]
-                            if tail_wps:
-                                prev_t = None
-                                for idx_t, pt in enumerate(tail_wps):
-                                    if idx_t == len(tail_wps) - 1 or prev_t is None or math.hypot(pt[0] - prev_t[0], pt[1] - prev_t[1]) >= 2.0:
-                                        post_targets.append(pt)
-                                        prev_t = pt
+                            # 无显式点击序列（如 YAML 路线）：仅剔除开头的充电桩周边前导段（绝不误删闭环路线尾部！），
+                            # 退桩转向后只重规划「退桩位 -> 首个离桩航点」衔接段，完整保留后续整条 YAML 路线！
+                            k_start = 0
+                            while k_start < len(wps) - 1:
+                                p_k = wps[k_start]
+                                near_dock_k = math.hypot(p_k[0] - dp_u["x"], p_k[1] - dp_u["y"]) <= 1.25
+                                near_me_k = math.hypot(p_k[0] - float(rp_u["x"]), p_k[1] - float(rp_u["y"])) <= 0.55
+                                if near_dock_k or near_me_k:
+                                    k_start += 1
+                                else:
+                                    break
+                            yaml_tail_wps = list(wps[k_start:])
+                            if yaml_tail_wps:
+                                post_targets = [[yaml_tail_wps[0][0], yaml_tail_wps[0][1]]]
                             else:
                                 post_targets = [[wps[-1][0], wps[-1][1]]]
 
@@ -4903,9 +4913,22 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                                 bs_now = live_now.get("bridge_status") or {}
                                 rp_u = live_now.get("robot_pose") or rp_u
                             obs_lo_u, obs_hi_u = _resolve_obs_band(body, 0.25, 0.70)
-                            replanned = app_state.plan_xy_targets_from_pose(
-                                post_targets, rp_u, obs_lo=obs_lo_u, obs_hi=obs_hi_u
-                            )
+                            if raw_patrol:
+                                replanned = app_state.plan_xy_targets_from_pose(
+                                    post_targets, rp_u, obs_lo=obs_lo_u, obs_hi=obs_hi_u
+                                )
+                            else:
+                                # YAML 路线：仅用 2D A* 衔接「退桩位 -> 首个离桩点」，后续原样接回整条 YAML 路线
+                                lead_in = app_state.plan_xy_targets_from_pose(
+                                    post_targets, rp_u, obs_lo=obs_lo_u, obs_hi=obs_hi_u
+                                )
+                                if len(lead_in) >= 2 and yaml_tail_wps:
+                                    replanned = list(lead_in)
+                                    for wp_t in yaml_tail_wps[1:]:
+                                        if math.hypot(wp_t[0] - replanned[-1][0], wp_t[1] - replanned[-1][1]) >= 0.15:
+                                            replanned.append(wp_t)
+                                else:
+                                    replanned = list(yaml_tail_wps)
                             if len(replanned) >= 2:
                                 wps = replanned
                                 did_undock_replan = True
@@ -5005,13 +5028,33 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                     if not is_fire_internal:
                         rp_now = live_now.get("robot_pose")
                         st_pose = [rp_now["x"], rp_now["y"], rp_now["z"] - bh] if rp_now else None
+                        eff_patrol_wps = list(body.get("patrol_waypoints") or [])
+                        if not eff_patrol_wps and len(wps) >= 2:
+                            # YAML 路线未提供手点序列时，按拐点/每 3.0m 抽稀关键巡检点，保证火源原路返航同样有完整航点序列
+                            for idx_w, wp_w in enumerate(wps):
+                                is_edge = (idx_w == 0 or idx_w == len(wps) - 1)
+                                is_turn = False
+                                if not is_edge:
+                                    p_prev, p_next = wps[idx_w - 1], wps[idx_w + 1]
+                                    ax, ay = wp_w[0] - p_prev[0], wp_w[1] - p_prev[1]
+                                    bx, by = p_next[0] - wp_w[0], p_next[1] - wp_w[1]
+                                    na, nb = math.hypot(ax, ay), math.hypot(bx, by)
+                                    if na > 0.05 and nb > 0.05:
+                                        cos_a = max(-1.0, min(1.0, (ax * bx + ay * by) / (na * nb)))
+                                        if math.acos(cos_a) >= math.radians(18.0):
+                                            is_turn = True
+                                far_ok = (not eff_patrol_wps) or (
+                                    math.hypot(wp_w[0] - eff_patrol_wps[-1][0], wp_w[1] - eff_patrol_wps[-1][1]) >= 3.0
+                                )
+                                if is_edge or is_turn or far_ok:
+                                    eff_patrol_wps.append([wp_w[0], wp_w[1], wp_w[2]])
                         app_state.fire_mission.record_patrol(
-                            body.get("patrol_waypoints") or [],
+                            eff_patrol_wps,
                             wps,
                             start_pose=st_pose,
                             rearm_fire=(not is_auto_retry),
                         )
-                        app_state.record_active_patrol(body.get("patrol_waypoints") or [], wps)
+                        app_state.record_active_patrol(eff_patrol_wps, wps)
                         app_state.charge_mission.on_patrol_started(goal_xy=(wps[-1][:2] if wps else None))
                     warnings_exec = []
                     if subs == 0:

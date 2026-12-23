@@ -41,12 +41,12 @@ base_link_cloud_filter:
     self_filter_max: [0.66, 0.50, 0.55]
 
     # 火源烟雾点云三层滤除（LIOR 低反射率 + 0.12m 空间密度 + 多帧时间持续性）
-    # 可在网页端随时切换 "standard"(标准滤烟) / "heavy"(浓烟强力穿烟) / "off"(关闭)
-    smoke_filter_mode: "standard"
+    # 默认启用 "heavy"(浓烟强力穿烟)，可在网页端随时切换 "heavy" / "standard" / "off"
+    smoke_filter_mode: "heavy"
     smoke_density_voxel: 0.12
     smoke_near_range: 3.0
-    smoke_intensity_hard_drop: 8.0
-    smoke_intensity_soft_max: 18.0
-    smoke_min_pts_near: 6
-    smoke_min_pts_far: 3
-    smoke_min_persist_frames: 2
+    smoke_intensity_hard_drop: 14.0
+    smoke_intensity_soft_max: 28.0
+    smoke_min_pts_near: 10
+    smoke_min_pts_far: 5
+    smoke_min_persist_frames: 3

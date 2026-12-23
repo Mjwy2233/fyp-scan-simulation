@@ -42,6 +42,14 @@ private:
   BASIC::V3 init_mean_acce_ = BASIC::V3::Zero();
   bool flg_get_init_guess_ = false;
   BASIC::SE3 re_init_pose_;
+  bool fire_hold_latched_ = false;
+  BASIC::V3 fire_hold_anchor_p_ = BASIC::V3::Zero();
+  BASIC::V3 fire_hold_anchor_ba_ = BASIC::V3::Zero();
+  // IMU 静止零速更新 (ZUPT)：在长直隧道等纵向退化场景中，静止时锁住位置并清零速度，杜绝静止飘移
+  int zupt_still_frames_ = 0;
+  bool zupt_latched_ = false;
+  BASIC::V3 zupt_anchor_p_ = BASIC::V3::Zero();
+  BASIC::V3 zupt_anchor_ba_ = BASIC::V3::Zero();
 };
 
 } // namespace END.
