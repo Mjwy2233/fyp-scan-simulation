@@ -563,6 +563,38 @@ class TwistToNavCmdBridge(Node):
         self.editor_estop_sub = self.create_subscription(
             Bool, self.editor_estop_topic, self._editor_estop_callback, zone_qos
         )
+        self.fire_aim_active = False
+        self.fire_aim_sub = self.create_subscription(
+            Bool, "/m20/fire_aim_active", self._fire_aim_callback, zone_qos
+        )
+        self.fire_hold_active = False
+        self.fire_hold_sub = self.create_subscription(
+            Bool, "/m20/fire_hold", self._fire_hold_callback, zone_qos
+        )
+        self.charge_yield_active = False
+        self.charge_yield_sub = self.create_subscription(
+            Bool, "/m20/charge_yield", self._charge_yield_callback, zone_qos
+        )
+        self.manual_override_active = False
+        self.manual_override_sub = self.create_subscription(
+            Bool, "/m20/manual_override", self._manual_override_callback, zone_qos
+        )
+        self.dock_align_cmd = (0.0, 0.0, 0.0)
+        self.dock_align_mono = 0.0
+        self.dock_align_sub = self.create_subscription(
+            Twist, "/m20/dock_align_cmd", self._dock_align_callback, 1
+        )
+        # 原厂头尾切换（屁股变头）参数与触发订阅：等待填入 M20 手册精确指令码后即自动下发
+        self.head_tail_flip_channel = str(
+            self.declare_parameter("head_tail_flip_channel", "gait").value
+        ).strip().lower()
+        self.head_tail_flip_code = int(self.declare_parameter("head_tail_flip_code", 0).value)
+        self.head_tail_flip_hold_sec = float(self.declare_parameter("head_tail_flip_hold_sec", 1.5).value)
+        self.head_tail_flip_until_mono = 0.0
+        self.head_tail_flipped = False
+        self.head_tail_flip_sub = self.create_subscription(
+            String, "/m20/head_tail_flip", self._head_tail_flip_callback, 10
+        )
         # Like the FSM, accept only fresh requests. A latched path replayed on
         # reconnection must not unlock motion after an E-stop.
         from scan_planner_msgs.msg import Bspline
@@ -584,6 +616,7 @@ class TwistToNavCmdBridge(Node):
         self.nav_cmd_pub = None
         self.steer_pub = None
         self.gait_cmd_pub = None
+        self.motion_state_pub = None
         self.steer_topic = str(self.declare_parameter("steer_topic", "/STEER").value)
         self.enable_steer_output = bool(self.declare_parameter("enable_steer_output", True).value)
         self.steer_max_vx = max(0.30, float(self.declare_parameter("steer_max_vx", 1.20).value))
@@ -599,6 +632,8 @@ class TwistToNavCmdBridge(Node):
                     self.steer_pub = self.create_publisher(Steer, self.steer_topic, reliable_qos)
                 if self.auto_set_gait and Gait is not None:
                     self.gait_cmd_pub = self.create_publisher(Gait, self.gait_cmd_topic, reliable_qos)
+                if MotionState is not None:
+                    self.motion_state_pub = self.create_publisher(MotionState, self.motion_state_topic, reliable_qos)
             self.motion_info_sub = self.create_subscription(
                 MotionInfo, self.motion_info_topic, self._motion_info_callback, qos_profile_sensor_data
             )
@@ -635,6 +670,116 @@ class TwistToNavCmdBridge(Node):
         self.latest_cmd = (vx, vy, vyaw)
         self.last_cmd_mono = time.monotonic()
         self.has_cmd = True
+
+    def _fire_aim_callback(self, msg):
+        active = bool(msg.data)
+        if active and not self.fire_aim_active:
+            self.current_out = (0.0, 0.0, 0.0)
+            self.latest_cmd = (0.0, 0.0, 0.0)
+            self.has_cmd = False
+            self.get_logger().info("Fire-aiming active (/m20/fire_aim_active=True): yielding /GAIT, /NAV_CMD & /STEER.")
+        elif not active and self.fire_aim_active:
+            self.get_logger().info("Fire-aiming ended (/m20/fire_aim_active=False): resuming navigation bridge.")
+        self.fire_aim_active = active
+
+    def _fire_hold_callback(self, msg):
+        hold = bool(msg.data)
+        if hold and not self.fire_hold_active:
+            self.current_out = (0.0, 0.0, 0.0)
+            self.latest_cmd = (0.0, 0.0, 0.0)
+            self.has_cmd = False
+            self.get_logger().info("Fire standoff hold active (/m20/fire_hold=True): holding zero /NAV_CMD until return.")
+        elif not hold and self.fire_hold_active:
+            self.get_logger().info("Fire standoff hold released (/m20/fire_hold=False): resuming navigation output.")
+        self.fire_hold_active = hold
+
+    def _charge_yield_callback(self, msg):
+        active = bool(msg.data)
+        if active and not self.charge_yield_active:
+            self.current_out = (0.0, 0.0, 0.0)
+            self.latest_cmd = (0.0, 0.0, 0.0)
+            self.has_cmd = False
+            self.get_logger().info("Auto-charge active (/m20/charge_yield=True): yielding /GAIT, /NAV_CMD & /STEER to charge_manager.")
+        elif not active and self.charge_yield_active:
+            self.gait_sm.reset_for_new_rl_session()
+            self.get_logger().info("Auto-charge ended (/m20/charge_yield=False): resuming navigation bridge.")
+        self.charge_yield_active = active
+
+    def _manual_override_callback(self, msg):
+        active = bool(msg.data)
+        if active and not self.manual_override_active:
+            self.current_out = (0.0, 0.0, 0.0)
+            self.latest_cmd = (0.0, 0.0, 0.0)
+            self.dock_align_cmd = (0.0, 0.0, 0.0)
+            self.has_cmd = False
+            self.get_logger().info("Remote manual mode active (/m20/manual_override=True): yielding /GAIT, /NAV_CMD & /STEER.")
+        elif not active and self.manual_override_active:
+            self.gait_sm.reset_for_new_rl_session()
+            self.get_logger().info("Remote returned to NavMode (/m20/manual_override=False): resuming navigation bridge.")
+        self.manual_override_active = active
+
+    def _dock_align_callback(self, msg):
+        vx, vy, vyaw = float(msg.linear.x), float(msg.linear.y), float(msg.angular.z)
+        if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vyaw)):
+            self.dock_align_cmd = (0.0, 0.0, 0.0)
+            return
+        self.dock_align_cmd = (0.0, 0.0, max(-0.65, min(0.65, vyaw)))
+        self.dock_align_mono = time.monotonic()
+
+    def _head_tail_flip_callback(self, msg):
+        """接收 /m20/head_tail_flip 触发原厂头尾切换（屁股变头）：先刹停再发指定 /GAIT 或 /MOTION_STATE 码。"""
+        channel = self.head_tail_flip_channel
+        code = self.head_tail_flip_code
+        try:
+            data = json.loads(msg.data) if msg.data else {}
+            if isinstance(data, dict):
+                if data.get("channel"):
+                    channel = str(data["channel"]).strip().lower()
+                if int(data.get("code", 0)) > 0:
+                    code = int(data["code"])
+        except Exception:
+            pass
+
+        self.current_out = (0.0, 0.0, 0.0)
+        self.latest_cmd = (0.0, 0.0, 0.0)
+        self.has_cmd = False
+        now_m = time.monotonic()
+
+        if code <= 0 or channel == "none":
+            self.get_logger().warning(
+                "Received /m20/head_tail_flip, but head_tail_flip_code=0 (not configured yet); skipping chassis flip."
+            )
+            return
+        if self.dryrun:
+            self.get_logger().info(f"[DRYRUN] Would trigger M20 head-tail flip: {channel}=0x{code:X}")
+            return
+        if self.motion_state != STATE_RL_CONTROL or self.hard_estop_active or self.soft_estop_active:
+            self.get_logger().warning(
+                f"Blocked head-tail flip ({channel}=0x{code:X}): motion_state={self.motion_state}, estop={self.hard_estop_active}"
+            )
+            return
+
+        self.head_tail_flip_until_mono = now_m + max(0.3, self.head_tail_flip_hold_sec)
+        now_ns = self.get_clock().now().nanoseconds
+        sec, nsec = int(now_ns // 1_000_000_000), int(now_ns % 1_000_000_000)
+        if channel == "motion_state" and self.motion_state_pub is not None:
+            ms_msg = MotionState()
+            ms_msg.header.frame_id = 1
+            ms_msg.header.timestamp.sec = sec
+            ms_msg.header.timestamp.nsec = nsec
+            ms_msg.data.state = int(code)
+            self.motion_state_pub.publish(ms_msg)
+            self.head_tail_flipped = not self.head_tail_flipped
+            self.get_logger().info(f"Published M20 head-tail flip to /MOTION_STATE = 0x{code:X} ({code})")
+        elif self.gait_cmd_pub is not None:
+            g_msg = Gait()
+            g_msg.header.frame_id = 1
+            g_msg.header.timestamp.sec = sec
+            g_msg.header.timestamp.nsec = nsec
+            g_msg.data.gait = int(code)
+            self.gait_cmd_pub.publish(g_msg)
+            self.head_tail_flipped = not self.head_tail_flipped
+            self.get_logger().info(f"Published M20 head-tail flip to /GAIT = 0x{code:X} ({code})")
 
     def _editor_estop_callback(self, msg):
         triggered = bool(msg.data)
@@ -1047,7 +1192,18 @@ class TwistToNavCmdBridge(Node):
                 )
                 return self.current_out
 
-        # 3. 等到当前路线的 B 样条到达，杜绝旧轨迹指令在解锁后重新生效。
+        # 3. 充电桩原地姿态对齐指令 (/m20/dock_align_cmd)：安全门禁通过后直接以纯旋转 vyaw 对齐目标 yaw
+        if (now_mono - self.dock_align_mono) <= 0.35:
+            raw_yaw = self.dock_align_cmd[2]
+            gait = self.active_gait
+            _dx, _dy, dz_yaw = select_gait_deadzones(gait, self.default_gait)
+            tgt_yaw = apply_deadzone(raw_yaw, dz_yaw, 0.06, min(eff_max_vyaw, 0.65), self.deadzone_mode)
+            out_yaw = 0.0 if tgt_yaw == 0.0 else apply_rate_limit(self.current_out[2], tgt_yaw, self.max_acc_yaw, dt)
+            self.current_out = (0.0, 0.0, out_yaw)
+            self.guard_reason = ""
+            return self.current_out
+
+        # 3b. 等到当前路线的 B 样条到达，杜绝旧轨迹指令在解锁后重新生效。
         if self.awaiting_spline or not self.has_cmd or (now_mono - self.last_cmd_mono) > self.cmd_timeout_sec:
             self.current_out = (0.0, 0.0, 0.0)
             return self.current_out
@@ -1149,6 +1305,12 @@ class TwistToNavCmdBridge(Node):
             "active_stairwell_zone_name": self.active_stairwell_zone_name,
             "stairwell_zone_count": len(self.stairwell_zones),
             "gait_zone_bounds": zone_bounds(self.stairwell_zones) if self.zone_adaptive_mode else [],
+            "head_tail_flip_active": bool(now_mono < self.head_tail_flip_until_mono),
+            "head_tail_flip_code": self.head_tail_flip_code,
+            "head_tail_flipped": self.head_tail_flipped,
+            "fire_hold_active": self.fire_hold_active,
+            "charge_yield_active": self.charge_yield_active,
+            "manual_override_active": self.manual_override_active,
             "active_speed_profile": self.active_speed_profile,
         }
         msg = String()
@@ -1157,9 +1319,22 @@ class TwistToNavCmdBridge(Node):
 
     def _on_timer(self):
         now_mono = time.monotonic()
-        vx, vy, vyaw = self._compute_safe_command(now_mono)
+        if (
+            self.fire_aim_active
+            or self.charge_yield_active
+            or self.manual_override_active
+            or now_mono < self.head_tail_flip_until_mono
+        ):
+            self.current_out = (0.0, 0.0, 0.0)
+            self._maybe_publish_status(now_mono)
+            return
+        if self.fire_hold_active:
+            self.current_out = (0.0, 0.0, 0.0)
+            vx, vy, vyaw = 0.0, 0.0, 0.0
+        else:
+            vx, vy, vyaw = self._compute_safe_command(now_mono)
         hold = Bool()
-        hold.data = bool(self.guard_reason or self.awaiting_spline or self.estop_wait_new_path or self.editor_estop_active
+        hold.data = bool(self.fire_hold_active or self.guard_reason or self.awaiting_spline or self.estop_wait_new_path or self.editor_estop_active
                          or self.hard_estop_active or self.soft_estop_active
                          or (not self.dryrun and (self.motion_state != STATE_RL_CONTROL
                              or (self.auto_set_gait and self.require_gait_confirmed and self.active_gait != self.gait_sm.target_gait))))

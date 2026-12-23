@@ -650,79 +650,111 @@ class V0Controller:
         od = self.telemetry.snapshot()["odom"]
         prev_x = od["x"] if od["valid"] else 0.0
         prev_y = od["y"] if od["valid"] else 0.0
+        default_mode = 0 if int(planner_mode) == 0 else 1
 
         for idx, wp in enumerate(waypoints):
             x = float(wp["x"])
             y = float(wp["y"])
-            if "yaw" in wp and wp["yaw"] is not None:
+            if "yaw" in wp and wp["yaw"] is not None and str(wp["yaw"]) != "":
                 yaw = float(wp["yaw"])
             else:
                 dx, dy = x - prev_x, y - prev_y
                 yaw = math.atan2(dy, dx) if math.hypot(dx, dy) > 0.05 else 0.0
-            clean_wps.append({"x": round(x, 3), "y": round(y, 3), "yaw": round(yaw, 3)})
+            # 每点独立类型: "via" = 途经点(不停车连续通过), "stop" = 检查点(原厂停稳到位)
+            wp_type = str(wp.get("type", "stop" if idx == len(waypoints) - 1 else "via")).lower()
+            if wp_type not in ("via", "stop"):
+                wp_type = "stop"
+            # 每点可单独选导航模式 (1=自主避障, 0=直线), 未填则跟随全局
+            wp_mode = wp.get("mode", None)
+            if wp_mode in (0, 1, "0", "1"):
+                wp_mode = int(wp_mode)
+            else:
+                wp_mode = default_mode
+            clean_wps.append({
+                "x": round(x, 3),
+                "y": round(y, 3),
+                "yaw": round(yaw, 3),
+                "type": wp_type,
+                "mode": wp_mode,
+            })
             prev_x, prev_y = x, y
 
         start_index = max(0, min(int(start_index), len(clean_wps) - 1))
-        mode_val = 0 if int(planner_mode) == 0 else 1
 
         self.mission_stop_evt.clear()
         with self.lock:
             self.mission_waypoints = clean_wps
             self.mission_idx = start_index
-            self.mission_mode = mode_val
+            self.mission_mode = default_mode
             self.mission_state = "RUNNING"
             self.mission_msg = f"正在下发航点 WP-{start_index + 1}/{len(clean_wps)}..."
+
+        # 原厂所有运行态状态码：自主避障(1000/1001) + 直线导航(2001/2002/2003)
+        ACTIVE_CODES = (1000, 1001, 2001, 2002, 2003)
 
         def runner():
             for idx in range(start_index, len(clean_wps)):
                 if self.mission_stop_evt.is_set():
                     return
                 wp = clean_wps[idx]
+                is_last = (idx == len(clean_wps) - 1)
+                # 最后一个点无论如何都需要停稳结束；中间点按用户选的 via / stop 执行
+                is_via = (wp["type"] == "via") and (not is_last)
+                wp_mode = wp["mode"]
+                mode_label = "自主避障" if wp_mode == 1 else "直线导航"
+                type_label = "途经不停车" if is_via else "停车检查点"
+
                 with self.lock:
                     self.mission_idx = idx
                     self.mission_msg = (
-                        f"导航中：前往 WP-{idx + 1}/{len(clean_wps)} "
-                        f"({wp['x']:.2f}, {wp['y']:.2f}) [{'避障' if mode_val == 1 else '直线'}]"
+                        f"下发 WP-{idx + 1}/{len(clean_wps)} ({wp['x']:.2f}, {wp['y']:.2f}) "
+                        f"[{mode_label} · {type_label}]..."
                     )
 
-                ok, res = run_goal_cli(["goal", wp["x"], wp["y"], wp["yaw"], mode_val], timeout=12)
+                ok, res = run_goal_cli(
+                    ["goal", wp["x"], wp["y"], wp["yaw"], wp_mode, 1 if is_via else 0],
+                    timeout=12,
+                )
                 if not ok:
                     with self.lock:
                         self.mission_state = "FAILED"
                         self.mission_msg = f"下发 WP-{idx + 1} 失败：{res}"
                     return
 
-                # 100% 遵循原厂 localPlanner 到点判定：
-                # 下发目标后原厂状态从 999 -> 1000(收到目标) -> 1001(正常输出速度)；
-                # 当原厂自身判定 goal_reached=true 时，会主动将 /PLANNER_STATUS 置回 999。
                 sent_ts = time.time()
                 seen_active = False
                 idle_streak = 0
                 while not self.mission_stop_evt.is_set():
-                    time.sleep(0.20)
+                    time.sleep(0.15)
                     snap = self.telemetry.snapshot()
                     od_now = snap["odom"]
                     p_st = snap.get("planner_status")
                     g_st = snap.get("global_status")
+                    dist = None
                     dist_str = ""
                     if od_now["valid"]:
                         dist = math.hypot(od_now["x"] - wp["x"], od_now["y"] - wp["y"])
-                        dist_str = f" · 距目标 {dist:.2f} m"
+                        dist_str = f" · 距点 {dist:.2f} m"
 
-                    if p_st in (1000, 1001):
+                    # 1) 途经点（不停车）：在进入原厂近距微调刹车区(0.5m)前（<= 0.95m）即原子切换下一点，
+                    #    利用 localPlanner V3.0.14 新目标原子替换机制直接连贯过渡，彻底避免停顿卡顿！
+                    if is_via and dist is not None and dist <= 0.95 and (time.time() - sent_ts) >= 0.4:
+                        break
+
+                    if p_st in ACTIVE_CODES:
                         seen_active = True
                         idle_streak = 0
                         with self.lock:
                             self.mission_msg = (
-                                f"原厂导航中：WP-{idx + 1}/{len(clean_wps)} "
-                                f"({wp['x']:.2f}, {wp['y']:.2f}){dist_str} [status={p_st}]"
+                                f"原厂{mode_label}中：WP-{idx + 1}/{len(clean_wps)} [{type_label}]"
+                                f"{dist_str} [status={p_st}]"
                             )
-                    elif p_st == 1101:
+                    elif p_st in (1101, 2101, 2102):
                         seen_active = True
                         idle_streak = 0
                         with self.lock:
                             self.mission_msg = (
-                                f"原厂提示遇障/停顿 (status=1101)：WP-{idx + 1}/{len(clean_wps)}{dist_str}"
+                                f"原厂提示遇障停顿 (status={p_st})：WP-{idx + 1}/{len(clean_wps)}{dist_str}"
                             )
                     elif p_st == 1102:
                         with self.lock:
@@ -731,22 +763,22 @@ class V0Controller:
                             )
                     elif p_st == 999:
                         elapsed = time.time() - sent_ts
-                        # 已进入过运行态，或目标本身已在原厂到位阈值内导致瞬间完成(>=1.5s)
-                        if seen_active or (elapsed >= 1.5 and od_now["valid"] and math.hypot(od_now["x"] - wp["x"], od_now["y"] - wp["y"]) <= 0.35):
+                        # 停车检查点：严格等待原厂 localPlanner 自己判定 goal_reached=true 切回 999
+                        if seen_active or (elapsed >= 1.5 and dist is not None and dist <= 0.35):
                             idle_streak += 1
                             if idle_streak >= 2:
                                 break
                     else:
                         with self.lock:
                             self.mission_msg = (
-                                f"等待原厂规划响应：WP-{idx + 1}/{len(clean_wps)}{dist_str} "
+                                f"等待原厂响应：WP-{idx + 1}/{len(clean_wps)}{dist_str} "
                                 f"[G={g_st}, L={p_st}]"
                             )
 
             if not self.mission_stop_evt.is_set():
                 with self.lock:
                     self.mission_state = "REACHED"
-                    self.mission_msg = f"巡检完成（共 {len(clean_wps)} 个航点，原厂到点判定）"
+                    self.mission_msg = f"巡检完成（共 {len(clean_wps)} 个航点）"
 
         t = threading.Thread(target=runner, daemon=True)
         self.mission_thread = t
@@ -1088,7 +1120,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <span><i class="lg-dot" style="background:#1d4ed8;"></i>原厂障碍栅格</span>
             <span><i class="lg-dot" style="background:#10b981;"></i>机器狗 & 轨迹</span>
             <span><i class="lg-dot" style="background:#f97316;"></i>A* 规划路径</span>
-            <span><i class="lg-dot" style="background:#ef4444;"></i>航点</span>
+            <span><i class="lg-dot" style="background:#0ea5e9;"></i>途经点(不停车)</span>
+            <span><i class="lg-dot" style="background:#ef4444;"></i>检查点(停车)</span>
           </div>
         </div>
 
@@ -1152,14 +1185,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
           <div class="side-card">
             <div class="side-title">
-              <span>3. 航点列表 (<span id="wpCount">0</span>)</span>
-              <div style="display:flex;gap:5px;">
-                <button class="btn btn-ghost" style="padding:2px 8px;font-size:11.5px;" onclick="undoWp()">撤回</button>
-                <button class="btn btn-ghost" style="padding:2px 8px;font-size:11.5px;" onclick="clearWps()">清空</button>
+              <span>3. 航点编辑 (<span id="wpCount">0</span>)</span>
+              <div style="display:flex;gap:4px;">
+                <button class="btn btn-ghost" style="padding:2px 6px;font-size:11px;" onclick="setAllWpType('via')" title="中间点全部设为不停车途经点，末点停车">全途经</button>
+                <button class="btn btn-ghost" style="padding:2px 6px;font-size:11px;" onclick="setAllWpType('stop')" title="全部设为停车检查点">全停车</button>
+                <button class="btn btn-ghost" style="padding:2px 6px;font-size:11px;" onclick="undoWp()">撤回</button>
+                <button class="btn btn-ghost" style="padding:2px 6px;font-size:11px;" onclick="clearWps()">清空</button>
               </div>
             </div>
-            <div class="wp-list" id="wpList">
-              <div style="font-size:12px;color:#94a3b8;text-align:center;padding:12px 0;">点击地图任意位置添加航点</div>
+            <div class="row" style="margin-bottom:6px;gap:6px;">
+              <label style="font-size:11.5px;">新增点默认:</label>
+              <select id="newWpTypeSel" style="flex:1;padding:3px 6px;font-size:12px;">
+                <option value="via">→ 途经点（不停车连贯通过）</option>
+                <option value="stop">● 检查点（到点停稳对齐）</option>
+              </select>
+            </div>
+            <div class="wp-list" id="wpList" style="max-height:240px;">
+              <div style="font-size:12px;color:#94a3b8;text-align:center;padding:12px 0;">点击地图任意位置添加航点（无需额外过渡点）</div>
             </div>
             <div class="row" style="margin:8px 0 0;">
               <input type="text" id="routeNameInput" placeholder="路线名" style="flex:1;min-width:0;" />
@@ -1408,20 +1450,23 @@ function drawMap() {
       const s = worldToScreen(wp.x, wp.y);
       const isActive = (i === curIdx);
       const isDone = (curIdx > i) || (lastMission && lastMission.state === "REACHED");
+      const isLast = (i === waypoints.length - 1);
+      const isVia = (wp.type === "via") && !isLast;
       ctx.beginPath();
-      ctx.arc(s.sx, s.sy, isActive ? 8 : 6.5, 0, Math.PI * 2);
-      ctx.fillStyle = isDone ? "#10b981" : (isActive ? "#2563eb" : "#ef4444");
+      ctx.arc(s.sx, s.sy, isActive ? 8.5 : (isVia ? 6 : 7.5), 0, Math.PI * 2);
+      ctx.fillStyle = isDone ? "#10b981" : (isActive ? "#2563eb" : (isVia ? "#0ea5e9" : "#ef4444"));
       ctx.fill();
-      ctx.lineWidth = 2;
+      ctx.lineWidth = isVia ? 2.5 : 2;
       ctx.strokeStyle = "#ffffff";
       ctx.stroke();
 
-      const label = `WP-${i + 1}`;
+      const tag = isVia ? "途" : "停";
+      const label = `WP-${i + 1}[${tag}]`;
       ctx.font = "bold 11px sans-serif";
       const tw = ctx.measureText(label).width;
-      ctx.fillStyle = "rgba(255,255,255,0.9)";
+      ctx.fillStyle = "rgba(255,255,255,0.92)";
       ctx.fillRect(s.sx - tw / 2 - 4, s.sy - 24, tw + 8, 15);
-      ctx.strokeStyle = "#cbd5e1";
+      ctx.strokeStyle = isVia ? "#38bdf8" : "#fca5a5";
       ctx.lineWidth = 1;
       ctx.strokeRect(s.sx - tw / 2 - 4, s.sy - 24, tw + 8, 15);
       ctx.fillStyle = "#0f172a";
@@ -1545,7 +1590,9 @@ canvas.addEventListener("mousedown", e => {
   if (e.button === 0 && toolMode === "wp" && mapMeta) {
     const {px, py} = screenToImg(sx, sy);
     const {wx, wy} = imgToWorld(px, py);
-    waypoints.push({x: Number(wx.toFixed(2)), y: Number(wy.toFixed(2))});
+    const defType = document.getElementById("newWpTypeSel").value || "via";
+    const defMode = Number(document.getElementById("plannerModeSel").value);
+    waypoints.push({x: Number(wx.toFixed(2)), y: Number(wy.toFixed(2)), type: defType, mode: defMode});
     renderWpList();
     drawMap();
   }
@@ -1599,21 +1646,83 @@ function renderWpList() {
   document.getElementById("wpCount").textContent = waypoints.length;
   const el = document.getElementById("wpList");
   if (!waypoints.length) {
-    el.innerHTML = `<div style="font-size:12px;color:#94a3b8;text-align:center;padding:12px 0;">点击地图任意位置添加航点</div>`;
+    el.innerHTML = `<div style="font-size:12px;color:#94a3b8;text-align:center;padding:12px 0;">点击地图任意位置添加航点（无需额外过渡点）</div>`;
     return;
   }
   const curIdx = (lastMission && lastMission.state === "RUNNING") ? lastMission.idx : -1;
   el.innerHTML = waypoints.map((wp, i) => {
+    const isLast = (i === waypoints.length - 1);
+    const isVia = (wp.type === "via") && !isLast;
+    const wpMode = (wp.mode === 0 || wp.mode === 1) ? wp.mode : Number(document.getElementById("plannerModeSel").value);
     const cls = (lastMission && lastMission.state === "REACHED") || (curIdx > i)
       ? "wp-item done"
       : (curIdx === i ? "wp-item active" : "wp-item");
-    return `<div class="${cls}">
-      <span>WP-${i + 1} (${wp.x.toFixed(2)}, ${wp.y.toFixed(2)})</span>
-      <button class="btn btn-ghost" style="padding:1px 6px;font-size:11px;" onclick="removeWp(${i})">×</button>
+    const typeBtnStyle = isVia
+      ? "background:#e0f2fe;color:#0369a1;border:1px solid #7dd3fc;"
+      : "background:#fee2e2;color:#b91c1c;border:1px solid #fca5a5;";
+    const typeLabel = isLast ? "● 终点停" : (isVia ? "→ 途经不停车" : "● 检查点停车");
+    const modeLabel = wpMode === 1 ? "避障" : "直线";
+    return `<div class="${cls}" style="flex-direction:column;align-items:stretch;gap:4px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
+        <span style="font-weight:700;">WP-${i + 1}</span>
+        <div style="display:flex;gap:3px;align-items:center;">
+          <button class="btn" style="padding:1px 6px;font-size:10.5px;${typeBtnStyle}" ${isLast ? "disabled" : ""} onclick="toggleWpType(${i})" title="点击切换：途经点(不停车) / 检查点(停车)">${typeLabel}</button>
+          <button class="btn btn-ghost" style="padding:1px 5px;font-size:10.5px;" onclick="toggleWpMode(${i})" title="点击切换本段：自主避障 / 直线">${modeLabel}</button>
+          <button class="btn btn-ghost" style="padding:1px 5px;font-size:10.5px;" onclick="moveWp(${i},-1)" title="上移">↑</button>
+          <button class="btn btn-ghost" style="padding:1px 5px;font-size:10.5px;" onclick="moveWp(${i},1)" title="下移">↓</button>
+          <button class="btn btn-ghost" style="padding:1px 5px;font-size:10.5px;" onclick="removeWp(${i})" title="删除">×</button>
+        </div>
+      </div>
+      <div style="display:flex;gap:4px;align-items:center;font-size:11px;color:#475569;">
+        <span>X</span><input type="number" step="0.1" value="${wp.x.toFixed(2)}" onchange="editWpCoord(${i},'x',this.value)" style="width:62px;padding:1px 4px;font-size:11px;" />
+        <span>Y</span><input type="number" step="0.1" value="${wp.y.toFixed(2)}" onchange="editWpCoord(${i},'y',this.value)" style="width:62px;padding:1px 4px;font-size:11px;" />
+        <span>角°</span><input type="number" step="5" placeholder="自动" value="${wp.yaw !== undefined && wp.yaw !== null ? (wp.yaw*180/Math.PI).toFixed(0) : ''}" onchange="editWpYaw(${i},this.value)" style="width:52px;padding:1px 4px;font-size:11px;" />
+      </div>
     </div>`;
   }).join("");
 }
 
+let lastWpRenderKey = "";
+function maybeRenderWpList() {
+  const listEl = document.getElementById("wpList");
+  if (listEl && document.activeElement && listEl.contains(document.activeElement)) return;
+  const key = `${waypoints.length}|${lastMission ? lastMission.state : ''}|${lastMission ? lastMission.idx : -1}`;
+  if (key !== lastWpRenderKey) {
+    lastWpRenderKey = key;
+    renderWpList();
+  }
+}
+
+function toggleWpType(i) {
+  if (!waypoints[i]) return;
+  waypoints[i].type = (waypoints[i].type === "via") ? "stop" : "via";
+  renderWpList(); drawMap();
+}
+function toggleWpMode(i) {
+  if (!waypoints[i]) return;
+  const cur = (waypoints[i].mode === 0 || waypoints[i].mode === 1) ? waypoints[i].mode : Number(document.getElementById("plannerModeSel").value);
+  waypoints[i].mode = cur === 1 ? 0 : 1;
+  renderWpList();
+}
+function setAllWpType(t) {
+  waypoints.forEach((wp, i) => { wp.type = (i === waypoints.length - 1) ? "stop" : t; });
+  renderWpList(); drawMap();
+}
+function editWpCoord(i, k, v) {
+  const n = Number(v);
+  if (Number.isFinite(n) && waypoints[i]) { waypoints[i][k] = Number(n.toFixed(2)); drawMap(); }
+}
+function editWpYaw(i, v) {
+  if (!waypoints[i]) return;
+  if (String(v).trim() === "") { delete waypoints[i].yaw; }
+  else { const n = Number(v); if (Number.isFinite(n)) waypoints[i].yaw = Number((n * Math.PI / 180).toFixed(3)); }
+}
+function moveWp(i, delta) {
+  const j = i + delta;
+  if (j < 0 || j >= waypoints.length) return;
+  const tmp = waypoints[i]; waypoints[i] = waypoints[j]; waypoints[j] = tmp;
+  renderWpList(); drawMap();
+}
 function removeWp(i) { waypoints.splice(i, 1); renderWpList(); drawMap(); }
 function undoWp() { waypoints.pop(); renderWpList(); drawMap(); }
 function clearWps() { waypoints = []; renderWpList(); drawMap(); }
@@ -1865,7 +1974,7 @@ async function pollStatus() {
       ).join("") : `<tr><td colspan="3">暂无原厂地图</td></tr>`;
     }
 
-    renderWpList();
+    maybeRenderWpList();
     drawMap();
   } catch (e) {}
 }

@@ -113,6 +113,80 @@ def check_editor_ready():
         return False
 
 
+def fetch_fire_mission_status():
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8088/api/fire/status", timeout=1.0) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data.get("fire_mission") or {}
+    except Exception:
+        pass
+    return {"state": "IDLE", "active": False, "alarm_flashing": False}
+
+
+def _get_aos_basic_client():
+    import sys
+    scripts_dir = str(REPO_DIR / "src" / "planner" / "plan_manage" / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from m20_basic_client import M20BasicClient
+    return M20BasicClient()
+
+
+_HUB_AOS_CLIENT = None
+_HUB_AOS_CACHE = {"data": {"ok": False, "online": False}, "ts": 0.0}
+
+
+def fetch_aos_status_cached(max_age=2.0):
+    global _HUB_AOS_CLIENT
+    now = time.time()
+    if now - _HUB_AOS_CACHE["ts"] < max_age:
+        return dict(_HUB_AOS_CACHE["data"])
+    try:
+        if _HUB_AOS_CLIENT is None:
+            _HUB_AOS_CLIENT = _get_aos_basic_client()
+            _HUB_AOS_CLIENT.start_stream()
+        st = _HUB_AOS_CLIENT.get_status(collect_sec=1.15)
+        if st.get("ok"):
+            _HUB_AOS_CACHE["data"] = st
+            _HUB_AOS_CACHE["ts"] = now
+            return dict(st)
+    except Exception:
+        pass
+    return dict(_HUB_AOS_CACHE["data"])
+
+
+def fetch_charge_mission_status():
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8088/api/charge/status", timeout=1.0) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data.get("charge_mission") or {}
+    except Exception:
+        pass
+    return {"state": "IDLE", "active": False, "aos": fetch_aos_status_cached(2.5)}
+
+
+def proxy_editor_post(endpoint, body=None):
+    raw = json.dumps(body or {}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:8088{endpoint}",
+        data=raw,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+        except Exception:
+            return exc.code, {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        return 502, {"ok": False, "error": f"导航网页 :8088 未就绪: {exc}"}
+
+
 def get_container_procs():
     rc, out = run_cmd(
         [
@@ -241,6 +315,8 @@ class HubState:
             "active_procs": procs,
             "step0_log": step0_log,
             "step1_log": tail_log("step1_nav.log", 35),
+            "fire_mission": fetch_fire_mission_status(),
+            "charge_mission": fetch_charge_mission_status(),
         }
 
 
@@ -332,6 +408,46 @@ HTML_PAGE = r"""<!DOCTYPE html>
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     height: 100%; color: var(--muted); gap: 10px; font-size: 14px;
   }
+  /* 🔥 火源发现红色闪烁报警模式 */
+  @keyframes fireAlarmBg {
+    0%, 100% { background-color: #7f1d1d; box-shadow: inset 0 0 36px rgba(239,68,68,0.95); }
+    50%      { background-color: #ef4444; box-shadow: inset 0 0 60px rgba(127,29,29,0.95); }
+  }
+  @keyframes fireAlarmTopbar {
+    0%, 100% { background: #991b1b; border-bottom: 3px solid #fde047; }
+    50%      { background: #dc2626; border-bottom: 3px solid #ffffff; }
+  }
+  @keyframes fireBannerPulse {
+    0%, 100% { background: #b91c1c; border-color: #fef08a; }
+    50%      { background: #ef4444; border-color: #ffffff; }
+  }
+  body.fire-alarm {
+    animation: fireAlarmBg 0.85s ease-in-out infinite;
+  }
+  body.fire-alarm .topbar {
+    animation: fireAlarmTopbar 0.85s ease-in-out infinite;
+  }
+  body.fire-alarm .panel {
+    border: 3px solid #ef4444;
+    box-shadow: 0 0 24px rgba(239,68,68,0.65);
+  }
+  #fireAlarmBanner {
+    display: none;
+    margin: 10px 18px 0;
+    padding: 12px 16px;
+    border-radius: 12px;
+    border: 2px solid #fef08a;
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 14px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    box-shadow: 0 6px 24px rgba(220,38,38,0.55);
+    animation: fireBannerPulse 0.85s ease-in-out infinite;
+  }
+  body.fire-alarm #fireAlarmBanner { display: flex; }
 </style>
 </head>
 <body>
@@ -344,12 +460,30 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <span class="badge blue" id="bdMode">模式: 检测中...</span>
       <span class="badge" id="bdNos">NOS 原厂规划: --</span>
       <span class="badge" id="bdEditor">导航网页 :8088: --</span>
+      <span class="badge" id="bdChassisMode">底盘模式: --</span>
+      <span class="badge green" id="bdBattery">🔋 --</span>
       <span class="badge amber" id="bdBusy" style="display:none;">处理中...</span>
     </div>
-    <div style="display:flex;gap:8px;">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="btn btn-primary" style="padding:7px 11px;font-size:12px;" onclick="hubSwitchNavMode()">🧭 切导航模式</button>
+      <button class="btn btn-green" style="padding:7px 11px;font-size:12px;" onclick="hubAutoCharge()">⚡ 一键回充</button>
       <button class="btn btn-ghost" onclick="runDiag('sensor')">传感器体检</button>
       <button class="btn btn-ghost" onclick="runDiag('chassis')">底盘状态体检</button>
       <button class="btn btn-red" onclick="stopAll()">⏹ 停止任务并恢复原厂</button>
+    </div>
+  </div>
+
+  <div id="fireAlarmBanner">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <span style="font-size:22px;">🔥</span>
+      <div>
+        <div id="fireAlarmTitle" style="font-size:16px;">紧急火警！检测到火源</div>
+        <div id="fireAlarmDesc" style="font-size:12.5px;font-weight:500;opacity:0.95;">正在避障前往火源前 1.8m 灭火点...</div>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="btn" style="background:#fde047;color:#7f1d1d;" onclick="hubFireReturn()">🔄 屁股变头返航充电(解除火警)</button>
+      <button class="btn" style="background:#ffffff;color:#991b1b;" onclick="hubFireClear()">解除火警</button>
     </div>
   </div>
 
@@ -520,6 +654,31 @@ function quickUseMap(name) {
   switchTab(2);
 }
 
+async function hubFireReturn() {
+  showNotice("正在执行 M20 头尾切换并按原路返航 (WP4→WP1)...", "warn");
+  const res = await postJson("/api/hub/fire/return", {});
+  showNotice(res.ok ? `🔄 已触发返航：${res.flip_note || "返航路径已下发"}` : (`返航失败：${res.error || "未知"}`), res.ok ? "ok" : "err");
+}
+
+async function hubFireClear() {
+  const res = await postJson("/api/hub/fire/clear", {});
+  if (res.ok) showNotice("火警报警已解除", "ok");
+}
+
+async function hubSwitchNavMode() {
+  showNotice("正在自动切换底盘至【导航模式】...", "info");
+  const res = await postJson("/api/hub/nav_mode", { mode: 1 });
+  showNotice(res.ok ? "✅ 已自动切入【导航模式】，无需手动改遥控器！" : ("❌ 切导航模式失败：" + (res.error || "")), res.ok ? "ok" : "err");
+  pollStatus();
+}
+
+async function hubAutoCharge() {
+  showNotice("正在启动一键自动回充...", "info");
+  const res = await postJson("/api/hub/charge/start", { direct: false });
+  showNotice(res.ok ? "⚡ 已启动一键自动回充（返回充电桩并调用原厂对准进桩）！" : ("❌ 一键回充失败：" + (res.error || "")), res.ok ? "ok" : "err");
+  pollStatus();
+}
+
 let prevBusy = false;
 async function pollStatus() {
   try {
@@ -545,6 +704,52 @@ async function pollStatus() {
     bdEd.textContent = "导航网页 :8088: " + (d.editor_ready ? "在线" : "未启动");
     bdEd.className = "badge " + (d.editor_ready ? "green" : "");
     lastEditorReady = !!d.editor_ready;
+
+    // 🔋 同步底盘控制模式（导航/常规）与左右电池电量
+    const cm = d.charge_mission || {};
+    const aos = cm.aos || {};
+    const bdCh = document.getElementById("bdChassisMode");
+    const bdBat = document.getElementById("bdBattery");
+    if (bdCh) {
+      if (aos.online) {
+        bdCh.textContent = `底盘: ${aos.control_mode_name || "--"} · ${aos.charge_state_name || ""}`;
+        bdCh.className = "badge " + (aos.is_nav_mode ? "blue" : "amber");
+      } else {
+        bdCh.textContent = "底盘模式: --";
+        bdCh.className = "badge";
+      }
+    }
+    if (bdBat) {
+      if (aos.online && (aos.battery_left != null || aos.battery_right != null)) {
+        const bolt = aos.is_charging ? "⚡" : "🔋";
+        bdBat.textContent = `${bolt} ${aos.battery_left ?? "--"}% / ${aos.battery_right ?? "--"}%`;
+        const minB = Math.min(aos.battery_left ?? 100, aos.battery_right ?? 100);
+        bdBat.className = "badge " + (minB <= 20 ? "red" : "green");
+      } else {
+        bdBat.textContent = "🔋 --";
+      }
+    }
+
+    // 🔥 同步火源红色闪烁报警状态
+    const fm = d.fire_mission || {};
+    const alarmOn = !!fm.alarm_flashing;
+    document.body.classList.toggle("fire-alarm", alarmOn);
+    if (alarmOn) {
+      const fw = fm.fire_world;
+      const coordStr = fw ? `火源 (${fw.x.toFixed(2)}, ${fw.y.toFixed(2)})` : "火源定位中";
+      const retStr = (fm.return_waypoints && fm.return_waypoints.length)
+        ? ` · 返航点数: ${fm.return_waypoints.length}`
+        : "";
+      const stTitles = {
+        COARSE_LOCKING: `🛑 紧急火警！已急停静止 ≥2s 进行火源粗定位...`,
+        APPROACHING_FIRE: `🔥 紧急火警！正按静止锁定坐标避障赴火 (${coordStr})`,
+        REFOCUSING: `🔍 紧急火警！已停稳 2.5m 静止 ≥2s 进行火源精定位 (${coordStr})`,
+        ARRIVED_FIRE: `🔥 已抵达火源前 ${(fm.standoff_m || 1.2).toFixed(1)}m 灭火位！等待灭火喷射 (${coordStr})`,
+        EXTINGUISHED_WAIT_RETURN: `✅ 灭火已结束！请点击右侧按钮「屁股变头并按原路返航」`,
+      };
+      document.getElementById("fireAlarmTitle").textContent = stTitles[fm.state] || `🔥 紧急火警 (${fm.state})`;
+      document.getElementById("fireAlarmDesc").textContent = (fm.message || "") + retStr;
+    }
 
     const bdBusy = document.getElementById("bdBusy");
     bdBusy.style.display = d.busy ? "inline-block" : "none";
@@ -684,6 +889,80 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
 
+        if path == "/api/hub/fire/return":
+            code, res = proxy_editor_post("/api/fire/return", body)
+            self._send_json(res, HTTPStatus(code))
+            return
+
+        if path == "/api/hub/fire/clear":
+            code, res = proxy_editor_post("/api/fire/clear", body)
+            self._send_json(res, HTTPStatus(code))
+            return
+
+        if path == "/api/hub/fire/extinguish_done":
+            code, res = proxy_editor_post("/api/fire/extinguish_done", body)
+            self._send_json(res, HTTPStatus(code))
+            return
+
+        if path == "/api/hub/nav_mode":
+            mode_val = int(body.get("mode", 1))
+            if check_editor_ready():
+                code, res = proxy_editor_post("/api/charge/nav_mode", {"mode": mode_val})
+                self._send_json(res, HTTPStatus(code))
+                return
+            try:
+                cli = _get_aos_basic_client()
+                r = cli.set_control_mode(mode_val)
+                _HUB_AOS_CACHE["ts"] = 0.0
+                self._send_json(r, HTTPStatus.OK if r.get("ok") else HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/hub/charge/start":
+            if check_editor_ready():
+                code, res = proxy_editor_post("/api/charge/start", body)
+                self._send_json(res, HTTPStatus(code))
+                return
+            try:
+                cli = _get_aos_basic_client()
+                cli.set_control_mode(1)
+                r = cli.send_charge(1)
+                _HUB_AOS_CACHE["ts"] = 0.0
+                self._send_json(r, HTTPStatus.OK if r.get("ok") else HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/hub/charge/undock":
+            if check_editor_ready():
+                code, res = proxy_editor_post("/api/charge/undock", body)
+                self._send_json(res, HTTPStatus(code))
+                return
+            try:
+                cli = _get_aos_basic_client()
+                cli.set_control_mode(1)
+                r = cli.send_charge(0)
+                _HUB_AOS_CACHE["ts"] = 0.0
+                self._send_json(r, HTTPStatus.OK if r.get("ok") else HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/hub/charge/cancel":
+            if check_editor_ready():
+                code, res = proxy_editor_post("/api/charge/cancel", body)
+                self._send_json(res, HTTPStatus(code))
+                return
+            try:
+                cli = _get_aos_basic_client()
+                r = cli.send_charge(2)
+                _HUB_AOS_CACHE["ts"] = 0.0
+                self._send_json(r, HTTPStatus.OK if r.get("ok") else HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
         if path == "/api/hub/mode1/start":
             map_name = str(body.get("map_name") or "lab_clean").strip()
             map_name = re.sub(r"\.pcd$", "", map_name)
@@ -742,7 +1021,26 @@ class Handler(BaseHTTPRequestHandler):
                         return False, f"无法确认 NOS 原厂 planner.service 已停止（当前状态: {st}），已中止实车启动！\n" + "\n".join(logs)
                 sub = "nav-live" if live else "nav-dryrun"
                 HUB.active_mode_hint = "nav_live" if live else "nav_dryrun"
-                rc_g, out_g = run_gos([sub, "--pcd", pcd, "--gait", gait, "--port", "8088"], timeout=90)
+                # 自动读取已保存的充电桩初始位姿（默认 8.50,-3.90,0.20,0,0,71.8），防止从桩上站起丢定位
+                init_pose_arg = "8.50,-3.90,0.20,0,0,71.8"
+                dock_cfg = GOS_WS / "data" / "routes" / "dock_pose.json"
+                if dock_cfg.is_file():
+                    try:
+                        import math as _math
+                        _dc = json.loads(dock_cfg.read_text(encoding="utf-8"))
+                        _ip = _dc.get("init_pose") or {}
+                        _dp = _dc.get("dock_pose") or {}
+                        _ix = float(_ip.get("x", 8.50))
+                        _iy = float(_ip.get("y", -3.90))
+                        _iz = float(_ip.get("z", 0.20))
+                        _iyaw = _math.degrees(float(_ip.get("yaw", _dp.get("yaw", 1.2531))))
+                        init_pose_arg = f"{_ix:.3f},{_iy:.3f},{_iz:.3f},0,0,{_iyaw:.1f}"
+                    except Exception:
+                        pass
+                rc_g, out_g = run_gos(
+                    [sub, "--pcd", pcd, "--gait", gait, "--init-pose", init_pose_arg, "--port", "8088"],
+                    timeout=90,
+                )
                 logs.append(f"[GOS {sub}]\n" + out_g)
                 if rc_g != 0:
                     return False, "\n".join(logs)
@@ -751,6 +1049,15 @@ class Handler(BaseHTTPRequestHandler):
                     if check_editor_ready():
                         break
                     time.sleep(1)
+                # 实车模式下自动将底盘从常规模式切入【导航模式】，无需手动操作遥控器
+                if live:
+                    try:
+                        cli = _get_aos_basic_client()
+                        r_nav = cli.set_control_mode(1)
+                        _HUB_AOS_CACHE["ts"] = 0.0
+                        logs.append(f"[AOS Auto NavMode] {r_nav}")
+                    except Exception as exc:
+                        logs.append(f"[AOS Auto NavMode warn] {exc}")
                 return True, "\n".join(logs)
 
             ok, msg = HUB.start_job(f"模式 2：启动{'实车' if live else '空跑'}导航 ({pcd})", job)

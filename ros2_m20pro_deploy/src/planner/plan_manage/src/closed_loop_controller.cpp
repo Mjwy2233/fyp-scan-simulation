@@ -29,6 +29,17 @@ public:
           "/m20/execution_hold", 1, [this](const std_msgs::msg::Bool::ConstSharedPtr msg) {
             bridge_hold_ = msg->data;
           });
+      auto rev_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
+      reverse_return_sub_ = create_subscription<std_msgs::msg::Bool>(
+          "/m20/reverse_return", rev_qos, [this](const std_msgs::msg::Bool::ConstSharedPtr msg) {
+            if (reverse_return_mode_ != msg->data) {
+              reverse_return_mode_ = msg->data;
+              reverse_driving_ = reverse_return_mode_;
+              aligning_ = false;
+              RCLCPP_INFO(get_logger(), "Reverse-return (rear-as-front) mode = %s",
+                          reverse_return_mode_ ? "ON" : "OFF");
+            }
+          });
     }
     time_forward_ = declare_parameter<double>("time_forward", 0.8);
     heading_error_threshold_ = declare_parameter<double>("heading_error_threshold", 0.8);
@@ -87,15 +98,31 @@ private:
   {
     if (time_forward_ > 1e-4)
     {
-      const double t_look = std::min(traj_duration_, t_cur + time_forward_);
+      double t_look = std::min(traj_duration_, t_cur + time_forward_);
       Eigen::Vector3d direction = traj_[0].evaluateDeBoorT(t_look) - pos_des;
+      // 起步初速为 0 时前 0.20s 位移仅 1~2cm，自动向前探至位移 >= 0.15m 处算稳定朝向，免疫首段微扰
+      if (t_cur < 0.45 || direction.head<2>().norm() < 0.15)
+      {
+        const double t_max = std::min(traj_duration_, t_cur + 1.20);
+        for (double probe = t_look; probe <= t_max + 1e-4; probe += 0.10)
+        {
+          const Eigen::Vector3d cand = traj_[0].evaluateDeBoorT(std::min(t_max, probe)) - pos_des;
+          if (cand.head<2>().norm() >= 0.15)
+          {
+            direction = cand;
+            break;
+          }
+          if (cand.head<2>().norm() > direction.head<2>().norm())
+            direction = cand;
+        }
+      }
       if (direction.head<2>().squaredNorm() >= 1e-4)
         return std::atan2(direction.y(), direction.x());
     }
     Eigen::Vector3d direction = traj_[1].evaluateDeBoorT(t_cur);
     if (direction.head<2>().squaredNorm() < 1e-4)
     {
-      const double t_probe = std::min(traj_duration_, t_cur + 0.15);
+      const double t_probe = std::min(traj_duration_, t_cur + 0.35);
       direction = traj_[0].evaluateDeBoorT(t_probe) - pos_des;
     }
     return direction.head<2>().squaredNorm() < 1e-4
@@ -235,18 +262,15 @@ private:
 
     double desired_yaw = estimateDesiredYaw(t_eval, pos_des);
     if (m20_tracking_) {
-      // Use cross-track error to steer back to the spline. Small body-y
-      // corrections alone are suppressed by the M20 lateral dead zone.
-      const double cross = -std::sin(desired_yaw) * pre_pos_error.x()
-                          + std::cos(desired_yaw) * pre_pos_error.y();
-      // Going up, steer parallel to the riser normal first. A fast
-      // recentering turn off a landing swings a front corner into the next
-      // step. On descent keep normal centering authority to avoid
-      // carrying a lateral offset all the way to the bottom wall.
-      const Eigen::Vector3d tangent = traj_[1].evaluateDeBoorT(t_eval);
-      const double slope = tangent.z() / std::max(0.08, tangent.head<2>().norm());
-      const double recovery = cross_track_recovery_ + std::clamp((slope - 0.10) / 0.25, 0., 1.);
-      desired_yaw += std::clamp(std::atan2(cross, recovery), -max_cross_track_yaw_, max_cross_track_yaw_);
+      // 原地对准阶段（aligning_=true）不叠加 cross_track 航向偏置，避免重心微移把目标角带偏打转
+      if (!aligning_) {
+        const double cross = -std::sin(desired_yaw) * pre_pos_error.x()
+                            + std::cos(desired_yaw) * pre_pos_error.y();
+        const Eigen::Vector3d tangent = traj_[1].evaluateDeBoorT(t_eval);
+        const double slope = tangent.z() / std::max(0.08, tangent.head<2>().norm());
+        const double recovery = cross_track_recovery_ + std::clamp((slope - 0.10) / 0.25, 0., 1.);
+        desired_yaw += std::clamp(std::atan2(cross, recovery), -max_cross_track_yaw_, max_cross_track_yaw_);
+      }
       if (traj_duration_ - t_eval < 0.25 && pre_pos_error.norm() > finish_dist_)
       {
         // Only point toward pos_des if it is still AHEAD of the robot; never snap 180 deg backward!
@@ -257,7 +281,14 @@ private:
     }
     const double yaw_err_fwd = normalizeAngle(desired_yaw - odom_yaw_);
     double yaw_error = yaw_err_fwd;
-    if (allow_reverse_)
+    const bool eff_allow_reverse = allow_reverse_ || reverse_return_mode_;
+    if (reverse_return_mode_)
+    {
+      // 屁股变头模式：直接以车尾对准行进方向（不原地掉头 180°）
+      reverse_driving_ = true;
+      yaw_error = normalizeAngle(desired_yaw + M_PI - odom_yaw_);
+    }
+    else if (allow_reverse_)
     {
       const double yaw_err_rev = normalizeAngle(desired_yaw + M_PI - odom_yaw_);
       if (!reverse_driving_ && std::abs(yaw_err_fwd) > reverse_enter_angle_)
@@ -272,6 +303,10 @@ private:
       {
         yaw_error = yaw_err_rev;
       }
+    }
+    else
+    {
+      reverse_driving_ = false;
     }
     // At speed, the slow heading loop can accumulate several centimetres
     // of lateral error before it crosses the M20 yaw command dead zone.
@@ -333,7 +368,7 @@ private:
     pos_des = traj_[0].evaluateDeBoorT(exec_time_);
     const Eigen::Vector3d vel_des = traj_[1].evaluateDeBoorT(exec_time_);
     const Eigen::Vector2d pos_error(pos_des.x() - odom_pos_.x(), pos_des.y() - odom_pos_.y());
-    const double eff_max_vx = (allow_reverse_ && reverse_driving_) ? max_vx_reverse_ : max_vx_;
+    const double eff_max_vx = (eff_allow_reverse && reverse_driving_) ? max_vx_reverse_ : max_vx_;
     const Eigen::Vector2d vel_world = clampNorm(
         Eigen::Vector2d(vel_des.x(), vel_des.y()) + kp_pos_ * pos_error,
         std::max(eff_max_vx, max_vy_));
@@ -343,7 +378,8 @@ private:
     command.linear.x = std::clamp(c * vel_world.x() + s * vel_world.y(), -eff_max_vx, max_vx_);
     command.linear.y = std::clamp(-s * vel_world.x() + c * vel_world.y(), -max_vy_, max_vy_);
     if (m20_tracking_) {
-      if (!allow_reverse_) command.linear.x = std::max(0.0, command.linear.x);
+      if (!eff_allow_reverse) command.linear.x = std::max(0.0, command.linear.x);
+      else if (reverse_return_mode_) command.linear.x = std::min(0.0, command.linear.x);
       // Reduce forward speed during alignment, before switching to pure spin.
       const double turn_fraction = std::min(1.0, std::abs(yaw_error) / std::max(0.01, heading_error_threshold_));
       // On a fast uphill spline the bridge discards tiny yaw/lateral
@@ -372,12 +408,14 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::TimerBase::SharedPtr cmd_timer_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr hold_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr reverse_return_sub_;
   bool boost_heading_{false};
   bool fast_ascent_{false};
   bool lag_paused_{false}, m20_tracking_{false}, aligning_{false}, bridge_hold_{false};
   bool receive_traj_{false};
   bool have_odom_{false};
   bool allow_reverse_{false};
+  bool reverse_return_mode_{false};
   bool reverse_driving_{false};
   std::vector<UniformBspline> traj_;
   double traj_duration_{0.0};

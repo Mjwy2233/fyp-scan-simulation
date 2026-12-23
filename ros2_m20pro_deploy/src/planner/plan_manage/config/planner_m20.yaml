@@ -16,7 +16,7 @@ scan_planner_node:
     fsm.stop_at_corners: false    # 保持连续过弯（轻微提前转弯，不强制到点刹停）
     fsm.goal_tolerance: 0.60      # 到达航点/终点判定放宽至 0.60 m 内即算到达
     fsm.stop_before_replan: true
-    fsm.collision_replan_sec: 2.0  # 预计两秒内碰撞即从实测位置重新规划
+    fsm.collision_replan_sec: 3.2  # 0.8 m/s 下约 2.5m 外识别到障碍即提前重算绕行，不再逼近面前才急停
     fsm.emergency_time: 1.0        # 更近时先制动，停稳后再重算
     # Limit local deviations from the requested polyline, including virtual vertical bypasses.
     fsm.max_detour_xy: 0.85
@@ -26,9 +26,9 @@ scan_planner_node:
     fsm.fail_safe: true
     # 收紧连续重规划失败计数（原版 1000 过于宽松）
     fsm.max_replan_fail_count: 50
-    # 缩短周期性重规划触发距离 (0.35m) 与前瞻 (1.8m)：拐弯紧致不提前大绕弯，同时保持 >2s 避障余量
+    # 避障前瞻 3.0m（配合弯道弦线收敛防外摆）：提前 2.5~3.0m 看见障碍即平滑绕行
     fsm.thresh_replan: 0.35
-    fsm.planning_horizon: 1.8
+    fsm.planning_horizon: 3.0
     # Nominal 3-D path speed (单档恒定 0.80 m/s)
     fsm.grade_speed: 0.80
 
@@ -51,13 +51,12 @@ scan_planner_node:
     # M20 站立时机身 base_link 原点离地高度 (m)：stair_new2 实测 1F 地面 z=-0.492 m，与楼梯参考高 0.50 m 对齐
     grid_map.body_height: 0.50
 
-    # 滑动窗口尺寸紧凑化为 6x6x3.6 m（120x120x72 = 1.04M 体素，相比 8x8x5m 减少 2.5 倍遍历开销），
-    # 覆盖 ±3.0m XY (> 2.4m 前瞻) 与 ±1.8m Z (满足 37° 楼梯前瞻)，显著降低 RK3588 单线程避障延迟
-    grid_map.sliding_map_size_x: 6.0
-    grid_map.sliding_map_size_y: 6.0
+    # 滑动窗口扩展至 7.2x7.2x3.6 m（半径 3.6m），完整覆盖 3.0m 避障前瞻
+    grid_map.sliding_map_size_x: 7.2
+    grid_map.sliding_map_size_y: 7.2
     grid_map.sliding_map_size_z: 3.6
-    grid_map.local_update_range_x: 3.0
-    grid_map.local_update_range_y: 3.0
+    grid_map.local_update_range_x: 3.6
+    grid_map.local_update_range_y: 3.6
     grid_map.local_update_range_z: 1.8
 
     # 台阶垂直膨胀参数（z_up=0.10 配合 body_height=0.50 确保双圆柱前沿 0.52m 在 <=37° 楼梯不误撞上一级踏面）
@@ -77,6 +76,6 @@ scan_planner_node:
     manager.max_vel: 0.80
     manager.max_acc: 0.70
     manager.feasibility_tolerance: 0.25
-    manager.planning_horizon: 1.8
+    manager.planning_horizon: 3.0
     optimization.max_vel: 0.80
     optimization.max_acc: 0.70

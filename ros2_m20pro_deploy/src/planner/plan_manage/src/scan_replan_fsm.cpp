@@ -1031,6 +1031,15 @@ namespace scan_planner
         start_vel_ = odom_vel_;
         const double limit = planner_manager_->pp_.max_vel_;
         if (!start_vel_.allFinite()) start_vel_.setZero();
+        if (flat_follow_odom_z_) start_vel_.z() = 0.0;
+        // 静止/刹停微漂或反向回弹速度直接归零，避免多项式起手先倒走导致原地 180° 绕圈
+        if (start_vel_.head<2>().norm() < 0.12) {
+          start_vel_.setZero();
+        } else if (ordered_route_ && route_.remaining() > 0.10) {
+          const Eigen::Vector2d fwd = (route_.ahead(std::min(1.0, route_.remaining())) - odom_pos_).head<2>();
+          if (fwd.norm() > 0.10 && start_vel_.head<2>().dot(fwd.normalized()) < 0.0)
+            start_vel_.setZero();
+        }
         if (start_vel_.norm() > limit) start_vel_ = start_vel_.normalized() * limit;
         start_acc_.setZero();
       }
@@ -1085,6 +1094,19 @@ namespace scan_planner
     start_acc_.setZero();
     if (ordered_route_)
     {
+      if (!start_vel_.allFinite()) start_vel_.setZero();
+      if (flat_follow_odom_z_) start_vel_.z() = 0.0;
+      // 起步静止微漂 (<0.12 m/s) 或反向速度直接清零，杜绝首段 B 样条倒钩引发原地打转
+      if (start_vel_.head<2>().norm() < 0.12)
+      {
+        start_vel_.setZero();
+      }
+      else if (route_.remaining() > 0.10)
+      {
+        const Eigen::Vector2d fwd = (route_.ahead(std::min(1.0, route_.remaining())) - odom_pos_).head<2>();
+        if (fwd.norm() > 0.10 && start_vel_.head<2>().dot(fwd.normalized()) < 0.0)
+          start_vel_.setZero();
+      }
       if (start_vel_.norm() > planner_manager_->pp_.max_vel_)
         start_vel_ = start_vel_.normalized() * planner_manager_->pp_.max_vel_;
       return;

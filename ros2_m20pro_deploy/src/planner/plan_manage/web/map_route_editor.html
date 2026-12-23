@@ -1288,6 +1288,75 @@
         </div>
       </section>
 
+      <!-- Card 1.3: 🔋 自动回充、原厂对准充电与导航模式 -->
+      <section id="chargeMissionCard" class="card side-card" style="border-color:#BAE6FD;">
+        <div class="sc-hdr">
+          <div class="sc-title">🔋 自动回充与模式 <span>(AUTO CHARGE)</span></div>
+          <span id="chargeStatePill" style="font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:999px;background:#F1F5F9;color:#475569;">检测中...</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;margin-bottom:6px;gap:6px;flex-wrap:wrap;">
+          <span id="chargeCtrlModeBadge" style="padding:2px 7px;border-radius:6px;background:#EFF6FF;color:#1D4ED8;font-weight:700;">模式: --</span>
+          <span id="chargeBatteryBadge" style="padding:2px 7px;border-radius:6px;background:#F0FDF4;color:#15803D;font-weight:700;">电量: --</span>
+        </div>
+        <div id="chargeMissionMsg" style="font-size:11.5px;color:#475569;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:7px 9px;line-height:1.45;">
+          默认充电桩 (8.51, -4.18, 71.8°) · 初始重定位 (8.50, -3.90, 71.8°)。回充到位后自动闭环对齐朝向再进桩。
+        </div>
+        <div style="display:flex;gap:6px;margin-top:8px;">
+          <button id="btnAutoCharge" class="btn btn-primary" style="flex:1.2;font-size:12px;padding:7px 8px;background:#0284C7;" onclick="chargeStartAuto(false)">⚡ 一键回充</button>
+          <button id="btnDirectDock" class="btn btn-xs" style="flex:1;border-color:#7DD3FC;color:#0369A1;background:#F0F9FF;" onclick="chargeStartAuto(true)">🎯 原地对准充电</button>
+        </div>
+        <div style="display:flex;gap:6px;margin-top:6px;">
+          <button class="btn btn-xs" style="flex:1;border-color:#86EFAC;color:#15803D;background:#F0FDF4;" onclick="chargeUndockStand()">🧍 离桩站立+导航</button>
+          <button class="btn btn-xs" style="flex:0.85;border-color:#93C5FD;color:#1D4ED8;background:#EFF6FF;" onclick="chargeSwitchNavMode(1)">🧭 切导航模式</button>
+          <button class="btn btn-xs" style="flex:0.65;" onclick="chargeCancel()">取消</button>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-top:7px;font-size:11.5px;color:#334155;">
+          <label style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" id="chkAutoChargeAfterPatrol" checked onchange="saveChargeAutoToggle()" style="accent-color:#0284C7;" />
+            <span>巡检完成后自动回充</span>
+          </label>
+          <button class="btn btn-xs" style="padding:2px 6px;font-size:10.5px;" onclick="chargeSetDockHere()">📍 设为当前位姿</button>
+        </div>
+        <div style="display:flex;gap:4px;margin-top:5px;align-items:center;font-size:11px;color:#64748B;">
+          <span>桩X</span><input id="dockXInput" type="number" step="0.05" value="8.51" style="width:54px;font-size:11px;padding:2px 4px;border:1px solid #CBD5E1;border-radius:5px;" />
+          <span>Y</span><input id="dockYInput" type="number" step="0.05" value="-4.18" style="width:54px;font-size:11px;padding:2px 4px;border:1px solid #CBD5E1;border-radius:5px;" />
+          <span>Yaw°</span><input id="dockYawInput" type="number" step="0.5" value="71.8" style="width:46px;font-size:11px;padding:2px 4px;border:1px solid #CBD5E1;border-radius:5px;" />
+          <button class="btn btn-xs" style="padding:2px 5px;" onclick="saveDockPoseManual()">存</button>
+          <button class="btn btn-xs" style="padding:2px 5px;border-color:#93C5FD;color:#1D4ED8;" onclick="chargeRelocDock()" title="按充电桩初始位姿 (8.50,-3.90,71.8°) 重新初始化定位">重定位</button>
+        </div>
+      </section>
+
+      <!-- Card 1.5: 🔥 火源接管、灭火抵近与原路返航 -->
+      <section id="fireMissionCard" class="card side-card" style="border-color:#FECACA;">
+        <div class="sc-hdr">
+          <div class="sc-title">🔥 火源灭火与返航 <span>(FIRE MISSION)</span></div>
+          <span id="fireStatePill" style="font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:999px;background:#F1F5F9;color:#475569;">待机监控</span>
+        </div>
+        <div id="fireMissionMsg" style="font-size:11.5px;color:#475569;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:7px 9px;line-height:1.45;">
+          巡检期间自动监听 Orin (UDP :9100 / HTTP / ROS2) 火源告警；发现火源后立即中止剩余航点，避障前往火源前 1.8m。
+        </div>
+        <div style="display:flex;justify-content:space-between;font-size:11px;color:#64748B;margin-top:6px;">
+          <span id="fireVisitedInfo">已通过: --</span>
+          <span id="fireFlipInfo">换向码: 未设置</span>
+        </div>
+        <div style="display:flex;gap:6px;margin-top:8px;">
+          <button id="btnSimFire" class="btn btn-xs" style="flex:1;border-color:#FCA5A5;color:#B91C1C;background:#FEF2F2;" onclick="toggleSimFireTool()">🔥 点图模拟火源</button>
+          <button class="btn btn-xs" style="flex:1;" onclick="fireMarkExtinguished()">✅ 灭火完成</button>
+        </div>
+        <div style="display:flex;gap:6px;margin-top:6px;">
+          <button id="btnFireReturn" class="btn btn-primary" style="flex:1.6;font-size:12px;padding:7px 8px;background:#D97706;" onclick="fireTriggerReturn()">🔄 屁股变头返航充电(解除火警)</button>
+          <button class="btn btn-xs" style="flex:0.8;" onclick="fireClearAlarm()">解除火警</button>
+        </div>
+        <div style="display:flex;gap:4px;margin-top:6px;align-items:center;">
+          <select id="fireFlipChannelSel" style="font-size:11px;padding:3px 4px;border:1px solid #CBD5E1;border-radius:6px;background:#fff;">
+            <option value="gait">/GAIT</option>
+            <option value="motion_state">/MOTION_STATE</option>
+          </select>
+          <input id="fireFlipCodeInput" type="text" placeholder="原厂换向码如 0x...." style="flex:1;min-width:0;font-size:11px;padding:3px 6px;border:1px solid #CBD5E1;border-radius:6px;" />
+          <button class="btn btn-xs" onclick="saveFireFlipConfig()">保存码</button>
+        </div>
+      </section>
+
       <!-- Card 2: 路径点选择 (WAYPOINT SELECTION) -->
       <section class="card side-card">
         <div class="sc-hdr">
@@ -3054,14 +3123,23 @@ async function onPrimaryExecute() {
           return await resumeRemainingRoute();
         }
       }
-      showToast(`正在下发 ${state.waypoints.length} 个航点至 /initial_path ...`);
+      showToast(`正在准备并下发 ${state.waypoints.length} 个航点（若在充电桩上将自动站起离桩并切入导航模式）...`);
+      const patrolPts = [];
+      (state.floorPathOrder || []).forEach(fid => {
+        (state.floorPaths[fid] || []).forEach(p => patrolPts.push([p[0], p[1], p[2]]));
+      });
       const res = await apiPost("/api/publish_path", {
         waypoints: state.waypoints,
+        patrol_waypoints: patrolPts,
         view_mode: state.sliceViewMode,
         body_lo: state.bodySliceLo,
         body_hi: state.bodySliceHi,
       });
       if (!res || !res.ok) return showToast((res && res.error) || "下发实机失败", true);
+      if (res.replanned_waypoints && res.replanned_waypoints.length >= 2) {
+        state.waypoints = res.replanned_waypoints;
+        drawMap();
+      }
       armAutoRetryMission();
       const warnStr = (res.warnings && res.warnings.length) ? ` ⚠ ${res.warnings.join("；")}` : "";
       showToast(`已下发 ${res.published_points} 个航点至 /initial_path (订阅=${res.subscribers})${warnStr}`, !!(res.warnings && res.warnings.length));
@@ -3139,6 +3217,24 @@ function onToggleAutoRetry(checked) {
 
 function maybeScheduleAutoRetry(src, bs, estop) {
   if (state.runMode !== "real" || !state.online) return;
+  // 任何火源接管或自动回充/退桩期间均禁止前端巡检自动重试，防止覆盖灭火或回充路径
+  const fmSt = (state.fireMission && state.fireMission.state) || "IDLE";
+  if (fmSt !== "IDLE" && fmSt !== "RETURNED") {
+    if (autoRetryState.timer) cancelAutoRetry(false);
+    return;
+  }
+  const cm = state.chargeMission || {};
+  if (cm.manual_override || (cm.aos && cm.aos.online && cm.aos.control_mode === 0)) {
+    if (autoRetryState.timer) cancelAutoRetry(false);
+    autoRetryState.lastPublishMs = Date.now();
+    autoRetryState.guardBlockedSinceMs = 0;
+    updateAutoRetryBadge("遥控接管中(切回导航自动续跑)", true);
+    return;
+  }
+  if (cm.active || cm.state === "CHARGING" || cm.state === "DOCKING" || cm.state === "UNDOCKING" || cm.state === "RETURNING_TO_DOCK" || cm.state === "ALIGNING_YAW") {
+    if (autoRetryState.timer) cancelAutoRetry(false);
+    return;
+  }
   if (estop) {
     if (autoRetryState.activeMission || autoRetryState.timer) cancelAutoRetry(true);
     return;
@@ -3328,8 +3424,14 @@ async function resumeRemainingRoute(opts = {}) {
       return;
     }
 
+    const patrolPts = [];
+    (state.floorPathOrder || []).forEach(fidKey => {
+      (state.floorPaths[fidKey] || []).forEach(p => patrolPts.push([p[0], p[1], p[2]]));
+    });
     const res = await apiPost("/api/publish_path", {
       waypoints: state.waypoints,
+      patrol_waypoints: patrolPts,
+      is_auto_retry: isAutoRetry,
       view_mode: state.sliceViewMode,
       body_lo: state.bodySliceLo,
       body_hi: state.bodySliceHi,
@@ -4076,6 +4178,174 @@ function drawMap() {
     mapCtx.beginPath(); mapCtx.roundRect(sx + 16, sy - 10, tw, 20, 5); mapCtx.fill(); mapCtx.stroke();
     mapCtx.fillStyle = "#B91C1C";
     mapCtx.fillText(lbl, sx + 22, sy + 3.5);
+    mapCtx.restore();
+  }
+
+  // 8.62) 🔋 充电桩标记 (8.49, -4.16) 与自动回充路径预览
+  if (state.chargeMission && state.chargeMission.dock_pose) {
+    const cm = state.chargeMission;
+    const dp = cm.dock_pose;
+    const [dx, dy] = worldToScreen(dp.x, dp.y);
+    mapCtx.save();
+    if (cm.active_dock_path && cm.active_dock_path.length >= 2) {
+      mapCtx.strokeStyle = "#0284C7";
+      mapCtx.lineWidth = 3.2;
+      mapCtx.setLineDash([7, 4]);
+      mapCtx.beginPath();
+      cm.active_dock_path.forEach((p, idx) => {
+        const [px, py] = worldToScreen(p[0], p[1]);
+        if (idx === 0) mapCtx.moveTo(px, py);
+        else mapCtx.lineTo(px, py);
+      });
+      mapCtx.stroke();
+      mapCtx.setLineDash([]);
+    }
+    // 充电桩底座圆圈与朝向箭头
+    mapCtx.fillStyle = (cm.state === "CHARGING") ? "rgba(34,197,94,0.22)" : "rgba(2,132,199,0.18)";
+    mapCtx.strokeStyle = (cm.state === "CHARGING") ? "#16A34A" : "#0284C7";
+    mapCtx.lineWidth = 2.2;
+    mapCtx.beginPath(); mapCtx.arc(dx, dy, 12, 0, Math.PI * 2); mapCtx.fill(); mapCtx.stroke();
+    const dyaw = Number(dp.yaw ?? 1.326);
+    const [ax, ay] = worldToScreen(dp.x + 0.55 * Math.cos(dyaw), dp.y + 0.55 * Math.sin(dyaw));
+    mapCtx.beginPath(); mapCtx.moveTo(dx, dy); mapCtx.lineTo(ax, ay); mapCtx.stroke();
+    mapCtx.font = "bold 12px sans-serif";
+    mapCtx.textAlign = "center"; mapCtx.textBaseline = "middle";
+    mapCtx.fillStyle = (cm.state === "CHARGING") ? "#15803D" : "#0369A1";
+    mapCtx.fillText("⚡", dx, dy + 0.5);
+    mapCtx.textAlign = "left";
+    mapCtx.font = "bold 10.5px sans-serif";
+    const dLbl = `充电桩 (${dp.x.toFixed(2)}, ${dp.y.toFixed(2)})`;
+    const dtw = mapCtx.measureText(dLbl).width + 10;
+    mapCtx.fillStyle = "rgba(240,249,255,0.92)";
+    mapCtx.strokeStyle = "#38BDF8";
+    mapCtx.lineWidth = 1;
+    mapCtx.beginPath(); mapCtx.roundRect(dx + 14, dy - 9, dtw, 18, 4); mapCtx.fill(); mapCtx.stroke();
+    mapCtx.fillStyle = "#0369A1";
+    mapCtx.fillText(dLbl, dx + 19, dy + 0.5);
+    mapCtx.restore();
+  }
+
+  // 8.65) 🔥 火源火苗图标、1.2m 灭火抵近点与原路返航预览
+  if (state.fireMission && state.fireMission.fire_world) {
+    const fm = state.fireMission;
+    const fw = fm.fire_world;
+    const sw = fm.standoff_world;
+    const [fx, fy] = worldToScreen(fw.x, fw.y);
+    const pulse = 0.5 + 0.5 * Math.sin(Date.now() * 0.008);
+
+    mapCtx.save();
+    // 当前正在执行的赴火/返航避障路径（高亮粗红橙实线）
+    if (fm.active_fire_path && fm.active_fire_path.length >= 2) {
+      mapCtx.strokeStyle = (fm.state === "RETURNING") ? "#7C3AED" : "#DC2626";
+      mapCtx.lineWidth = 3.6;
+      mapCtx.beginPath();
+      fm.active_fire_path.forEach((p, idx) => {
+        const [apx, apy] = worldToScreen(p[0], p[1]);
+        if (idx === 0) mapCtx.moveTo(apx, apy);
+        else mapCtx.lineTo(apx, apy);
+      });
+      mapCtx.stroke();
+    }
+    // 返航路径预览 (WP4 -> WP1)
+    if (fm.return_waypoints && fm.return_waypoints.length > 0) {
+      mapCtx.strokeStyle = "rgba(124, 58, 237, 0.75)";
+      mapCtx.lineWidth = 2.4;
+      mapCtx.setLineDash([6, 4]);
+      mapCtx.beginPath();
+      if (sw) {
+        const [sx0, sy0] = worldToScreen(sw.x, sw.y);
+        mapCtx.moveTo(sx0, sy0);
+      }
+      fm.return_waypoints.forEach((p, idx) => {
+        const [rxp, ryp] = worldToScreen(p[0], p[1]);
+        if (idx === 0 && !sw) mapCtx.moveTo(rxp, ryp);
+        else mapCtx.lineTo(rxp, ryp);
+      });
+      mapCtx.stroke();
+      mapCtx.setLineDash([]);
+    }
+
+    // 1.2m 灭火抵近点标记与指向火源虚线
+    if (sw) {
+      const [sx, sy] = worldToScreen(sw.x, sw.y);
+      mapCtx.strokeStyle = "#EF4444";
+      mapCtx.lineWidth = 2.2;
+      mapCtx.setLineDash([5, 4]);
+      mapCtx.beginPath();
+      mapCtx.moveTo(sx, sy);
+      mapCtx.lineTo(fx, fy);
+      mapCtx.stroke();
+      mapCtx.setLineDash([]);
+
+      mapCtx.fillStyle = "#DC2626";
+      mapCtx.strokeStyle = "#FFFFFF";
+      mapCtx.lineWidth = 2;
+      mapCtx.beginPath();
+      mapCtx.arc(sx, sy, 6.5, 0, Math.PI * 2);
+      mapCtx.fill();
+      mapCtx.stroke();
+
+      const sLbl = `灭火点 (${(fm.standoff_m || 1.2).toFixed(1)}m)`;
+      mapCtx.font = "700 10.5px 'Microsoft YaHei', sans-serif";
+      const stw = mapCtx.measureText(sLbl).width + 10;
+      mapCtx.fillStyle = "rgba(254, 242, 242, 0.95)";
+      mapCtx.strokeStyle = "#EF4444";
+      mapCtx.lineWidth = 1.1;
+      mapCtx.beginPath();
+      mapCtx.roundRect(sx - stw / 2, sy + 10, stw, 18, 5);
+      mapCtx.fill();
+      mapCtx.stroke();
+      mapCtx.fillStyle = "#991B1B";
+      mapCtx.textAlign = "center";
+      mapCtx.fillText(sLbl, sx, sy + 22.5);
+    }
+
+    // 脉冲红色警戒光环
+    mapCtx.fillStyle = `rgba(239, 68, 68, ${0.18 + 0.22 * pulse})`;
+    mapCtx.strokeStyle = `rgba(220, 38, 38, ${0.65 + 0.35 * pulse})`;
+    mapCtx.lineWidth = 2.5;
+    mapCtx.beginPath();
+    mapCtx.arc(fx, fy, 17 + 8 * pulse, 0, Math.PI * 2);
+    mapCtx.fill();
+    mapCtx.stroke();
+
+    // 绘制矢量火苗图标（外焰赤红 + 内焰金黄）
+    mapCtx.translate(fx, fy);
+    mapCtx.beginPath();
+    mapCtx.moveTo(0, -17);
+    mapCtx.bezierCurveTo(10, -8, 13, 3, 7, 11);
+    mapCtx.bezierCurveTo(4, 15, -4, 15, -7, 11);
+    mapCtx.bezierCurveTo(-13, 3, -10, -8, 0, -17);
+    mapCtx.closePath();
+    mapCtx.fillStyle = "#EF4444";
+    mapCtx.fill();
+    mapCtx.lineWidth = 1.6;
+    mapCtx.strokeStyle = "#FFFFFF";
+    mapCtx.stroke();
+
+    mapCtx.beginPath();
+    mapCtx.moveTo(0, -8);
+    mapCtx.bezierCurveTo(5, -2, 6, 5, 3, 9);
+    mapCtx.bezierCurveTo(1, 11, -1, 11, -3, 9);
+    mapCtx.bezierCurveTo(-6, 5, -5, -2, 0, -8);
+    mapCtx.closePath();
+    mapCtx.fillStyle = "#FDE047";
+    mapCtx.fill();
+
+    // 火源坐标标签
+    const fLbl = `🔥 火源 (${fw.x.toFixed(2)}, ${fw.y.toFixed(2)})`;
+    mapCtx.font = "700 11px 'Microsoft YaHei', Consolas, monospace";
+    const ftw = mapCtx.measureText(fLbl).width + 12;
+    mapCtx.fillStyle = "#B91C1C";
+    mapCtx.strokeStyle = "#FEF08A";
+    mapCtx.lineWidth = 1.4;
+    mapCtx.beginPath();
+    mapCtx.roundRect(-ftw / 2, -39, ftw, 19, 6);
+    mapCtx.fill();
+    mapCtx.stroke();
+    mapCtx.fillStyle = "#FFFFFF";
+    mapCtx.textAlign = "center";
+    mapCtx.fillText(fLbl, 0, -26);
     mapCtx.restore();
   }
 
@@ -5193,6 +5463,33 @@ async function handleCanvasClick(wx, wy) {
   const flatZ = layer.kind === "floor" ? layer.z_floor : null;
   const snap = evaluateMagneticSnap(wx, wy);
 
+  if (state.tool === "sim_fire") {
+    const px = Number(wx.toFixed(3));
+    const py = Number(wy.toFixed(3));
+    const fid = layer.kind === "floor" ? layer.id : (state.floors[0] ? state.floors[0].id : "floor_1");
+    const flObj = floorById(fid);
+    const pz = Number((flObj ? flObj.z_floor : 0.0).toFixed(3));
+    state.tool = "floor_path";
+    const bSim = document.getElementById("btnSimFire");
+    if (bSim) bSim.textContent = "🔥 点图模拟火源";
+    apiPost("/api/fire/alert", {
+      frame: "world",
+      fire_world: { x: px, y: py, z: pz },
+      standoff_m: 1.2,
+      confidence: 0.99,
+      source: "web_sim",
+      force_replan: true,
+    }).then(res => {
+      if (res && res.fire_mission) {
+        state.fireMission = res.fire_mission;
+        updateFireMissionUI();
+        drawMap();
+      }
+      showToast(res && res.ok ? `🔥 已触发火源抵近任务 (${px.toFixed(2)}, ${py.toFixed(2)})` : (`火源下发提示：${(res && res.error) || "未知"}`), !(res && res.ok));
+    });
+    return;
+  }
+
   if (state.tool === "floor_path") {
     const fid = layer.kind === "floor" ? layer.id : (state.floors[0] ? state.floors[0].id : "floor_1");
     const flObj = floorById(fid);
@@ -5357,6 +5654,14 @@ async function refreshStateQuiet() {
       if (hiEl) hiEl.value = state.bodySliceHi.toFixed(2);
     }
   }
+  if (st.fire_mission) {
+    state.fireMission = st.fire_mission;
+    updateFireMissionUI();
+  }
+  if (st.charge_mission) {
+    state.chargeMission = st.charge_mission;
+    updateChargeMissionUI(true);
+  }
   updateRouteList(st.available_routes || []);
   updateTopbarTelemetry();
   updateExecutionUI();
@@ -5376,6 +5681,14 @@ async function pollLiveTick() {
     state.online = !!res.online;
     state.live = res.live || {};
     state.sim = res.sim || {};
+    if (res.fire_mission) {
+      state.fireMission = res.fire_mission;
+      updateFireMissionUI();
+    }
+    if (res.charge_mission) {
+      state.chargeMission = res.charge_mission;
+      updateChargeMissionUI();
+    }
 
     // 记录实机历史拖尾（重定位跳变 > 1.2m 时自动清空旧拖尾，避免画出横跨地图的绿直线）
     if (state.live.robot_pose) {
@@ -5475,6 +5788,14 @@ async function init() {
     document.getElementById("routeFilename").value = `route_${f0}_${fn}.yaml`;
   }
 
+  if (st.fire_mission) {
+    state.fireMission = st.fire_mission;
+    updateFireMissionUI();
+  }
+  if (st.charge_mission) {
+    state.chargeMission = st.charge_mission;
+    updateChargeMissionUI(true);
+  }
   updateRouteList(st.available_routes || []);
   renderFloorUI();
   renderZoneUI();
@@ -5498,6 +5819,284 @@ async function init() {
   // 高频轻量闭环轮询 (~12.5 Hz 仿真流 / 在线 ROS 2 实时遥测)
   setInterval(pollLiveTick, 80);
 }
+
+function toggleSimFireTool() {
+  const b = document.getElementById("btnSimFire");
+  if (state.tool === "sim_fire") {
+    state.tool = "floor_path";
+    if (b) b.textContent = "🔥 点图模拟火源";
+    showToast("已取消点图模拟火源");
+  } else {
+    state.tool = "sim_fire";
+    if (b) b.textContent = "🎯 请点击地图火源位置...";
+    showToast("请在左侧 2D 地图上点击模拟火源位置（将触发火苗、8090 红色闪烁并直奔前 1.8m）");
+  }
+}
+
+async function fireMarkExtinguished() {
+  const res = await apiPost("/api/fire/extinguish_done", { note: "web_manual" });
+  if (res && res.fire_mission) {
+    state.fireMission = res.fire_mission;
+    updateFireMissionUI();
+    drawMap();
+  }
+  showToast("已标记灭火完成，等待人工点击「屁股变头并原路返航」");
+}
+
+async function fireTriggerReturn() {
+  const res = await apiPost("/api/fire/return", {});
+  if (res && res.fire_mission) {
+    state.fireMission = res.fire_mission;
+    updateFireMissionUI();
+    drawMap();
+  }
+  showToast(
+    res && res.ok
+      ? `🔄 已触发原路返航：${res.flip_note || "返航路径已下发"}`
+      : (`返航失败：${(res && res.error) || "请先执行巡检或确认定位"}`),
+    !(res && res.ok)
+  );
+}
+
+async function fireClearAlarm() {
+  const res = await apiPost("/api/fire/clear", {});
+  if (res && res.fire_mission) {
+    state.fireMission = res.fire_mission;
+    updateFireMissionUI();
+    drawMap();
+  }
+  showToast("火警报警已解除");
+}
+
+async function saveFireFlipConfig() {
+  const ch = (document.getElementById("fireFlipChannelSel") || {}).value || "gait";
+  const raw = ((document.getElementById("fireFlipCodeInput") || {}).value || "").trim();
+  if (!raw) return showToast("请输入十六进制或十进制原厂换向码", true);
+  const res = await apiPost("/api/fire/config", {
+    head_tail_flip_channel: ch,
+    head_tail_flip_code: raw,
+  });
+  if (res && res.fire_mission) {
+    state.fireMission = res.fire_mission;
+    updateFireMissionUI();
+  }
+  showToast(res && res.ok ? `已保存换向配置: ${ch} = ${raw}` : "保存失败，请检查格式", !(res && res.ok));
+}
+
+function updateFireMissionUI() {
+  const fm = state.fireMission || {};
+  const pill = document.getElementById("fireStatePill");
+  const msgEl = document.getElementById("fireMissionMsg");
+  const visEl = document.getElementById("fireVisitedInfo");
+  const flipEl = document.getElementById("fireFlipInfo");
+  const card = document.getElementById("fireMissionCard");
+  const btnRet = document.getElementById("btnFireReturn");
+  if (!pill || !msgEl) return;
+
+  const st = fm.state || "IDLE";
+  const mapSt = {
+    IDLE: ["待机监控", "#F1F5F9", "#475569"],
+    COARSE_LOCKING: ["🛑 急停粗定位(2.5s)", "#FEE2E2", "#991B1B"],
+    APPROACHING_FIRE: ["🔥 避障赴火中", "#FEE2E2", "#B91C1C"],
+    REFOCUSING: ["🔍 3.0m精定位(2.5s)", "#FFEDD5", "#9A3412"],
+    ARRIVED_FIRE: ["🎯 已抵灭火位", "#FEF3C7", "#92400E"],
+    EXTINGUISHED_WAIT_RETURN: ["✅ 灭火完·待返航", "#DCFCE7", "#166534"],
+    RETURNING: ["🔄 屁股变头返航", "#EDE9FE", "#5B21B6"],
+    RETURNED: ["✓ 返航完成", "#D1FAE5", "#065F46"],
+  };
+  const [label, bg, fg] = mapSt[st] || mapSt.IDLE;
+  const armed = fm.fire_detection_armed !== false;
+  if (!armed && (st === "IDLE" || st === "RETURNED")) {
+    pill.textContent = "🔇 火警已屏蔽(点开始执行恢复)";
+    pill.style.background = "#E2E8F0";
+    pill.style.color = "#475569";
+  } else {
+    pill.textContent = label;
+    pill.style.background = bg;
+    pill.style.color = fg;
+  }
+  msgEl.textContent = fm.message || "巡检期间自动监听 Orin (UDP :9100 / HTTP / ROS2) 火源告警。";
+
+  if (visEl) {
+    const retN = (fm.return_waypoints && fm.return_waypoints.length) || 0;
+    visEl.textContent = retN > 0
+      ? `返航锁定: ${retN} 点 (${fm.visited_label || ""})`
+      : `已通过: ${fm.visited_label || "--"} (共${fm.patrol_count || 0}点)`;
+  }
+  if (flipEl) {
+    flipEl.textContent = `换向码: ${fm.head_tail_flip_code_hex || "未设置"}`;
+  }
+  if (card) {
+    card.style.borderColor = fm.alarm_flashing ? "#EF4444" : "#FECACA";
+    card.style.boxShadow = fm.alarm_flashing ? "0 0 14px rgba(239,68,68,0.35)" : "";
+  }
+  if (btnRet) {
+    btnRet.style.background = (st === "EXTINGUISHED_WAIT_RETURN" || st === "ARRIVED_FIRE") ? "#DC2626" : "#D97706";
+  }
+}
+
+// ==================== 🔋 自动回充与模式控制 ====================
+let _chargeInputsSynced = false;
+function updateChargeMissionUI(forceInputs = false) {
+  const cm = state.chargeMission || {};
+  const aos = cm.aos || {};
+  const pill = document.getElementById("chargeStatePill");
+  const msgEl = document.getElementById("chargeMissionMsg");
+  const modeEl = document.getElementById("chargeCtrlModeBadge");
+  const batEl = document.getElementById("chargeBatteryBadge");
+  const chk = document.getElementById("chkAutoChargeAfterPatrol");
+  if (!pill || !msgEl) return;
+
+  const st = cm.state || "IDLE";
+  const stMap = {
+    IDLE: ["待机", "#F1F5F9", "#475569"],
+    RETURNING_TO_DOCK: ["🔋 导航回桩中", "#E0F2FE", "#0369A1"],
+    ALIGNING_YAW: ["🔄 对齐充电桩朝向", "#FEF9C3", "#854D0E"],
+    DOCKING: ["🎯 反光柱对准进桩", "#FEF3C7", "#92400E"],
+    CHARGING: ["⚡ 充电中", "#DCFCE7", "#166534"],
+    UNDOCKING: ["🧍 离桩站立中", "#EDE9FE", "#5B21B6"],
+    ERROR: ["⚠️ 回充异常", "#FEE2E2", "#B91C1C"],
+  };
+  const [lbl, bg, fg] = stMap[st] || stMap.IDLE;
+  if (cm.manual_override) {
+    pill.textContent = "🕹 遥控常规接管中";
+    pill.style.background = "#FEF3C7";
+    pill.style.color = "#B45309";
+  } else {
+    pill.textContent = lbl;
+    pill.style.background = bg;
+    pill.style.color = fg;
+  }
+  msgEl.textContent = cm.message || "支持一键自动回充与出发自动离桩站立。";
+
+  if (modeEl) {
+    if (aos.online) {
+      modeEl.textContent = `模式: ${aos.control_mode_name || "--"} · ${aos.charge_state_name || ""}`;
+      modeEl.style.background = aos.is_nav_mode ? "#DBEAFE" : "#FEF3C7";
+      modeEl.style.color = aos.is_nav_mode ? "#1D4ED8" : "#B45309";
+    } else {
+      modeEl.textContent = "模式: AOS连接中";
+    }
+  }
+  if (batEl) {
+    if (aos.online && (aos.battery_left != null || aos.battery_right != null)) {
+      const bl = aos.battery_left != null ? `${aos.battery_left}%` : "--";
+      const br = aos.battery_right != null ? `${aos.battery_right}%` : "--";
+      const bolt = aos.is_charging ? "⚡" : "🔋";
+      batEl.textContent = `${bolt} ${bl} / ${br}`;
+      const minB = Math.min(aos.battery_left ?? 100, aos.battery_right ?? 100);
+      batEl.style.background = minB <= 20 ? "#FEE2E2" : "#F0FDF4";
+      batEl.style.color = minB <= 20 ? "#B91C1C" : "#15803D";
+    } else {
+      batEl.textContent = "电量: --";
+    }
+  }
+  if (chk && typeof cm.auto_charge_after_patrol === "boolean") {
+    chk.checked = cm.auto_charge_after_patrol;
+  }
+  if (cm.dock_pose && (forceInputs || !_chargeInputsSynced)) {
+    _chargeInputsSynced = true;
+    const xEl = document.getElementById("dockXInput");
+    const yEl = document.getElementById("dockYInput");
+    const yawEl = document.getElementById("dockYawInput");
+    if (xEl) xEl.value = Number(cm.dock_pose.x).toFixed(2);
+    if (yEl) yEl.value = Number(cm.dock_pose.y).toFixed(2);
+    if (yawEl) yawEl.value = ((Number(cm.dock_pose.yaw ?? 1.2531) * 180) / Math.PI).toFixed(1);
+  }
+}
+
+async function chargeStartAuto(direct) {
+  showToast(direct ? "正在触发原厂反光柱直接对准充电 (Charge=1)..." : "正在规划返回充电桩并自动对准充电...");
+  const res = await apiPost("/api/charge/start", { direct: !!direct });
+  if (res && res.charge_mission) {
+    state.chargeMission = res.charge_mission;
+    updateChargeMissionUI();
+    drawMap();
+  }
+  showToast(res && res.ok ? (direct ? "⚡ 已启动原厂对准进桩充电！" : "🔋 已启动一键自动回充！") : (`回充失败：${(res && res.error) || "未知错误"}`), !(res && res.ok));
+}
+
+async function chargeUndockStand() {
+  showToast("正在执行离桩站立并自动切入导航模式（约 5~20s）...");
+  const res = await apiPost("/api/charge/undock", {});
+  if (res && res.charge_mission) {
+    state.chargeMission = res.charge_mission;
+    updateChargeMissionUI();
+    drawMap();
+  }
+  showToast(res && res.ok ? "✅ 已站立并切入导航模式，可以发车巡检！" : (`离桩/站立失败：${(res && res.error) || "未知错误"}`), !(res && res.ok));
+}
+
+async function chargeSwitchNavMode(mode) {
+  const res = await apiPost("/api/charge/nav_mode", { mode: Number(mode) });
+  if (res && res.ok) {
+    showToast(mode === 1 ? "✅ 已自动切入【导航模式】！" : "已切回常规模式");
+  } else {
+    showToast(`切换模式失败：${(res && res.error) || "AOS 未连通"}`, true);
+  }
+}
+
+async function chargeCancel() {
+  const res = await apiPost("/api/charge/cancel", {});
+  if (res && res.charge_mission) {
+    state.chargeMission = res.charge_mission;
+    updateChargeMissionUI();
+    drawMap();
+  }
+  showToast("⏹ 已取消充电/回充任务");
+}
+
+async function saveChargeAutoToggle() {
+  const chk = document.getElementById("chkAutoChargeAfterPatrol");
+  const res = await apiPost("/api/charge/config", { auto_charge_after_patrol: !!(chk && chk.checked) });
+  if (res && res.charge_mission) {
+    state.chargeMission = res.charge_mission;
+    updateChargeMissionUI();
+  }
+  showToast(chk && chk.checked ? "✅ 已开启：巡检完成后自动回充" : "已关闭巡检后自动回充");
+}
+
+async function chargeSetDockHere() {
+  const res = await apiPost("/api/charge/config", { use_current_pose: true });
+  if (res && res.charge_mission) {
+    state.chargeMission = res.charge_mission;
+    updateChargeMissionUI(true);
+    drawMap();
+  }
+  showToast(res && res.ok ? "📍 已将当前位姿保存为充电桩预备点！" : (`保存失败：${(res && res.error) || "无有效定位"}`), !(res && res.ok));
+}
+
+async function saveDockPoseManual() {
+  const x = parseFloat((document.getElementById("dockXInput") || {}).value);
+  const y = parseFloat((document.getElementById("dockYInput") || {}).value);
+  const yawDeg = parseFloat((document.getElementById("dockYawInput") || {}).value);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return showToast("请输入有效充电桩坐标 X / Y", true);
+  const res = await apiPost("/api/charge/config", { x, y, yaw_deg: Number.isFinite(yawDeg) ? yawDeg : 76 });
+  if (res && res.charge_mission) {
+    state.chargeMission = res.charge_mission;
+    updateChargeMissionUI(true);
+    drawMap();
+  }
+  showToast(res && res.ok ? `已保存充电桩点 (${x.toFixed(2)}, ${y.toFixed(2)}, ${Math.round(yawDeg || 76)}°)` : "保存失败", !(res && res.ok));
+}
+
+async function chargeRelocDock() {
+  showToast("正在按充电桩初始位姿 (8.50, -3.90, 71.8°) 发布重定位...");
+  const res = await apiPost("/api/charge/reloc_dock", {});
+  showToast(
+    res && res.ok
+      ? (res.converged ? "✅ 已按充电桩位姿重定位收敛！" : "已下发充电桩初始位姿，等待定位收敛...")
+      : (`重定位失败：${(res && res.error) || "未知错误"}`),
+    !(res && res.ok)
+  );
+}
+
+// 火苗脉冲动画刷新（仅当存在火源标记时生效）
+setInterval(() => {
+  if (state.fireMission && state.fireMission.fire_world) {
+    drawMap();
+  }
+}, 140);
 
 window.addEventListener("resize", resizeCanvases);
 init();

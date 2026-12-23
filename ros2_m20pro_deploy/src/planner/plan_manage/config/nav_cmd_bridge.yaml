@@ -88,6 +88,11 @@ twist_to_nav_cmd_bridge:
     # 默认安全速度上限（vx <= 0.80 m/s）
     max_vx: 0.80
     max_vy: 0.35
+
+    # M20 原厂头尾切换（屁股变头）参数：填入原厂手册指令码后，点击返航时自动先换向再沿 WP4->WP1 返航
+    head_tail_flip_channel: "gait"   # "gait" (/GAIT) 或 "motion_state" (/MOTION_STATE)
+    head_tail_flip_code: 0           # 待填入 M20 手册换向指令码（例如 0x....）
+    head_tail_flip_hold_sec: 1.5
     max_vyaw: 0.55
 
     # 加速度 / 变化率限制 (m/s^2, rad/s^2)

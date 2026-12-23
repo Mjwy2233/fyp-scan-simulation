@@ -2503,6 +2503,26 @@ class Ros2EditorBridge:
         self._estop_pub = self._node.create_publisher(Bool, editor_estop_topic, path_qos)
         self._last_estop_repub_mono = 0.0
 
+        # 火源接管与返航 ROS 2 接口（发布任务状态/地图系火源位姿/头尾换向触发/驻停锁，订阅火源告警与灭火完成）
+        self._fire_state_pub = self._node.create_publisher(String, "/m20/fire_mission_state", path_qos)
+        self._fire_pose_pub = self._node.create_publisher(PoseStamped, "/m20/fire_target_pose", path_qos)
+        from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
+        self._Twist = Twist
+        self._fire_hold_pub = self._node.create_publisher(Bool, "/m20/fire_hold", path_qos)
+        self._reverse_return_pub = self._node.create_publisher(Bool, "/m20/reverse_return", path_qos)
+        self._charge_yield_pub = self._node.create_publisher(Bool, "/m20/charge_yield", path_qos)
+        self._manual_override_pub = self._node.create_publisher(Bool, "/m20/manual_override", path_qos)
+        self._dock_align_pub = self._node.create_publisher(Twist, "/m20/dock_align_cmd", 1)
+        self._head_tail_flip_pub = self._node.create_publisher(String, "/m20/head_tail_flip", rel_qos)
+        self._fire_alert_cb = None
+        self._fire_ext_done_cb = None
+        self._fire_alert_sub = self._node.create_subscription(
+            String, "/m20/fire_alert", self._on_fire_alert_msg, rel_qos
+        )
+        self._fire_ext_done_sub = self._node.create_subscription(
+            Bool, "/m20/fire_extinguish_done", self._on_fire_ext_done_msg, rel_qos
+        )
+
         self._odom_sub = self._node.create_subscription(
             Odometry, odom_topic, self._on_odom, qos_profile_sensor_data
         )
@@ -2521,6 +2541,78 @@ class Ros2EditorBridge:
 
         self._thread = threading.Thread(target=self._spin_loop, daemon=True)
         self._thread.start()
+
+    def set_fire_callbacks(self, on_alert=None, on_ext_done=None):
+        self._fire_alert_cb = on_alert
+        self._fire_ext_done_cb = on_ext_done
+
+    def _on_fire_alert_msg(self, msg):
+        if self._fire_alert_cb is None:
+            return
+        try:
+            payload = json.loads(msg.data)
+            if isinstance(payload, dict):
+                self._fire_alert_cb(payload)
+        except Exception:
+            pass
+
+    def _on_fire_ext_done_msg(self, msg):
+        if self._fire_ext_done_cb is None:
+            return
+        if bool(getattr(msg, "data", False)):
+            try:
+                self._fire_ext_done_cb("ROS2 /m20/fire_extinguish_done")
+            except Exception:
+                pass
+
+    def publish_fire_mission_state(self, snapshot):
+        msg = self._String()
+        msg.data = json.dumps(snapshot, ensure_ascii=False)
+        self._fire_state_pub.publish(msg)
+
+    def publish_fire_target_pose(self, fire_w, standoff_w):
+        if not standoff_w:
+            return
+        ps = self._PoseStamped()
+        ps.header.frame_id = self.frame_id
+        ps.header.stamp = self._node.get_clock().now().to_msg()
+        ps.pose.position.x = float(standoff_w["x"])
+        ps.pose.position.y = float(standoff_w["y"])
+        ps.pose.position.z = float(standoff_w.get("z", 0.0))
+        yaw = float(standoff_w.get("yaw", 0.0))
+        ps.pose.orientation.z = math.sin(yaw * 0.5)
+        ps.pose.orientation.w = math.cos(yaw * 0.5)
+        self._fire_pose_pub.publish(ps)
+
+    def publish_head_tail_flip(self, channel="gait", code=0):
+        msg = self._String()
+        msg.data = json.dumps({"channel": str(channel), "code": int(code), "ts": round(time.time(), 3)})
+        self._head_tail_flip_pub.publish(msg)
+
+    def publish_fire_hold(self, hold: bool):
+        msg = self._Bool()
+        msg.data = bool(hold)
+        self._fire_hold_pub.publish(msg)
+
+    def publish_reverse_return(self, enabled: bool):
+        msg = self._Bool()
+        msg.data = bool(enabled)
+        self._reverse_return_pub.publish(msg)
+
+    def publish_charge_yield(self, active: bool):
+        msg = self._Bool()
+        msg.data = bool(active)
+        self._charge_yield_pub.publish(msg)
+
+    def publish_manual_override(self, active: bool):
+        msg = self._Bool()
+        msg.data = bool(active)
+        self._manual_override_pub.publish(msg)
+
+    def publish_dock_align_yaw(self, vyaw: float):
+        msg = self._Twist()
+        msg.angular.z = float(vyaw)
+        self._dock_align_pub.publish(msg)
 
     def _spin_loop(self):
         while self._running and self._rclpy.ok():
@@ -2824,6 +2916,70 @@ class EditorAppState:
         self.inflation_design = build_inflation_design_summary()
         self.simulator = ClosedLoopRouteSimulator()
         self._cloud3d_cache = {}
+        self._active_patrol_targets = []
+        self._active_patrol_dense = []
+        self._manual_paused_patrol = False
+        from m20_fire_mission import FireMissionManager
+        self.fire_mission = FireMissionManager(
+            get_live_state_fn=self._get_live_for_fire,
+            plan_and_publish_fn=self.plan_and_publish_fire_targets,
+            stop_nav_fn=self.stop_navigation_at_current_pose,
+            publish_fire_hold_fn=(
+                self.ros_bridge.publish_fire_hold if self.ros_bridge is not None else None
+            ),
+            publish_reverse_return_fn=(
+                self.ros_bridge.publish_reverse_return if self.ros_bridge is not None else None
+            ),
+            publish_mission_state_fn=(
+                self.ros_bridge.publish_fire_mission_state if self.ros_bridge is not None else None
+            ),
+            publish_fire_pose_fn=(
+                self.ros_bridge.publish_fire_target_pose if self.ros_bridge is not None else None
+            ),
+            publish_head_tail_flip_fn=(
+                self.ros_bridge.publish_head_tail_flip if self.ros_bridge is not None else None
+            ),
+            get_dock_pose_fn=lambda: dict(self.charge_mission.dock_pose),
+            on_returned_to_dock_fn=lambda: self.charge_mission.start_auto_charge(
+                direct=False, trigger="fire_return_dock"
+            ),
+            is_manual_override_fn=lambda: bool(self.charge_mission.manual_override_active),
+        )
+        if self.ros_bridge is not None:
+            self.ros_bridge.set_fire_callbacks(
+                on_alert=lambda p: self.fire_mission.on_fire_alert(p, from_udp=False),
+                on_ext_done=lambda n: self.fire_mission.on_extinguish_done(note=n),
+            )
+        from m20_charge_mission import ChargeMissionManager
+        self.charge_mission = ChargeMissionManager(
+            get_live_state_fn=self._get_live_for_fire,
+            plan_and_publish_fn=self.plan_and_publish_fire_targets,
+            stop_nav_fn=self.stop_navigation_at_current_pose,
+            publish_charge_yield_fn=(
+                self.ros_bridge.publish_charge_yield if self.ros_bridge is not None else None
+            ),
+            publish_manual_override_fn=(
+                self.ros_bridge.publish_manual_override if self.ros_bridge is not None else None
+            ),
+            publish_reverse_return_fn=(
+                self.ros_bridge.publish_reverse_return if self.ros_bridge is not None else None
+            ),
+            publish_fire_hold_fn=(
+                self.ros_bridge.publish_fire_hold if self.ros_bridge is not None else None
+            ),
+            publish_dock_align_fn=(
+                self.ros_bridge.publish_dock_align_yaw if self.ros_bridge is not None else None
+            ),
+            publish_initialpose_fn=(
+                (lambda x, y, z, yaw=0.0: self.ros_bridge.publish_initialpose(x, y, z, yaw=yaw, frame_id=self.frame_id))
+                if self.ros_bridge is not None
+                else None
+            ),
+            on_manual_pause_fn=self._on_manual_pause,
+            on_manual_resume_fn=self._on_manual_resume,
+            is_fire_active_fn=lambda: bool(self.fire_mission.snapshot().get("active")),
+            config_path=os.path.join(self.routes_dir, "dock_pose.json"),
+        )
 
         if pcd_path and os.path.isfile(pcd_path):
             self.load_pcd(pcd_path)
@@ -2839,6 +2995,243 @@ class EditorAppState:
             with open(stair_skeleton_path, "r", encoding="utf-8") as handle:
                 parsed = parse_route_yaml_text(handle.read())
                 self.stair_skeleton = parsed["waypoints"]
+
+    def _get_live_for_fire(self):
+        if self.ros_bridge is None:
+            return {"robot_pose": None, "odom_alive": False, "route_status": ""}
+        return self.ros_bridge.get_live_state()
+
+    def record_active_patrol(self, patrol_waypoints, dense_waypoints):
+        """记录当前正在执行的巡检航点，用于遥控器临时切常规模式后再切回导航模式时自动续跑。"""
+        targets = []
+        for p in (patrol_waypoints or []):
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                targets.append([float(p[0]), float(p[1])])
+        if not targets and dense_waypoints:
+            # 无点击序列（如 YAML 路线）：按 ~2.5m 抽样并保留终点
+            prev = None
+            for idx, p in enumerate(dense_waypoints):
+                xy = [float(p[0]), float(p[1])]
+                if idx == len(dense_waypoints) - 1 or prev is None or math.hypot(xy[0] - prev[0], xy[1] - prev[1]) >= 2.5:
+                    targets.append(xy)
+                    prev = xy
+        dense = [[float(p[0]), float(p[1])] for p in (dense_waypoints or []) if len(p) >= 2]
+        with self.lock:
+            self._active_patrol_targets = targets
+            self._active_patrol_dense = dense
+            self._manual_paused_patrol = False
+
+    def clear_active_patrol(self):
+        with self.lock:
+            self._active_patrol_targets = []
+            self._active_patrol_dense = []
+            self._manual_paused_patrol = False
+
+    def _on_manual_pause(self):
+        """遥控器切入常规模式 (ControlUsageMode=0)：记录暂停状态，绝不覆盖遥控器控制权。"""
+        try:
+            self.fire_mission.pause_for_manual()
+        except Exception as exc:
+            print(f"[manual_pause] fire_mission pause err: {exc}", flush=True)
+        live = self._get_live_for_fire()
+        rs = str(live.get("route_status") or "")
+        fire_active = bool(self.fire_mission.snapshot().get("active"))
+        with self.lock:
+            has_targets = len(self._active_patrol_targets) > 0
+            if has_targets and not fire_active and rs != "REACHED":
+                rp = live.get("robot_pose")
+                last_xy = self._active_patrol_targets[-1]
+                dist_end = math.hypot(float(rp["x"]) - last_xy[0], float(rp["y"]) - last_xy[1]) if rp else 99.0
+                if dist_end > 0.65:
+                    self._manual_paused_patrol = True
+                    print(
+                        f"[WEB-ACTION {time.strftime('%H:%M:%S')}] manual_pause: "
+                        f"paused normal patrol ({len(self._active_patrol_targets)} wps, dist_end={dist_end:.2f}m)",
+                        flush=True,
+                    )
+
+    def _on_manual_resume(self):
+        """遥控器从常规模式 (0) 切回导航模式 (1)：自动恢复被暂停的返航或剩余巡检航点。"""
+        try:
+            if self.fire_mission.resume_after_manual():
+                return
+        except Exception as exc:
+            print(f"[manual_resume] fire_mission resume err: {exc}", flush=True)
+
+        with self.lock:
+            if not self._manual_paused_patrol or not self._active_patrol_targets:
+                return
+            targets = [list(p) for p in self._active_patrol_targets]
+            dense = [list(p) for p in self._active_patrol_dense]
+            self._manual_paused_patrol = False
+
+        live = self._get_live_for_fire()
+        if live.get("editor_estop") or (live.get("bridge_status") or {}).get("hard_estop"):
+            print("[manual_resume] estop active, skip auto-resume patrol.", flush=True)
+            return
+        rp = live.get("robot_pose")
+        if not rp or not live.get("odom_alive"):
+            print("[manual_resume] no live odom, skip auto-resume patrol.", flush=True)
+            return
+        rx, ry = float(rp["x"]), float(rp["y"])
+        if math.hypot(targets[-1][0] - rx, targets[-1][1] - ry) <= 0.65:
+            self.clear_active_patrol()
+            print("[manual_resume] already within 0.65m of final patrol waypoint; marked done.", flush=True)
+            return
+
+        # 利用弧长投影剔除机器狗身后的已过航点，仅保留前方未走航点
+        ref_line = dense if len(dense) >= 2 else ([[rx, ry]] + targets)
+        cum_s = [0.0]
+        for i in range(1, len(ref_line)):
+            cum_s.append(cum_s[-1] + math.hypot(ref_line[i][0] - ref_line[i - 1][0], ref_line[i][1] - ref_line[i - 1][1]))
+
+        def _proj_s(px, py):
+            best_d2, best_s = float("inf"), 0.0
+            for i in range(len(ref_line) - 1):
+                ax, ay = ref_line[i]
+                dx, dy = ref_line[i + 1][0] - ax, ref_line[i + 1][1] - ay
+                l2 = dx * dx + dy * dy
+                t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2)) if l2 > 1e-8 else 0.0
+                qx, qy = ax + t * dx, ay + t * dy
+                d2 = (px - qx) ** 2 + (py - qy) ** 2
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_s = cum_s[i] + t * math.sqrt(l2)
+            return best_s
+
+        robot_s = _proj_s(rx, ry)
+        rem = [p for p in targets if _proj_s(p[0], p[1]) > robot_s + 0.50 and math.hypot(p[0] - rx, p[1] - ry) > 0.50]
+        if not rem:
+            rem = [targets[-1]]
+
+        if self.ros_bridge is not None:
+            self.ros_bridge.publish_reverse_return(False)
+            self.ros_bridge.publish_fire_hold(False)
+            time.sleep(0.05)
+        ok, info = self.plan_and_publish_fire_targets(rem, reason="manual_resume_patrol")
+        if ok:
+            with self.lock:
+                self._active_patrol_targets = rem
+                self._active_patrol_dense = [[float(p[0]), float(p[1])] for p in (info.get("waypoints") or [])]
+            self.charge_mission.on_patrol_started(goal_xy=rem[-1])
+            print(
+                f"[WEB-ACTION {time.strftime('%H:%M:%S')}] manual_resume_patrol: "
+                f"resumed {len(rem)} remaining targets -> goal={rem[-1]}",
+                flush=True,
+            )
+        else:
+            print(f"[manual_resume] plan_and_publish failed: {info}", flush=True)
+
+    def stop_navigation_at_current_pose(self):
+        """向规划器下发当前位置原地 2 点路径，立即中止旧巡检并进入 REACHED/WAIT_TARGET。"""
+        if self.ros_bridge is None:
+            return
+        live = self.ros_bridge.get_live_state()
+        rp = live.get("robot_pose")
+        if not rp:
+            return
+        with self.lock:
+            bh = self.body_height
+            fid = self.frame_id
+        gz = round(float(rp["z"]) - bh, 3)
+        pt = [round(float(rp["x"]), 3), round(float(rp["y"]), 3), gz]
+        self.ros_bridge.publish_path([pt, [pt[0] + 0.01, pt[1], gz]], frame_id=fid)
+        print(f"[WEB-ACTION {time.strftime('%H:%M:%S')}] fire_mission(stop_at_standoff): pose={pt}", flush=True)
+
+    def plan_xy_targets_from_pose(self, xy_targets, rp, obs_lo=0.25, obs_hi=0.70):
+        """从给定实时位姿 rp 出发，用 2D A* 依次规划无碰撞路径（用于退桩后直接瞄准首航点出发，不回充电桩顶上）。"""
+        rx, ry, rz = float(rp["x"]), float(rp["y"]), float(rp["z"])
+        with self.lock:
+            cache = self.planning_cache
+            bh = self.body_height
+            floors = list(self.floors)
+        ground_z = rz - bh
+        floor_z = float(floors[0].get("z_floor", ground_z)) if floors else ground_z
+
+        cur_xy = (rx, ry)
+        full_wps = [(round(rx, 3), round(ry, 3), round(ground_z, 3))]
+        for tgt in xy_targets:
+            tx, ty = float(tgt[0]), float(tgt[1])
+            if math.hypot(tx - cur_xy[0], ty - cur_xy[1]) < 0.25:
+                continue
+            grid = None
+            try:
+                grid = _local_floor_grid(
+                    cache, cur_xy, (tx, ty), floor_z, None, 0.10,
+                    padding=3.0, obs_z_lo=float(obs_lo), obs_z_hi=float(obs_hi),
+                )
+            except Exception as exc:
+                print(f"[plan_from_pose] _local_floor_grid fallback: {exc}", flush=True)
+                grid = None
+            seg_xy = None
+            if grid is not None:
+                seg_xy, _err = plan_2d_astar_path(grid, cur_xy, (tx, ty), spacing=0.9)
+            if not seg_xy or len(seg_xy) < 2:
+                d = math.hypot(tx - cur_xy[0], ty - cur_xy[1])
+                n = max(2, int(math.ceil(d / 0.8)))
+                seg_xy = [
+                    (cur_xy[0] + (tx - cur_xy[0]) * k / n, cur_xy[1] + (ty - cur_xy[1]) * k / n)
+                    for k in range(n + 1)
+                ]
+            for px, py in seg_xy[1:]:
+                full_wps.append((round(float(px), 3), round(float(py), 3), round(ground_z, 3)))
+            cur_xy = (full_wps[-1][0], full_wps[-1][1])
+        return full_wps
+
+    def plan_and_publish_fire_targets(self, xy_targets, reason="fire_approach"):
+        """从机器狗当前位姿出发，用 2D A* 依次规划无碰撞路径并直接下发 /initial_path。"""
+        if self.ros_bridge is None:
+            return False, {"error": "离线模式无法下发实机火源/返航路径"}
+        live = self.ros_bridge.get_live_state()
+        rp = live.get("robot_pose")
+        if not rp or not live.get("odom_alive"):
+            return False, {"error": "未获取到有效 /lio/odom 位姿"}
+        rx, ry, rz = float(rp["x"]), float(rp["y"]), float(rp["z"])
+        with self.lock:
+            cache = self.planning_cache
+            bh = self.body_height
+            floors = list(self.floors)
+            fid = self.frame_id
+        ground_z = rz - bh
+        floor_z = float(floors[0].get("z_floor", ground_z)) if floors else ground_z
+        obs_lo, obs_hi = 0.25, 0.70
+
+        cur_xy = (rx, ry)
+        full_wps = [[round(rx, 3), round(ry, 3), round(ground_z, 3)]]
+        for tx, ty in xy_targets:
+            tx, ty = float(tx), float(ty)
+            if math.hypot(tx - cur_xy[0], ty - cur_xy[1]) < 0.25:
+                continue
+            grid = None
+            try:
+                grid = _local_floor_grid(
+                    cache, cur_xy, (tx, ty), floor_z, None, 0.10,
+                    padding=3.0, obs_z_lo=obs_lo, obs_z_hi=obs_hi,
+                )
+            except Exception as exc:
+                print(f"[fire_mission] _local_floor_grid fallback: {exc}", flush=True)
+                grid = None
+            seg_xy = None
+            if grid is not None:
+                seg_xy, _err = plan_2d_astar_path(grid, cur_xy, (tx, ty), spacing=0.9)
+            if not seg_xy or len(seg_xy) < 2:
+                # 若先验图上无法连通（如点云空白区），退化为均匀直连交由实时 3D 避障绕行
+                d = math.hypot(tx - cur_xy[0], ty - cur_xy[1])
+                n = max(2, int(math.ceil(d / 0.8)))
+                seg_xy = [
+                    (cur_xy[0] + (tx - cur_xy[0]) * k / n, cur_xy[1] + (ty - cur_xy[1]) * k / n)
+                    for k in range(n + 1)
+                ]
+            for px, py in seg_xy[1:]:
+                full_wps.append([round(float(px), 3), round(float(py), 3), round(ground_z, 3)])
+            cur_xy = (full_wps[-1][0], full_wps[-1][1])
+
+        if len(full_wps) < 2:
+            return False, {"error": "目标点与当前位置重合，无需移动"}
+        self._sync_zones_to_ros()
+        subs = self.ros_bridge.publish_path(full_wps, frame_id=fid)
+        print(f"[WEB-ACTION {time.strftime('%H:%M:%S')}] fire_mission({reason}): pts={len(full_wps)} subs={subs} goal={full_wps[-1]}", flush=True)
+        return True, {"waypoints": full_wps, "subscribers": subs}
 
     def _discover_data_dirs(self):
         """自动发现运行期与仓库内全部标准 maps/routes 目录（解决 /ws/data/maps 与仓库 data/maps 割裂丢图问题）。"""
@@ -3593,7 +3986,22 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                     live_enriched["local_obs_xy"] = []
                     live_enriched["local_ground_xy"] = []
                 sim_st = app_state.simulator.get_status(points=pts, cache=cache)
-                self._send_json({"ok": True, "online": app_state.ros_bridge is not None, "live": live_enriched, "sim": sim_st})
+                self._send_json({
+                    "ok": True,
+                    "online": app_state.ros_bridge is not None,
+                    "live": live_enriched,
+                    "sim": sim_st,
+                    "fire_mission": app_state.fire_mission.snapshot(),
+                    "charge_mission": app_state.charge_mission.snapshot(),
+                })
+                return
+
+            if parsed.path == "/api/fire/status":
+                self._send_json({"ok": True, "fire_mission": app_state.fire_mission.snapshot()})
+                return
+
+            if parsed.path == "/api/charge/status":
+                self._send_json({"ok": True, "charge_mission": app_state.charge_mission.snapshot()})
                 return
 
             if parsed.path == "/api/maps":
@@ -3806,6 +4214,8 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                         },
                         "live": live_enriched,
                         "sim": app_state.simulator.get_status(points=None),
+                        "fire_mission": app_state.fire_mission.snapshot(),
+                        "charge_mission": app_state.charge_mission.snapshot(),
                     }
                 self._send_json(resp)
                 return
@@ -4360,12 +4770,9 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                         self._send_json({"ok": False, "error": "scan_planner_node 未订阅 /initial_path"},
                                         HTTPStatus.BAD_REQUEST)
                         return
-                    if (not live_now.get("odom_alive") or not live_now.get("robot_pose")
-                            or not live_now.get("bridge_alive") or bs_now.get("guard_reason") != ""
-                            or (not bs_now.get("dryrun") and bs_now.get("motion_state") != 17)):
-                        self._send_json({"ok": False, "error": "请先检查定位、桥接及速度保护状态 "
-                                         + str(bs_now.get("guard_reason", "请更新 GOS 并全量编译") or "")}, HTTPStatus.BAD_REQUEST)
-                        return
+                    guard_reason_now = str(bs_now.get("guard_reason") or "").strip()
+                    # 允许在碰撞保护停车 (guard_reason == "obstacle") 时下发从当前位置重规划的新路线脱困；
+                    # 传感器/定位/急停等故障依然严格拦截（底盘 CollisionGuard 仍实时守护危险方向）。
                     if (live_now.get("editor_estop") or bs_now.get("editor_estop")
                             or bs_now.get("hard_estop") or bs_now.get("soft_estop")):
                         self._audit_log("publish_path", "blocked=estop_active")
@@ -4374,7 +4781,130 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                             HTTPStatus.BAD_REQUEST,
                         )
                         return
+                    is_fire_internal = bool(body.get("is_fire_internal"))
+                    is_auto_retry = bool(body.get("is_auto_retry"))
+                    if is_auto_retry and app_state.charge_mission.manual_override_active:
+                        self._audit_log("publish_path", "blocked=manual_override_auto_retry")
+                        self._send_json(
+                            {"ok": False, "error": "遥控器处于常规模式，已暂停自动重试（切回导航模式后自动继续）"},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    prep_info = None
+                    # 仅在人工显式点击「开始执行」时执行自动离桩/切导航模式；后台自动重试绝不覆盖遥控器的常规模式！
+                    if not is_fire_internal and not is_auto_retry and not bs_now.get("dryrun"):
+                        # 先清空旧巡检恢复队列与旧自动回充武装，防止退桩切导航期间被旧任务或旧 REACHED 误触发回充！
+                        app_state.clear_active_patrol()
+                        app_state.charge_mission.disarm_patrol_auto_charge("new_patrol_prepare")
+                        # 自动出发前就绪：若在充电桩上先自动退桩站立、若趴下自动起立、若为常规模式自动切导航模式！
+                        prep_info = app_state.charge_mission.prepare_for_patrol()
+                        if not prep_info.get("ok"):
+                            self._audit_log("publish_path", f"blocked=prepare_failed err={prep_info.get('error')}")
+                            self._send_json(
+                                {"ok": False, "error": prep_info.get("error") or "出发前离桩/切导航模式失败"},
+                                HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                        live_now = app_state.ros_bridge.get_live_state()
+                        bs_now = live_now.get("bridge_status") or {}
+                        guard_reason_now = str(bs_now.get("guard_reason") or "")
+                    # 若刚完成退桩，允许最多等待 3.0s 让桥接 / 里程计刷新出稳定 RL(17) 状态，避免瞬态抖动误报 400
+                    if prep_info and (prep_info.get("did_undock") or prep_info.get("did_stand")):
+                        t_settle = time.monotonic()
+                        while time.monotonic() - t_settle < 3.0:
+                            live_now = app_state.ros_bridge.get_live_state()
+                            bs_now = live_now.get("bridge_status") or {}
+                            guard_reason_now = str(bs_now.get("guard_reason") or "").strip()
+                            if (
+                                live_now.get("odom_alive")
+                                and live_now.get("robot_pose")
+                                and live_now.get("bridge_alive")
+                                and guard_reason_now in ("", "obstacle")
+                                and bs_now.get("motion_state") == 17
+                            ):
+                                break
+                            time.sleep(0.25)
+                    blocking_guard = guard_reason_now not in ("", "obstacle")
+                    if (not live_now.get("odom_alive") or not live_now.get("robot_pose")
+                            or not live_now.get("bridge_alive") or blocking_guard
+                            or (not bs_now.get("dryrun") and bs_now.get("motion_state") != 17)):
+                        self._audit_log(
+                            "publish_path",
+                            f"blocked=precheck_failed odom={live_now.get('odom_alive')} bridge={live_now.get('bridge_alive')} "
+                            f"guard={guard_reason_now!r} motion={bs_now.get('motion_state')} yield={bs_now.get('charge_yield_active')} "
+                            f"manual={bs_now.get('manual_override_active')}",
+                        )
+                        self._send_json({"ok": False, "error": "请先检查定位、桥接及速度保护状态 "
+                                         + (guard_reason_now or f"(motion={bs_now.get('motion_state')})")}, HTTPStatus.BAD_REQUEST)
+                        return
                     wps = [tuple(float(v) for v in p[:3]) for p in body.get("waypoints", [])]
+                    did_undock_replan = False
+                    # 退桩完成后绝不再开回充电桩顶上！直接原地转向瞄准第一个巡检路径点，再从退桩后位置直奔首航点出发！
+                    if prep_info and prep_info.get("did_undock") and wps and live_now.get("robot_pose"):
+                        rp_u = live_now["robot_pose"]
+                        dp_u = app_state.charge_mission.dock_pose
+                        raw_patrol = [
+                            [float(p[0]), float(p[1])]
+                            for p in (body.get("patrol_waypoints") or [])
+                            if isinstance(p, (list, tuple)) and len(p) >= 2
+                        ]
+                        post_targets = []
+                        if raw_patrol:
+                            for idx_p, pt in enumerate(raw_patrol):
+                                # 跳过误点在充电桩顶上或与退桩位置重合的首点（只要后面还有点）
+                                near_dock = math.hypot(pt[0] - dp_u["x"], pt[1] - dp_u["y"]) <= 0.65
+                                near_me = math.hypot(pt[0] - float(rp_u["x"]), pt[1] - float(rp_u["y"])) <= 0.40
+                                if not post_targets and (near_dock or near_me) and idx_p < len(raw_patrol) - 1:
+                                    continue
+                                post_targets.append(pt)
+                            if not post_targets:
+                                post_targets = [raw_patrol[-1]]
+                        else:
+                            # 无显式点击序列（如 YAML 路线）：剔除充电桩周边 1.5m 内的前导桩顶段，直奔第一个离桩航点
+                            tail_wps = [
+                                [p[0], p[1]] for p in wps
+                                if math.hypot(p[0] - dp_u["x"], p[1] - dp_u["y"]) > 1.50
+                                and math.hypot(p[0] - float(rp_u["x"]), p[1] - float(rp_u["y"])) > 0.50
+                            ]
+                            if tail_wps:
+                                prev_t = None
+                                for idx_t, pt in enumerate(tail_wps):
+                                    if idx_t == len(tail_wps) - 1 or prev_t is None or math.hypot(pt[0] - prev_t[0], pt[1] - prev_t[1]) >= 2.0:
+                                        post_targets.append(pt)
+                                        prev_t = pt
+                            else:
+                                post_targets = [[wps[-1][0], wps[-1][1]]]
+
+                        if post_targets:
+                            first_xy = post_targets[0]
+                            dx_f = first_xy[0] - float(rp_u["x"])
+                            dy_f = first_xy[1] - float(rp_u["y"])
+                            if math.hypot(dx_f, dy_f) > 0.35:
+                                aim_yaw = math.atan2(dy_f, dx_f)
+                                align_res = app_state.charge_mission.align_yaw_in_place(
+                                    aim_yaw, tol_deg=10.0, timeout_sec=10.0, label="首航点"
+                                )
+                                if not align_res.get("ok"):
+                                    self._audit_log("publish_path", f"blocked=undock_align_aborted err={align_res.get('error')}")
+                                    self._send_json(
+                                        {"ok": False, "error": align_res.get("error") or "退桩后原地转向被中止"},
+                                        HTTPStatus.BAD_REQUEST,
+                                    )
+                                    return
+                                live_now = app_state.ros_bridge.get_live_state()
+                                bs_now = live_now.get("bridge_status") or {}
+                                rp_u = live_now.get("robot_pose") or rp_u
+                            obs_lo_u, obs_hi_u = _resolve_obs_band(body, 0.25, 0.70)
+                            replanned = app_state.plan_xy_targets_from_pose(
+                                post_targets, rp_u, obs_lo=obs_lo_u, obs_hi=obs_hi_u
+                            )
+                            if len(replanned) >= 2:
+                                wps = replanned
+                                did_undock_replan = True
+                                self._audit_log(
+                                    "publish_path",
+                                    f"post_undock_replan=True pts={len(wps)} first_target={first_xy} pose=({rp_u['x']:.2f},{rp_u['y']:.2f})",
+                                )
                     with app_state.lock:
                         pts = app_state.points
                         cache = app_state.planning_cache
@@ -4458,7 +4988,23 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                         self._send_json({"ok": False, "error": "地图或楼梯配置已变更，请重新规划"}, HTTPStatus.BAD_REQUEST)
                         return
                     z_subs = app_state._sync_zones_to_ros()
+                    if not body.get("is_fire_internal"):
+                        # 任何人工下发的新任务/巡检/继续任务一律强制切回「车头朝前」并解除灭火驻停锁
+                        app_state.ros_bridge.publish_reverse_return(False)
+                        app_state.ros_bridge.publish_fire_hold(False)
+                        time.sleep(0.05)
                     subs = app_state.ros_bridge.publish_path(wps, frame_id=app_state.frame_id)
+                    if not is_fire_internal:
+                        rp_now = live_now.get("robot_pose")
+                        st_pose = [rp_now["x"], rp_now["y"], rp_now["z"] - bh] if rp_now else None
+                        app_state.fire_mission.record_patrol(
+                            body.get("patrol_waypoints") or [],
+                            wps,
+                            start_pose=st_pose,
+                            rearm_fire=(not is_auto_retry),
+                        )
+                        app_state.record_active_patrol(body.get("patrol_waypoints") or [], wps)
+                        app_state.charge_mission.on_patrol_started(goal_xy=(wps[-1][:2] if wps else None))
                     warnings_exec = []
                     if subs == 0:
                         warnings_exec.append("scan_planner_node 未订阅 /initial_path（请确认已启动 nav-dryrun 或 nav-live）")
@@ -4490,10 +5036,74 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                             "odom_alive": bool(live_now.get("odom_alive")),
                             "start_dist_m": start_dist_m,
                             "bridge_dryrun": bs_now.get("dryrun"),
+                            "did_undock": bool(prep_info and prep_info.get("did_undock")),
+                            "replanned_waypoints": [list(p) for p in wps] if did_undock_replan else None,
                             "warnings": warnings_exec,
                             "validation": report,
                         }
                     )
+                    return
+
+                if parsed.path in ("/api/fire/alert", "/api/fire_alert"):
+                    res = app_state.fire_mission.on_fire_alert(body or {}, from_udp=False)
+                    self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                    return
+
+                if parsed.path in ("/api/fire/extinguish_done", "/api/fire_extinguish_done"):
+                    res = app_state.fire_mission.on_extinguish_done(note=str((body or {}).get("note") or "HTTP"))
+                    self._send_json(res)
+                    return
+
+                if parsed.path == "/api/fire/return":
+                    app_state.clear_active_patrol()
+                    app_state.charge_mission.disarm_patrol_auto_charge("fire_return")
+                    res = app_state.fire_mission.trigger_return(skip_flip=bool((body or {}).get("skip_flip", False)))
+                    self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                    return
+
+                if parsed.path == "/api/fire/clear":
+                    self._send_json(app_state.fire_mission.clear_alarm())
+                    return
+
+                if parsed.path == "/api/fire/config":
+                    self._send_json(app_state.fire_mission.update_config(body or {}))
+                    return
+
+                if parsed.path == "/api/charge/start":
+                    res = app_state.charge_mission.start_auto_charge(
+                        direct=bool((body or {}).get("direct", False)),
+                        trigger="manual",
+                    )
+                    self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                    return
+
+                if parsed.path == "/api/charge/undock":
+                    res = app_state.charge_mission.trigger_undock_only()
+                    self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                    return
+
+                if parsed.path == "/api/charge/cancel":
+                    res = app_state.charge_mission.cancel_charge()
+                    self._send_json(res)
+                    return
+
+                if parsed.path == "/api/charge/nav_mode":
+                    mode_val = int((body or {}).get("mode", 1))
+                    res = app_state.charge_mission.ensure_nav_mode(mode=mode_val)
+                    self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                    return
+
+                if parsed.path == "/api/charge/config":
+                    if (body or {}).get("use_current_pose"):
+                        res = app_state.charge_mission.set_dock_to_current_pose()
+                    else:
+                        res = app_state.charge_mission.update_config(body or {})
+                    self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                    return
+
+                if parsed.path == "/api/charge/reloc_dock":
+                    res = app_state.charge_mission.relocalize_at_dock(wait_sec=2.5)
+                    self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                     return
 
                 if parsed.path == "/api/publish_initialpose":
@@ -4567,6 +5177,9 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
 
                 if parsed.path == "/api/estop":
                     active = bool(body.get("active", True))
+                    if active:
+                        app_state.clear_active_patrol()
+                        app_state.charge_mission.disarm_patrol_auto_charge("estop")
                     app_state.simulator.set_estop(active)
                     if app_state.ros_bridge is not None:
                         subs = app_state.ros_bridge.publish_estop(active)

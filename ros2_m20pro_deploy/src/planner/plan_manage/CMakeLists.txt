@@ -108,6 +108,9 @@ install(PROGRAMS
   scripts/m20_imu_relay.py
   scripts/stairwell_planner.py
   scripts/map_route_editor.py
+  scripts/m20_fire_mission.py
+  scripts/m20_basic_client.py
+  scripts/m20_charge_mission.py
   scripts/sim_mode3_route.py
   DESTINATION lib/${PROJECT_NAME} OPTIONAL)
 
