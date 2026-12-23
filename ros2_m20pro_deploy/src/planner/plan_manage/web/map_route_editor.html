@@ -1075,6 +1075,11 @@
     </div>
 
     <div class="tb-right">
+      <select id="smokeFilterSel" onchange="setSmokeFilterMode(this.value)" title="激光雷达火源烟雾滤除：标准模式滤除一般烟雾；浓烟穿烟模式增强滤除强烟雾（即时生效无需重启）" style="height:30px;padding:0 8px;border-radius:8px;border:1px solid #CBD5E1;background:#F8FAFC;color:#0F172A;font-size:11.5px;font-weight:700;cursor:pointer;">
+        <option value="standard" selected>🌫 滤烟: 标准</option>
+        <option value="heavy">🔥 滤烟: 浓烟强力</option>
+        <option value="off">⚪ 滤烟: 关闭</option>
+      </select>
       <button id="btnClearEstop" class="btn-clear-estop" onclick="setEstop(false)">解除急停</button>
       <button id="btnEstop" class="btn-estop" onclick="setEstop(true)">
         <span>急停 E-STOP</span>
@@ -6087,6 +6092,17 @@ async function chargeRelocDock() {
     res && res.ok
       ? (res.converged ? "✅ 已按充电桩位姿重定位收敛！" : "已下发充电桩初始位姿，等待定位收敛...")
       : (`重定位失败：${(res && res.error) || "未知错误"}`),
+    !(res && res.ok)
+  );
+}
+
+async function setSmokeFilterMode(mode) {
+  const res = await apiPost("/api/smoke_filter", { mode });
+  const names = { standard: "标准滤烟", heavy: "浓烟强力穿烟", off: "关闭滤烟" };
+  showToast(
+    res && res.ok
+      ? `🌫 激光雷达滤烟已实时切换为【${names[mode] || mode}】(节点订阅=${res.subscribers ?? 0})`
+      : (`切换滤烟模式失败：${(res && res.error) || "未知错误"}`),
     !(res && res.ok)
   );
 }

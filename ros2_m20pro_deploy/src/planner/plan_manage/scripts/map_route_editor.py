@@ -2512,6 +2512,7 @@ class Ros2EditorBridge:
         self._reverse_return_pub = self._node.create_publisher(Bool, "/m20/reverse_return", path_qos)
         self._charge_yield_pub = self._node.create_publisher(Bool, "/m20/charge_yield", path_qos)
         self._manual_override_pub = self._node.create_publisher(Bool, "/m20/manual_override", path_qos)
+        self._smoke_mode_pub = self._node.create_publisher(String, "/m20/smoke_filter_mode", path_qos)
         self._dock_align_pub = self._node.create_publisher(Twist, "/m20/dock_align_cmd", 1)
         self._head_tail_flip_pub = self._node.create_publisher(String, "/m20/head_tail_flip", rel_qos)
         self._fire_alert_cb = None
@@ -2608,6 +2609,12 @@ class Ros2EditorBridge:
         msg = self._Bool()
         msg.data = bool(active)
         self._manual_override_pub.publish(msg)
+
+    def publish_smoke_filter_mode(self, mode: str):
+        msg = self._String()
+        msg.data = str(mode)
+        self._smoke_mode_pub.publish(msg)
+        return int(self._smoke_mode_pub.get_subscription_count())
 
     def publish_dock_align_yaw(self, vyaw: float):
         msg = self._Twist()
@@ -2919,6 +2926,7 @@ class EditorAppState:
         self._active_patrol_targets = []
         self._active_patrol_dense = []
         self._manual_paused_patrol = False
+        self.smoke_filter_mode = "standard"
         from m20_fire_mission import FireMissionManager
         self.fire_mission = FireMissionManager(
             get_live_state_fn=self._get_live_for_fire,
@@ -5104,6 +5112,19 @@ def create_http_server(app_state, host="0.0.0.0", port=8088, html_path=None):
                 if parsed.path == "/api/charge/reloc_dock":
                     res = app_state.charge_mission.relocalize_at_dock(wait_sec=2.5)
                     self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                    return
+
+                if parsed.path == "/api/smoke_filter":
+                    mode = str((body or {}).get("mode") or "standard").strip().lower()
+                    if mode not in ("off", "standard", "heavy"):
+                        self._send_json({"ok": False, "error": f"无效滤烟模式: {mode}"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    app_state.smoke_filter_mode = mode
+                    subs = 0
+                    if app_state.ros_bridge is not None:
+                        subs = app_state.ros_bridge.publish_smoke_filter_mode(mode)
+                    self._audit_log("smoke_filter", f"mode={mode} subs={subs}")
+                    self._send_json({"ok": True, "mode": mode, "subscribers": subs})
                     return
 
                 if parsed.path == "/api/publish_initialpose":

@@ -38,10 +38,10 @@ scan_planner_node:
     grid_map.sensor_type: lidar
     grid_map.cloud_is_world: false
     grid_map.merged_lidar: true
-    grid_map.hit_memory_sec: 1.5  # 缩短残影保持时间，动态障碍离开后快速清除
+    grid_map.hit_memory_sec: 1.0   # 障碍/烟雾体素最长残留 = hit_memory(1.0s) + fading_time(2.0s) = 3.0s
     grid_map.fading_time_sec: 2.0
-    # 机身附近只接受实际空闲观测，避免按时间抹掉侧盲区的柱子。
-    grid_map.fading_keep_radius: 1.00
+    # 设为 0.0 避免机身 1.0m 内烟雾/噪点永不超时衰减（真实静止障碍每 0.1s 持续命中不会消失）
+    grid_map.fading_keep_radius: 0.0
     grid_map.need_extrinsic: false
 
     # 山猫 M20 Pro 碰撞包络（实车半宽 0.255 m，设为 0.26 m 紧贴车身避免窄通道过度膨胀）
@@ -64,10 +64,10 @@ scan_planner_node:
     grid_map.obstacles_inflation_z_down: 0.08
     grid_map.ground_height: -0.5
 
-    # One hit from free: logit(.25)+logit(.94)=1.65 > logit(.74).
-    # Without time decay, two misses clear a new hit and three clear a saturated voxel.
-    grid_map.p_hit: 0.94
-    grid_map.p_miss: 0.40
+    # Two consecutive hits from free (0.2s): logit(.25)+2*logit(.80)=+1.67 > logit(.74),
+    # 彻底免疫单帧烟雾散射误判障碍，同时 0.2s 内可靠检出真实固体障碍物！
+    grid_map.p_hit: 0.80
+    grid_map.p_miss: 0.35
     grid_map.p_min: 0.25
     grid_map.p_max: 0.90
     grid_map.p_occ: 0.74
