@@ -1,0 +1,19 @@
+{
+  "pcd_name": "lab_26_12_20_v2.pcd",
+  "frame_id": "world",
+  "floors": [
+    {
+      "id": "floor_1",
+      "floor_index": 1,
+      "label": "1F",
+      "name": "1F (z=+0.00m)",
+      "z_floor": 0.0,
+      "z_min": -0.35,
+      "z_max": 1.55,
+      "area_m2": 0.0,
+      "walk_m2": 0.0
+    }
+  ],
+  "story_heights": [],
+  "stairwell_zones": []
+}
